@@ -84,13 +84,14 @@ On Node 24, call `receive` as for other source formats and then await
 `prepareDocx(jobId, now)`. Continue calling synchronous `prepare` for TXT,
 Markdown and supported RTF. DOCX preparation allows one in-flight attempt
 per job. The job can be corrected, retried or cancelled after the attempt
-ends under the existing revision guards.
+ends under the existing revision guards. Both `get` and idempotent
+`receive` report `extracting` during this attempt.
 
 The DOCX result records extractor `offline-docx@1`, original source ID,
 name and SHA-256, and an explicit extraction outcome. The result's source
 snapshot and revision identify the original file, company and job. The
 extract contains ordered paragraph blocks, declared style IDs, recognizable
-heading or quotation roles, and text, tab and break tokens. Exact extracted
+heading or quotation roles, and ordered runs with their declared character styles, resolvable roles and text, tab and break tokens. Exact extracted
 text and its separate SHA-256 are available for a complete or usable partial
 extract. A failed package carries diagnostics. Unsupported material such as
 tables, links, numbering, tracked revisions and embedded content produces an

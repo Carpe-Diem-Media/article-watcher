@@ -73,7 +73,7 @@ interface Snapshot {
 }
 
 type Result = Snapshot & (
-  | { status: 'raw_received' | 'raw_validating' | 'cancelled' }
+  | { status: 'raw_received' | 'raw_validating' | 'extracting' | 'cancelled' }
   | { status: 'needs_attention' | 'failed'; reason: Reason }
   | ({ status: 'ready' } & Candidate)
 );
@@ -294,7 +294,6 @@ function validateSubmission(source: Submission, companies: ReadonlySet<string>) 
 export class EditorialPreparation {
   readonly #companies: ReadonlySet<string>;
   readonly #jobs = new Map<string, Result>();
-  readonly #preparingDocx = new Set<string>();
   readonly #previous = new Map<string, Map<string, Result>>();
 
   constructor(companyIds: Iterable<string>) {
@@ -331,10 +330,10 @@ export class EditorialPreparation {
     let job = this.#start(jobId, now);
     const source = job.original;
     if (!/\.docx$/i.test(source.article.name)) throw new Error('Use prepare for TXT, Markdown or RTF submissions.');
-    this.#preparingDocx.add(jobId);
     try {
       validateSubmission(source, this.#companies);
       job = next(job, 'extracting');
+      this.#jobs.set(jobId, { ...job, status: 'extracting' });
       job.extraction = {
         ...await extractOfflineDocx(source.article.bytes),
         sourceId: source.article.id,
@@ -344,14 +343,12 @@ export class EditorialPreparation {
       return this.#finish(job, now);
     } catch (error) {
       return this.#failure(job, error);
-    } finally {
-      this.#preparingDocx.delete(jobId);
     }
   }
 
   #start(jobId: string, now: number): Snapshot {
     const current = this.#job(jobId);
-    if (this.#preparingDocx.has(jobId) || (current.status !== 'raw_received' && current.status !== 'raw_validating')) {
+    if (current.status !== 'raw_received' && current.status !== 'raw_validating') {
       throw new Error('Preparation requires newly received input or an explicit correction or retry.');
     }
     if (!Number.isFinite(now)) throw new Error('Supply a valid evaluation time in epoch milliseconds.');
@@ -371,10 +368,13 @@ export class EditorialPreparation {
         }
         // The canonical parser treats each line as a separate paragraph and
         // has no quotation-role field. Preserve these documents for editing.
-        if (result.paragraphs.some(paragraph => paragraph.role === 'quotation' ||
-            (paragraph.role === 'heading' && !numberedHeading.test(paragraph.tokens.map(token =>
+        if (result.paragraphs.some(paragraph => {
+          const tokens = paragraph.runs.flatMap(run => run.tokens);
+          return paragraph.role === 'quotation' || paragraph.runs.some(run => run.role !== undefined) ||
+            (paragraph.role === 'heading' && !numberedHeading.test(tokens.map(token =>
               token.kind === 'text' ? token.value : ' ').join('').trim())) ||
-            paragraph.tokens.some(token => token.kind === 'break' || (token.kind === 'text' && /[\r\n]/.test(token.value))))) {
+            tokens.some(token => token.kind === 'break' || (token.kind === 'text' && /[\r\n]/.test(token.value)));
+        })) {
           throw new InputIssue('docx_editorial_reconstruction', 'Review Word headings, quotation styles and inline breaks before canonical preparation.');
         }
         extracted = result.text;
@@ -452,7 +452,7 @@ export class EditorialPreparation {
 
   #guard(jobId: string, expectedRevision: string, reason: string) {
     const current = this.#job(jobId);
-    if (this.#preparingDocx.has(jobId)) throw new Error('DOCX extraction is in progress.');
+    if (current.status === 'extracting') throw new Error('DOCX extraction is in progress.');
     if (current.revision !== expectedRevision || !reason.trim()) throw new Error('Supply the current revision and an explicit reason.');
     return current;
   }

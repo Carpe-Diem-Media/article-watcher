@@ -26,10 +26,16 @@ export interface DocxDiagnostic {
 
 type Token = { kind: 'text'; value: string } | { kind: 'tab' | 'break' };
 type Role = 'heading' | 'quotation';
-interface Paragraph {
+interface Run {
   styleId?: string;
   role?: Role;
   tokens: Token[];
+}
+
+interface Paragraph {
+  styleId?: string;
+  role?: Role;
+  runs: Run[];
 }
 
 export type DocxExtraction = { extractor: 'offline-docx@1'; diagnostics: DocxDiagnostic[] } & (
@@ -283,13 +289,14 @@ interface Style {
   parent?: string;
   role?: Role;
   numbered?: boolean;
-  hidden?: boolean;
+  runFormatting?: string;
 }
 
 function readStyles(read: ReadXml, part: string) {
   const styles = new Map<string, Style>();
   const defaults: Style = {};
   let defaultId: string | undefined;
+  let defaultRunId: string | undefined;
   let style: Style | undefined;
   read(part, { open(tag, stack) {
     if (!stack.length && (tag.uri !== word || tag.local !== 'styles')) {
@@ -303,17 +310,23 @@ function readStyles(read: ReadXml, part: string) {
         if (!id || styles.has(id)) reject('docx_invalid_styles', 'Resolve ambiguous Word paragraph styles.', part);
         style = {};
         styles.set(id, style);
-        if (wAttr(tag, 'type') === 'paragraph' && wordTrue(wAttr(tag, 'default')) && wAttr(tag, 'default') !== undefined) {
-          if (defaultId) reject('docx_invalid_styles', 'Resolve multiple default Word paragraph styles.', part);
-          defaultId = id;
+        const defaultValue = wAttr(tag, 'default');
+        if (defaultValue !== undefined && wordTrue(defaultValue)) {
+          if (wAttr(tag, 'type') === 'paragraph') {
+            if (defaultId) reject('docx_invalid_styles', 'Resolve multiple default Word paragraph styles.', part);
+            defaultId = id;
+          } else {
+            if (defaultRunId) reject('docx_invalid_styles', 'Resolve multiple default Word character styles.', part);
+            defaultRunId = id;
+          }
         }
       }
     }
     const owner = stack[1]?.local === 'docDefaults' ? defaults : style;
     if (!owner) return;
     const parent = stack.at(-1);
-    if (parent?.local === 'rPr' && hiddenFormatting.has(tag.local) && wordTrue(wAttr(tag, 'val'))) {
-      owner.hidden = true;
+    if (parent?.uri === word && parent.local === 'rPr' && materialRunFormatting(tag)) {
+      owner.runFormatting ??= tag.local;
     }
     if (parent?.local === 'pPr' && tag.local === 'numPr') owner.numbered = true;
     if (!style || owner !== style) return;
@@ -323,14 +336,21 @@ function readStyles(read: ReadXml, part: string) {
       style.role = 'heading';
     }
   } });
-  return { styles, defaults, defaultId };
+  return { styles, defaults, defaultId, defaultRunId };
 }
 
 function wordTrue(value?: string) {
   return !['0', 'false', 'off'].includes(value ?? '');
 }
 
-const hiddenFormatting = new Set(['vanish', 'webHidden', 'specVanish']);
+const materialToggles = new Set(['vanish', 'webHidden', 'specVanish', 'strike', 'dstrike']);
+
+function materialRunFormatting(tag: SaxesTagNS) {
+  const value = wAttr(tag, 'val');
+  if (materialToggles.has(tag.local)) return wordTrue(value);
+  if (tag.local === 'vertAlign') return value !== 'baseline';
+  return tag.local === 'position' && !/^[+-]?0+$/.test(value ?? '');
+}
 
 function styleResolver(styles: Map<string, Style>) {
   type Resolved = { role?: Role; material?: string; unresolved?: boolean };
@@ -360,7 +380,7 @@ function styleResolver(styles: Map<string, Style>) {
       resolved = {
         ...resolved,
         role: style.role ?? namedRole ?? resolved.role,
-        material: style.numbered ? 'style numbering' : style.hidden ? 'style hidden text' : resolved.material,
+        material: style.numbered ? 'style numbering' : style.runFormatting ? 'style run formatting ' + style.runFormatting : resolved.material,
       };
       cache.set(key, resolved);
     }
@@ -378,6 +398,7 @@ function extractMain(read: ReadXml, part: string, styleInfo: ReturnType<typeof r
   const paragraphs: Paragraph[] = [];
   const ignored = new WeakSet<SaxesTagNS>();
   let paragraph: Paragraph;
+  let run: Run;
   let body = false;
   let textBytes = 0;
   const flagged = new Set<string>();
@@ -420,13 +441,24 @@ function extractMain(read: ReadXml, part: string, styleInfo: ReturnType<typeof r
         }
         if (parent.local === 'body' && name === 'p') {
           if (paragraphs.length) count('\n');
-          paragraph = { tokens: [] };
-          if (styleInfo.defaults.numbered || styleInfo.defaults.hidden) note('material document style defaults', line);
+          paragraph = { runs: [] };
+          if (styleInfo.defaults.numbered || styleInfo.defaults.runFormatting) note('material document style defaults', line);
           if (styleInfo.defaultId) assignRole(styleInfo.defaultId, line);
           paragraphs.push(paragraph);
           return;
         }
-        if ((parent.local === 'p' && ['r', 'pPr'].includes(name)) ||
+        if (parent.local === 'p' && name === 'r') {
+          run = { tokens: [] };
+          if (styleInfo.defaultRunId) {
+            const resolved = resolveStyle(styleInfo.defaultRunId);
+            if (resolved.unresolved) note('unresolved default character style', line);
+            if (resolved.material) note(resolved.material, line);
+            if (resolved.role) run.role = resolved.role;
+          }
+          paragraph.runs.push(run);
+          return;
+        }
+        if ((parent.local === 'p' && name === 'pPr') ||
             (parent.local === 'r' && name === 'rPr') ||
             (parent.local === 'body' && name === 'sectPr') ||
             (parent.local === 'pPr' && ['rPr', 'sectPr'].includes(name))) return;
@@ -446,11 +478,16 @@ function extractMain(read: ReadXml, part: string, styleInfo: ReturnType<typeof r
           if (name === 'rStyle') {
             const id = wAttr(tag, 'val');
             const resolved = id && resolveStyle(id);
+            if (stack.at(-2)?.local === 'r' && id) {
+              if (run.styleId) note('ambiguous character style', line);
+              run.styleId = id;
+              if (resolved) run.role = resolved.role;
+            }
             if (!resolved || resolved.unresolved) note('unresolved character style', line);
             else if (resolved.material) note(resolved.material, line);
           }
-          if (hiddenFormatting.has(name) && wordTrue(wAttr(tag, 'val'))) {
-            note('hidden text', line);
+          if (materialRunFormatting(tag)) {
+            note('run formatting ' + name, line);
           }
           return;
         }
@@ -463,7 +500,7 @@ function extractMain(read: ReadXml, part: string, styleInfo: ReturnType<typeof r
         if (parent.local === 'r' && ['tab', 'br', 'cr'].includes(name)) {
           const kind = name === 'tab' ? 'tab' : 'break';
           count(kind === 'tab' ? '\t' : '\n');
-          paragraph.tokens.push({ kind });
+          run.tokens.push({ kind });
           return;
         }
         if (['proofErr', 'bookmarkStart', 'bookmarkEnd', 'lastRenderedPageBreak'].includes(name)) return;
@@ -474,7 +511,7 @@ function extractMain(read: ReadXml, part: string, styleInfo: ReturnType<typeof r
     text(value, tag) {
       if (tag && usableText.has(tag)) {
         count(value);
-        paragraph.tokens.push({ kind: 'text', value });
+        run.tokens.push({ kind: 'text', value });
       } else if (value.trim() && (!tag || !ignored.has(tag))) {
         reject('docx_invalid_body', 'Resolve text outside recognized Word paragraphs and runs.', part);
       }
@@ -530,9 +567,9 @@ export async function extractOfflineDocx(bytes: Uint8Array): Promise<DocxExtract
       }
     }
     const styles = stylesLinks.length ? readStyles(read, resolvePart(stylesLinks[0].target, base))
-      : { styles: new Map<string, Style>(), defaults: {}, defaultId: undefined };
+      : { styles: new Map<string, Style>(), defaults: {}, defaultId: undefined, defaultRunId: undefined };
     const paragraphs = extractMain(read, part, styles, diagnostics);
-    const text = paragraphs.map(({ tokens }) => tokens.map(token =>
+    const text = paragraphs.map(({ runs }) => runs.flatMap(run => run.tokens).map(token =>
       token.kind === 'text' ? token.value : token.kind === 'tab' ? '\t' : '\n').join('')).join('\n');
     if (!text.trim()) {
       if (diagnostics.length) return { extractor, outcome: 'incomplete', diagnostics, paragraphs };

@@ -19,8 +19,8 @@ const p = (text: string) => `<w:p><w:r><w:t xml:space="preserve">${text.replaceA
 it('preserves ordered paragraphs, Unicode, and inline boundaries', async () => {
   const result = await extractOfflineDocx(article('<w:p><w:r><w:t>“Só”</w:t><w:tab/><w:t xml:space="preserve"> a</w:t><w:br/><w:t>b</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Volgende</w:t></w:r></w:p>'));
   expect(result).toMatchObject({ outcome: 'complete', text: '“Só”\t a\nb\n\nVolgende', paragraphs: [
-    { tokens: [{ kind: 'text', value: '“Só”' }, { kind: 'tab' }, { kind: 'text', value: ' a' }, { kind: 'break' }, { kind: 'text', value: 'b' }] },
-    { tokens: [] }, { tokens: [{ kind: 'text', value: 'Volgende' }] },
+    { runs: [{ tokens: [{ kind: 'text', value: '“Só”' }, { kind: 'tab' }, { kind: 'text', value: ' a' }, { kind: 'break' }, { kind: 'text', value: 'b' }] }] },
+    { runs: [] }, { runs: [{ tokens: [{ kind: 'text', value: 'Volgende' }] }] },
   ] });
 });
 
@@ -370,4 +370,81 @@ it('retains complete raw content when a line break would split a Word paragraph 
     status: 'needs_attention', reason: { code: 'docx_editorial_reconstruction' },
     extraction: { outcome: 'complete', text: expect.stringContaining('Bring jou fiets\nBring die kwitansie') },
   });
+});
+
+function withStyles(body: string, styles: string) {
+  return zipSync({
+    ...files(body), [mainRels]: related('styles', 'styles.xml'),
+    'word/styles.xml': strToU8(`<w:styles xmlns:w="${word}">${styles}</w:styles>`),
+  });
+}
+
+it.each([
+  '<w:strike/>', '<w:dstrike/>', '<w:vertAlign w:val="superscript"/>',
+  '<w:vertAlign w:val="subscript"/>', '<w:position w:val="-2"/>',
+])('blocks canonical readiness for direct, inherited, and default formatting %s', async property => {
+  const body = (replacement: string) => canonicalLines.map(line => line === 'Bring jou fiets' ? replacement : p(line)).join('');
+  const text = '<w:t>Bring jou fiets</w:t>';
+  const cases = [
+    article(body(`<w:p><w:r><w:rPr>${property}</w:rPr>${text}</w:r></w:p>`)),
+    withStyles(body(`<w:p><w:r><w:rPr><w:rStyle w:val="Derived"/></w:rPr>${text}</w:r></w:p>`),
+      `<w:style w:type="character" w:styleId="Derived"><w:basedOn w:val="Parent"/></w:style>
+       <w:style w:type="character" w:styleId="Parent"><w:rPr>${property}</w:rPr></w:style>`),
+    withStyles(body(p('Bring jou fiets')),
+      `<w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:rPr>${property}</w:rPr></w:style>`),
+    withStyles(body(p('Bring jou fiets')),
+      `<w:style w:type="character" w:styleId="Default" w:default="1"><w:rPr>${property}</w:rPr></w:style>`),
+    withStyles(body(p('Bring jou fiets')), `<w:docDefaults><w:rPrDefault><w:rPr>${property}</w:rPr></w:rPrDefault></w:docDefaults>`),
+  ];
+  for (const bytes of cases) {
+    const jobs = new EditorialPreparation(['advertiser']);
+    const source = submission('');
+    source.article.bytes = bytes;
+    jobs.receive(source);
+    const result = await jobs.prepareDocx(source.jobId, now);
+    expect(result).toMatchObject({ status: 'needs_attention', extraction: {
+      outcome: 'incomplete', text: expectedRaw, diagnostics: [{ code: 'unsupported_word_structure' }],
+    } });
+    expect(result).not.toHaveProperty('canonical');
+  }
+});
+
+it('preserves separate runs, declared character styles and inherited roles', async () => {
+  const body = '<w:p><w:r><w:t>One</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Cited"/>' +
+    '<w:strike w:val="0"/><w:dstrike w:val="false"/><w:vertAlign w:val="baseline"/><w:position w:val="0"/>' +
+    '</w:rPr><w:t>Two</w:t></w:r><w:r/></w:p>';
+  const styles = '<w:style w:type="character" w:styleId="Cited"><w:basedOn w:val="Quote"/></w:style>' +
+    '<w:style w:type="character" w:styleId="Quote"><w:name w:val="Quote"/></w:style>';
+  expect(await extractOfflineDocx(withStyles(body, styles))).toMatchObject({
+    outcome: 'complete', text: 'OneTwo', diagnostics: [],
+    paragraphs: [{ runs: [
+      { tokens: [{ kind: 'text', value: 'One' }] },
+      { styleId: 'Cited', role: 'quotation', tokens: [{ kind: 'text', value: 'Two' }] },
+      { tokens: [] },
+    ] }],
+  });
+});
+
+it('exposes extracting while awaiting the extractor and guards competing transitions', async () => {
+  const jobs = new EditorialPreparation(['advertiser']);
+  const source = submission(p('Original free-form copy'));
+  const { revision } = jobs.receive(source);
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof extractOfflineDocx>>>();
+  const extractor = vi.spyOn(docxModule, 'extractOfflineDocx').mockReturnValueOnce(pending.promise);
+  try {
+    const processing = jobs.prepareDocx(source.jobId, now);
+    const current = jobs.get(source.jobId);
+    expect(current).toMatchObject({ status: 'extracting', revision, history: [
+      { state: 'raw_received', revision }, { state: 'raw_validating', revision }, { state: 'extracting', revision },
+    ] });
+    expect(jobs.receive(source)).toEqual(current);
+    expect(() => jobs.cancel(source.jobId, revision, 'Competing cancel')).toThrow();
+    expect(() => jobs.retry(source.jobId, revision, 'Competing retry')).toThrow();
+    expect(() => jobs.correct(submission(p('Replacement')), revision, 'Competing revision')).toThrow();
+    await expect(jobs.prepareDocx(source.jobId, now)).rejects.toThrow();
+    pending.resolve(await extractOfflineDocx(source.article.bytes));
+    expect(await processing).toMatchObject({ status: 'needs_attention', revision, extraction: { outcome: 'complete' } });
+  } finally {
+    extractor.mockRestore();
+  }
 });
