@@ -159,6 +159,11 @@ CTA for conflicts, validates structured fields and never asks the model to
 supply them. `inputs.protectedLiterals` can pin source names, products and
 terms. Styled quotation roles, semantic DOCX runs and inline breaks that
 cannot round-trip require correction. Plain-text quotations stay intact.
+Both opt-in paths accept bare template markers and the known
+`Subopskrif N (van M)` section-count suffix, with `M` between 1 and 24.
+Other marker suffixes require correction. Move meaningful text into the
+article body. Quotation roles, semantic run roles and inline breaks also
+require correction on a marker.
 
 The v1 envelope limits request and response JSON to 256,000 UTF-8 bytes
 each. The request allows at most 512 source paragraphs, 2,048 runs and 128

@@ -122,24 +122,49 @@ function line(value: unknown): value is string {
 }
 
 const wrapper = /^\s*(?:#{1,6}\s+|\*\*)?/;
-function header(text: string) {
-  return text.replace(wrapper, '').replace(/\*\*\s*$/, '').trim()
-    .match(/^\d{1,3}\s*[-–]\s*(Opskrif|Samevatting van artikel|Subopskrif \d+(?: \([^)]*\))?|Oproep tot aksie|Google sleutelwoorde|Hashtags|Teikenmark)$/i)?.[1].toLowerCase();
+function templateMarker(paragraph: Paragraph, text: string) {
+  const labelText = text.trim().replace(/^#{1,6}\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1');
+  const match = labelText.match(/^\d{1,3}\s*[-–]\s*(Opskrif|Samevatting van artikel|Subopskrif\s+\d+|Oproep tot aksie|Google sleutelwoorde|Hashtags|Teikenmark)(?=\s|\(|$)([\s\S]*)$/i);
+  if (!match) return undefined;
+  validateSemanticFormatting(paragraph, text);
+  const label = match[1].toLowerCase();
+  const suffix = match[2].trim();
+  requireInput(!suffix || (label.startsWith('subopskrif') && /^\(van (?:[1-9]|1\d|2[0-4])\)$/i.test(suffix)),
+    'material_template_marker', 'Move any advertiser copy into the article and use a plain template marker at paragraph ' + paragraph.id + '.');
+  return label.replace(/\s+/g, ' ');
 }
 
-export function buildTransformRequest(
-  identity: TransformRequest['identity'], sourceHash: string, extractedHash: string,
-  extracted: string, docx: Extract<DocxExtraction, { text: string }> | undefined,
-  language: 'en' | 'af' | undefined, inputs: TransformInputs,
-) {
-  requireInput(language === 'af' || language === 'en', 'unknown_editorial_profile', 'Assign a synthetic language profile to this company.');
-  requireInput(bytes(extracted) <= limits.requestBytes, 'transform_limit', 'Extracted text exceeds the transform byte limit.');
-  const paragraphs: Paragraph[] = docx
+function validateSemanticFormatting(paragraph: Paragraph, text: string) {
+  requireInput(!/[\r\n]/.test(text) && !paragraph.runRoles?.some(Boolean) &&
+    paragraph.role !== 'quotation', 'unrepresentable_source', 'Resolve inline breaks or semantic formatting at paragraph ' + paragraph.id + '.');
+}
+
+type CompleteDocx = Extract<DocxExtraction, { text: string }>;
+
+function sourceParagraphs(extracted: string, docx?: CompleteDocx): Paragraph[] {
+  return docx
     ? docx.paragraphs.map((p, id) => ({
       id, role: p.role, runRoles: p.runs.map(run => run.role),
       runs: p.runs.map(run => run.tokens.map(token => token.kind === 'text' ? token.value : token.kind === 'tab' ? '\t' : '\n').join('')),
     }))
     : extracted.replace(/^\uFEFF/, '').split(/\r\n?|\n/).map((text, id) => ({ id, runs: [text] }));
+}
+
+/** Apply the same opt-in marker policy before the deterministic bypass. */
+export function validateTransformMarkers(extracted: string, docx?: CompleteDocx) {
+  for (const paragraph of sourceParagraphs(extracted, docx)) {
+    templateMarker(paragraph, paragraph.runs.join(''));
+  }
+}
+
+export function buildTransformRequest(
+  identity: TransformRequest['identity'], sourceHash: string, extractedHash: string,
+  extracted: string, docx: CompleteDocx | undefined,
+  language: 'en' | 'af' | undefined, inputs: TransformInputs,
+) {
+  requireInput(language === 'af' || language === 'en', 'unknown_editorial_profile', 'Assign a synthetic language profile to this company.');
+  requireInput(bytes(extracted) <= limits.requestBytes, 'transform_limit', 'Extracted text exceeds the transform byte limit.');
+  const paragraphs = sourceParagraphs(extracted, docx);
   requireInput(paragraphs.length <= limits.paragraphs &&
     paragraphs.reduce((count, p) => count + p.runs.length, 0) <= limits.runs,
     'transform_limit', 'Source exceeds the paragraph or run limit.');
@@ -152,7 +177,7 @@ export function buildTransformRequest(
   for (const paragraph of paragraphs) {
     const text = paragraph.runs.join('');
     if (!text.trim()) continue;
-    const label = header(text);
+    const label = templateMarker(paragraph, text);
     if (label) {
       if (label === 'oproep tot aksie') {
         requireInput(!seenCta, 'invalid_cta', 'Resolve duplicate CTA sections.');
@@ -170,8 +195,7 @@ export function buildTransformRequest(
       template.push({ paragraph: paragraph.id, text, label });
       continue;
     }
-    requireInput(!/[\r\n]/.test(text) && !paragraph.runRoles?.some(Boolean) &&
-      paragraph.role !== 'quotation', 'unrepresentable_source', 'Resolve inline breaks or semantic formatting at paragraph ' + paragraph.id + '.');
+    validateSemanticFormatting(paragraph, text);
     if (section === 'cta') sourceCta.push(paragraph);
     else if (section === 'metadata') metadata.push(paragraph);
     else article.push(paragraph);

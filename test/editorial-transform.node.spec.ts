@@ -322,3 +322,29 @@ it('requires a selected media asset when the authoritative CTA asks for featured
   expect(propose).toHaveBeenCalledTimes(1);
   expect(result.editorial?.review?.canonical.featured).toMatchObject({ name: 'with-media.featured.png', bytes: source.media[0].bytes });
 });
+
+it.each([false, true])('blocks a material template suffix with source CTA present=%s', async includeCta => {
+  const lines = canonical.replace('Subopskrif 1', 'Subopskrif 1 (Offer ends 30 November)').trimEnd().split('\n');
+  const proseIndexes = [1, 3, 5, 6, 7];
+  const response = resolve();
+  response.blocks.forEach((block, i) => { block.refs[0].paragraph = proseIndexes[i]; });
+  const { service, propose } = setup(vi.fn(async () => json(response)));
+  service.receive(makeSource(includeCta ? lines : lines.slice(0, 8), 'material-marker'));
+  const result = await service.transform('material-marker', 0, includeCta ? {} : inputs);
+  expect(result).toMatchObject({ status: 'needs_attention', reason: { code: 'material_template_marker' } });
+  expect(result).not.toHaveProperty('canonical');
+  expect(result.editorial?.review).toBeUndefined();
+  expect(propose).not.toHaveBeenCalled();
+});
+
+it('allows the known section-count marker and preserves standalone parser behavior', async () => {
+  const { service, propose } = setup();
+  const boilerplate = canonical.replace('Subopskrif 1', 'Subopskrif 1 (van 1)');
+  service.receive(makeSource(boilerplate.split('\n'), 'boilerplate'));
+  expect(await service.transform('boilerplate', 0)).toMatchObject({ status: 'ready' });
+  expect(propose).not.toHaveBeenCalled();
+
+  const standalone = new EditorialPreparation(['client']);
+  standalone.receive(makeSource(canonical.replace('Subopskrif 1', 'Subopskrif 1 (Offer ends 30 November)').split('\n')));
+  expect(standalone.prepare('sample', 0).status).toBe('ready');
+});

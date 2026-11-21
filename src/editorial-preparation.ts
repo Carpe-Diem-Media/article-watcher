@@ -5,7 +5,7 @@ import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
 import { extractOfflineDocx, type DocxExtraction } from './offline-docx';
 import {
-  buildTransformRequest, copyTransformInputs, digest, limits, proposeWithDeadline, TransformIssue, validateProposal,
+  buildTransformRequest, copyTransformInputs, digest, limits, proposeWithDeadline, TransformIssue, validateProposal, validateTransformMarkers,
   type Binding, type TransformInputs, type TransformOptions, type TransformReport,
 } from './editorial-transform';
 import { validateImage } from './pipeline-utils';
@@ -404,6 +404,7 @@ export class EditorialPreparation {
       }
       const docx = job.extraction?.outcome === 'complete' ? job.extraction : undefined;
       const extracted = docx?.text ?? extract(source.article);
+      validateTransformMarkers(extracted, docx);
       const deterministic = this.#finish(job, now, extracted, false);
       if (deterministic.status === 'ready') {
         if (trusted.cta) {

@@ -500,3 +500,34 @@ it('offers complete unstructured DOCX to the opt-in editor with native run spans
   });
   expect(propose).toHaveBeenCalledTimes(1);
 });
+
+it('holds a quotation-styled template marker before it can be removed from model coverage', async () => {
+  const marker = '<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>3 - Subopskrif 1</w:t></w:r></w:p>';
+  const lines = ['1 - Opskrif', 'Workshop news', '2 - Samevatting van artikel', 'Meet the team.', '', 'Details', 'Join the workshop.'];
+  const body = lines.map((text, index) => index === 4 ? marker : p(text)).join('');
+  const styles = '<w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/></w:style>';
+  const propose = vi.fn(async () => JSON.stringify({
+    version: 1, kind: 'proposal', diagnostics: [],
+    blocks: [1, 3, 5, 6].map((paragraph, i) => ({
+      role: ['headline', 'summary', 'heading', 'body'][i],
+      text: lines[paragraph],
+      refs: [{ paragraph, run: 0, start: 0, end: lines[paragraph].length }],
+    })),
+  }));
+  const service = new EditorialPreparation(['fixture'], {
+    profiles: { fixture: 'en' }, propose, authorize: () => true,
+  });
+  service.receive({
+    jobId: 'styled-marker', companyId: 'fixture', media: [], featured: { waiver: 'Fixture' },
+    article: { id: 'article', name: 'article.docx', bytes: withStyles(body, styles) },
+  });
+  const result = await service.transform('styled-marker', 0, { cta: { authority: 'Fixture', lines: [
+    'CTA opskrif: Shop', 'CTA teks: See the range.', 'CTA bestemming: https://example.com/sale',
+    'CTA knoppie: Browse', 'CTA slot: Visit the shop.',
+  ] } });
+  expect(result).toMatchObject({ status: 'needs_attention', extraction: { outcome: 'complete' },
+    reason: { code: 'unrepresentable_source' } });
+  expect(result).not.toHaveProperty('canonical');
+  expect(result.editorial?.review).toBeUndefined();
+  expect(propose).not.toHaveBeenCalled();
+});
