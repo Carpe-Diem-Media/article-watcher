@@ -210,6 +210,15 @@ async function moveAndVerify(token: string, driveId: string, fileId: string,
   if (after.parentReference?.id !== archiveFolder) throw new Error('Graph did not confirm destination folder');
 }
 
+// Graph item IDs and prepared business-job keys must never share a claim namespace.
+const preparedPrefix = 'package:';
+const validJobSegment = (value: string) => /^[a-z0-9][a-z0-9_-]{0,79}$/.test(value);
+
+export function preparedArticleKey(company: string, jobId: string): string {
+  if (!validJobSegment(company) || !validJobSegment(jobId)) throw new Error('Invalid company or job identity');
+  return preparedPrefix + company + ':' + jobId;
+}
+
 export interface PreparedImport {
   key: string;
   digest: string;
@@ -226,6 +235,8 @@ export interface PreparedImport {
 
 export async function importPreparedArticle(env: Env, client: ClientConfig, prepared: PreparedImport,
   deps: PipelineDependencies) {
+  if (prepared.key !== preparedArticleKey(client.company_slug, prepared.key.split(':').at(-1) ?? ''))
+    throw new Error('Prepared import requires a company-scoped package key');
   const parsed = parseAdvertorial(prepared.article.text);
   if (parsed.promotion.kind !== 'structured') throw new Error('An approved structured CTA is required');
   if (prepared.image) validateImage(prepared.image.bytes, prepared.image.name);
@@ -491,8 +502,9 @@ export async function runArticlePipeline(env: Env, options: {companySlug?: strin
       SELECT file_id, source_etag, source_name FROM article_jobs
       WHERE client_slug = ? AND status NOT IN ('archived','needs_attention','notification_unknown')
         AND (retry_after IS NULL OR retry_after <= ?)
+        AND file_id NOT GLOB ?
       ORDER BY created_at LIMIT 5
-    `).bind(slug, nowIso()).all<{file_id:string; source_etag:string; source_name:string}>();
+    `).bind(slug, nowIso(), preparedPrefix + '*').all<{file_id:string; source_etag:string; source_name:string}>();
     const pendingIds = new Set((active.results || []).map(x => x.file_id));
     // Retry/checkpoint previously claimed jobs even when the source has already moved from inbox.
     for (const pending of active.results || []) {
@@ -521,6 +533,7 @@ export async function runArticlePipeline(env: Env, options: {companySlug?: strin
       }
       if (pendingIds.has(item.id)) { recordSkip(item.name,'already_queued_for_resume'); continue; }
       if (!isValidJobFileIdentity(item)) { recordSkip(item.name,'missing_source_identity'); continue; }
+      if (item.id.startsWith(preparedPrefix)) { recordSkip(item.name,'reserved_prepared_identity'); continue; }
       if (options.createdAfterUtc && Date.parse(item.createdDateTime!) <= Date.parse(options.createdAfterUtc)) {
         recordSkip(item.name,'pre_activation'); continue;
       }

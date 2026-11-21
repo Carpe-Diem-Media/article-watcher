@@ -1,8 +1,8 @@
 /** Node entry point for the isolated local journey. No Worker route imports it. */
 import { createHash } from 'node:crypto';
-import { importPreparedArticle, type ArticleJob, type PipelineDependencies } from './article-pipeline';
+import { importPreparedArticle, preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
 import { EditorialPreparation, type Submission } from './editorial-preparation';
-import type { Binding, TransformInputs, TransformOptions } from './editorial-transform';
+import { copyTransformInputs, type Binding, type TransformInputs, type TransformOptions } from './editorial-transform';
 import type { ClientConfig, Env } from './index';
 
 const encode = (value: string) => new TextEncoder().encode(value);
@@ -24,6 +24,7 @@ type Artifact = { name: string; sha256: string };
 interface Manifest {
   version: 1;
   revision: string;
+  contractDigest: string;
   company: string;
   job: string;
   originals: Original[];
@@ -63,16 +64,19 @@ export class LocalArticleJourney {
   readonly raw: string;
   readonly ready: string;
   readonly archive: string;
+  private readonly inputs: TransformInputs;
+  private readonly contractDigest: string;
 
   constructor(private readonly env: Env, private readonly client: ClientConfig, private readonly jobId: string,
     private readonly store: LocalPackageStore, private readonly importer: PipelineDependencies,
-    private readonly wordpress: LocalWordPress) {
-    const company = client.company_slug;
-    if (![company, jobId].every(value => /^[a-z0-9][a-z0-9_-]{0,79}$/.test(value)))
-      throw new Error('Invalid company or job identity');
-    if (!Number.isSafeInteger(client.default_category_id) || client.default_category_id <= 1)
-      throw new Error('Missing approved WordPress category');
-    this.key = `package:${company}:${jobId}`;
+    private readonly wordpress: LocalWordPress, inputs: TransformInputs) {
+    this.client = { ...client };
+    this.inputs = copyTransformInputs(inputs);
+    const { company_slug: company, wp_site_url: site, novamira_mcp_url: endpoint, default_category_id: category } = this.client;
+    if (!Number.isSafeInteger(category) || category <= 1) throw new Error('Missing approved WordPress category');
+    this.key = preparedArticleKey(company, jobId);
+    // Credentials can rotate without invalidating the reviewed business destination.
+    this.contractDigest = hash(JSON.stringify({ inputs: this.inputs, destination: { site, endpoint, category } }));
     const suffix = `${company}/${jobId}`;
     this.raw = `00-raw-unedited/${suffix}`;
     this.ready = `01-ready-for-wp/${suffix}`;
@@ -96,7 +100,7 @@ export class LocalArticleJourney {
   }
 
   async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
-    inputs: TransformInputs, review: (binding: Binding) => Promise<ReviewDecision>, now: number) {
+    review: (binding: Binding) => Promise<ReviewDecision>, now: number) {
     if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
@@ -111,14 +115,14 @@ export class LocalArticleJourney {
         throw new Error('Invalid original file reference');
       return { id: file.id, name: file.name, sha256: hash(file.bytes), etag };
     });
-    const intake = { originals, selected: source.featured, requested: source.plannedPublishAt };
+    const intake = { originals, selected: source.featured, requested: source.plannedPublishAt, contractDigest: this.contractDigest };
     const revision = hash(JSON.stringify(intake));
     const claim = await this.db.prepare(
       "INSERT OR IGNORE INTO local_article_journeys VALUES (?, ?, 'received', NULL, NULL, ?)",
     ).bind(this.key, revision, JSON.stringify(intake)).run();
     if (!claim.meta.changes) {
       const row = await this.row();
-      if (row.intake_digest !== revision) throw new Error('Existing job has a different intake revision');
+      if (row.intake_digest !== revision) throw new Error('Existing job has a different intake revision or authority contract; reconciliation required');
       if (row.state === 'ready') await this.release(row);
       return row.state;
     }
@@ -127,7 +131,7 @@ export class LocalArticleJourney {
       for (const file of files) await this.store.put(this.raw, file.name, file.bytes);
       const preparation = new EditorialPreparation([source.companyId], options);
       preparation.receive(source);
-      const proposal = await preparation.transform(source.jobId, now, inputs);
+      const proposal = await preparation.transform(source.jobId, now, this.inputs);
       const candidate = proposal.editorial?.review;
       if (!candidate) throw new Error(
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
@@ -163,7 +167,8 @@ export class LocalArticleJourney {
       const result = preparation.approveTransform(decision.binding, decision.actor, decision.reason);
       if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
       const manifest: Manifest = {
-        version: 1, revision: decision.binding.revision, company: source.companyId, job: source.jobId, originals, article, featured, report,
+        version: 1, revision: decision.binding.revision, contractDigest: this.contractDigest,
+        company: source.companyId, job: source.jobId, originals, article, featured, report,
         approval: { actor: decision.actor, binding: decision.binding },
         publication: { requested: result.publication.plannedPublishAt ?? null, exception: result.publication.exception },
       };
@@ -184,26 +189,36 @@ export class LocalArticleJourney {
   }
 
   private async release(row: Journey) {
+    const { manifest, manifest_digest: digest } = row;
+    if (!manifest || !digest) throw new Error('Missing durable package approval');
+    this.approvedManifest(row);
     if (await this.store.location(this.ready, this.archive) === 'archived') return;
-    if (!row.manifest || !row.manifest_digest) throw new Error('Missing durable package approval');
     try {
-      await this.store.putInExistingFolder(this.ready, 'manifest.json', encode(row.manifest));
+      await this.store.putInExistingFolder(this.ready, 'manifest.json', encode(manifest));
       await this.readPackage(this.ready, row);
-      await this.store.putInExistingFolder(this.ready, 'READY', encode(row.manifest_digest));
+      await this.store.putInExistingFolder(this.ready, 'READY', encode(digest));
     } catch (error) {
       if (await this.store.location(this.ready, this.archive) === 'ready') throw error;
       await this.readPackage(this.archive, row);
     }
   }
 
-  private async readPackage(folder: string, row: Journey) {
-    const serialized = decode(await this.store.read(folder, 'manifest.json'));
-    if (serialized !== row.manifest || hash(serialized) !== row.manifest_digest) throw new Error('Unapproved manifest');
-    const manifest: Manifest = JSON.parse(serialized);
+  private approvedManifest(row: Journey): Manifest {
+    if (!row.manifest || hash(row.manifest) !== row.manifest_digest) throw new Error('Unapproved manifest');
+    const manifest: Manifest = JSON.parse(row.manifest);
     if (manifest.version !== 1 || manifest.company !== this.client.company_slug || manifest.job !== this.jobId ||
         manifest.approval.binding.revision !== manifest.revision ||
         manifest.approval.binding.candidateHash !== manifest.article.sha256)
       throw new Error('Manifest does not match the approved job and article');
+    if (manifest.contractDigest !== this.contractDigest)
+      throw new Error('Approved inputs or WordPress destination changed; reconciliation required');
+    return manifest;
+  }
+
+  private async readPackage(folder: string, row: Journey) {
+    const manifest = this.approvedManifest(row);
+    const serialized = decode(await this.store.read(folder, 'manifest.json'));
+    if (serialized !== row.manifest) throw new Error('Unapproved manifest');
     const read = async (artifact: Artifact) => {
       const bytes = await this.store.read(folder, artifact.name);
       if (hash(bytes) !== artifact.sha256) throw new Error('Package artifact changed: ' + artifact.name);
@@ -229,6 +244,7 @@ export class LocalArticleJourney {
   async ingest() {
     const row = await this.row();
     if (['awaiting_editor', 'schedule_requested', 'scheduled', 'published'].includes(row.state)) {
+      this.approvedManifest(row);
       return (await this.archivedDraft()).job;
     }
     if (row.state !== 'ready') throw new Error('Job has no approved Ready package');

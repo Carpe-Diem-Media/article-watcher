@@ -8,7 +8,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { LocalArticleJourney, type LocalPackageStore } from '../src/local-article-journey';
 import type { PipelineDependencies } from '../src/article-pipeline';
 import type { Submission } from '../src/editorial-preparation';
-import type { Binding, TransformOptions } from '../src/editorial-transform';
+import type { Binding, TransformInputs, TransformOptions } from '../src/editorial-transform';
 import { sendTeamsAdaptiveCard, type ClientConfig, type Env, type FormattedArticle } from '../src/index';
 import type { PromotionSpec } from '../src/promo-cta';
 
@@ -198,8 +198,9 @@ function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' 
       verifyContent();
     },
   };
-  const open = () => new LocalArticleJourney(
-    { watcher_state: db, TEAMS_WEBHOOK_URL: 'https://teams.test/hook' } as Env, client, jobId, store, importer, wp,
+  const currentInputs = (): TransformInputs => ({ cta: { authority: 'fixture-campaign', lines: ctaLines } });
+  const open = (config = client, inputs = currentInputs()) => new LocalArticleJourney(
+    { watcher_state: db, TEAMS_WEBHOOK_URL: 'https://teams.test/hook' } as Env, config, jobId, store, importer, wp, inputs,
   );
   function advanceScheduler(time: number) {
     const draft = post();
@@ -223,9 +224,10 @@ function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' 
       diagnostics: [],
     })),
   };
-  const prepare = (action: 'approve' | 'reject' = 'approve', lines = ctaLines) =>
-    open().prepare(source, { 'original-doc': 'doc-etag', 'original-image': 'image-etag' },
-      options, { cta: { authority: 'fixture-campaign', lines } },
+  const prepare = (action: 'approve' | 'reject' = 'approve', lines = ctaLines,
+    inputs: TransformInputs = { cta: { authority: 'fixture-campaign', lines } }, config = client) =>
+    open(config, inputs).prepare(source, { 'original-doc': 'doc-etag', 'original-image': 'image-etag' },
+      options,
       async (binding: Binding) => ({ binding, actor: 'fixture-editor', reason: 'Reviewed exact package', action }), now);
   const retry = () => db.prepare('UPDATE article_jobs SET retry_after = NULL WHERE file_id = ?').bind(open().key).run();
   const history = () => db.prepare('SELECT stage, evidence FROM local_article_events WHERE job_key = ? ORDER BY sequence')
@@ -397,5 +399,51 @@ it('uses one ingestion claim when two callers attempt the same Ready package', a
     release.resolve();
     expect((await first).status).toBe('archived');
   }
+  expect(f.importer.createDraft).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['value', { cta: { authority: 'fixture-campaign', lines: ctaLines.map(line => line.replace('/range', '/new')) } }],
+  ['authority', { cta: { authority: 'different-authority', lines: ctaLines } }],
+  ['protected-literals', { cta: { authority: 'fixture-campaign', lines: ctaLines }, protectedLiterals: ['R99'] }],
+] satisfies [string, TransformInputs][])('holds a duplicate intake with changed authoritative %s', async (field, inputs) => {
+  const f = fixture('changed-' + field, 'marker');
+  await expect(f.prepare()).rejects.toThrow('Interrupted before READY');
+  await expect(f.prepare('approve', ctaLines, inputs))
+    .rejects.toThrow('reconciliation');
+  expect(f.storage.get(f.open().ready)?.has('READY')).toBe(false);
+  expect(await f.prepare()).toBe('ready');
+  await expect(f.open(client, inputs).ingest()).rejects.toThrow('reconciliation');
+  expect(f.options.propose).toHaveBeenCalledTimes(1);
+  expect(f.posts.size).toBe(0);
+});
+
+it.each([
+  ['site', { wp_site_url: 'https://different.test' }],
+  ['endpoint', { novamira_mcp_url: 'https://different.test/mcp' }],
+  ['category', { default_category_id: 74 }],
+] as const)('blocks a fresh journey using a different WordPress %s', async (field, change) => {
+  const f = fixture('changed-' + field);
+  await f.prepare();
+  const config = { ...client, ...change };
+  await expect(f.open(config).ingest()).rejects.toThrow('reconciliation');
+  await expect(f.prepare('approve', ctaLines, undefined, config)).rejects.toThrow('reconciliation');
+  expect(f.posts.size).toBe(0);
+  expect((await f.open().ingest()).status).toBe('archived');
+  await expect(f.open(config).ingest()).rejects.toThrow('reconciliation');
+  expect(f.posts.size).toBe(1);
+});
+
+it('checks the destination before recovering a lost create response using the same job key', async () => {
+  const f = fixture('changed-after-create', 'draft');
+  await f.prepare();
+  await expect(f.open().ingest()).rejects.toThrow('Lost draft response');
+  await f.retry();
+  const changed = f.open({ ...client, novamira_mcp_url: 'https://different.test/mcp' });
+  await expect(changed.ingest()).rejects.toThrow('reconciliation');
+  expect(f.importer.createDraft).toHaveBeenCalledTimes(1);
+  expect(f.notifications).toEqual([]);
+  const sameDestination = f.open({ ...client, wp_auth_header: 'fixture-rotated-auth' });
+  expect((await sameDestination.ingest()).status).toBe('archived');
   expect(f.importer.createDraft).toHaveBeenCalledTimes(1);
 });
