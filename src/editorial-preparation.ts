@@ -47,6 +47,7 @@ interface Candidate {
   report: {
     contractVersion: '0.4.0';
     article: FileReport & {
+      extractedSha256: string;
       removedUtf8Bom: boolean;
       normalizedLineEndings: boolean;
       addedFinalNewline: boolean;
@@ -330,6 +331,7 @@ export class EditorialPreparation {
       const featured = prepareMedia(source);
       job = next(job, 'extracting');
       const extracted = extract(source.article);
+      const extractedSha256 = sha256(extracted);
       job = next(job, 'editing');
       const { text, ...changes } = normalize(extracted);
       job = next(job, 'canonical_validating');
@@ -345,7 +347,7 @@ export class EditorialPreparation {
           contractVersion: '0.4.0',
           article: {
             sourceId: source.article.id, sourceName: source.article.name, sourceSha256: sha256(source.article.bytes),
-            outputName: name, outputSha256: sha256(text), ...changes,
+            extractedSha256, outputName: name, outputSha256: sha256(text), ...changes,
           },
           featured: featured.report,
         },

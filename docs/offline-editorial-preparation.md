@@ -29,11 +29,19 @@ trailing headings with extra text require editorial attention. The source
 snapshot retains the original metadata for correction.
 
 The returned candidate has its own job-based filename. Its change report
-lists the original and output names, SHA-256 digests, formatting edits and
-featured image selection or waiver. The original bytes and filenames remain
-available in the job's source snapshot. Re-receiving identical input returns
-the existing job. A competing revision or company returns a conflict and
-leaves the stored job alone.
+lists the original and output names, formatting edits and featured image
+selection or waiver. The article report records three SHA-256 digests.
+
+- `sourceSha256` hashes the original file bytes, including RTF markup when present.
+- `extractedSha256` hashes the UTF-8 encoding of the extracted text before normalization.
+- `outputSha256` hashes the UTF-8 encoding of the final normalized canonical text.
+
+`lineChanges` records line edits during post-extraction normalization. A visual
+comparison with the original RTF would require rendering the source document.
+
+The job's source snapshot retains the original bytes and filenames.
+Re-receiving identical input returns the existing job. A competing revision
+or company returns a conflict and leaves the stored job alone.
 
 A new job advances through raw_received, raw_validating, extracting, editing,
 canonical_validating and ready. Input problems stop at needs_attention with

@@ -57,6 +57,7 @@ describe('offline editorial preparation', () => {
     expect(result.original.article).toEqual(source.article);
     expect(result.original.media).toEqual(source.media);
     expect(result.report.article.sourceSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.report.article.extractedSha256).toBe(result.report.article.sourceSha256);
     expect(result.report.article.outputSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(result.report.article.lineChanges.length).toBe(english ? 0 : 4);
     expect(result.canonical.featured?.name).toBe(english ? 'job-2.featured.png' : undefined);
@@ -283,10 +284,17 @@ describe('strict offline RTF', () => {
     const result = jobs.prepare(source.jobId, now);
     expect(result.status).toBe('ready');
     if (result.status !== 'ready') throw new Error(JSON.stringify(result));
-    expect(extractOfflineRtf(original)).toBe(expectedRtfText.trimEnd());
+    const expectedExtracted = expectedRtfText.replace(/\n$/, '');
+    expect(extractOfflineRtf(original)).toBe(expectedExtracted);
     expect(result.canonical.text).toBe(expectedRtfText.replace('1 – Opskrif', '1 - Opskrif'));
     expect(result.original.article).toEqual({ ...source.article, bytes: original });
-    expect(result.report.article.sourceSha256).toBe(createHash('sha256').update(original).digest('hex'));
+    const expectedHashes = {
+      sourceSha256: createHash('sha256').update(original).digest('hex'),
+      extractedSha256: createHash('sha256').update(expectedExtracted, 'utf8').digest('hex'),
+      outputSha256: createHash('sha256').update(result.canonical.text, 'utf8').digest('hex'),
+    };
+    expect(result.report.article).toMatchObject(expectedHashes);
+    expect(new Set(Object.values(expectedHashes)).size).toBe(3);
     expect(parseAdvertorial(result.canonical.text).promotion).toMatchObject({
       kind: 'structured', value: { url: 'https://example.org/fiets?taal=af&groep=2' },
     });
