@@ -14,9 +14,8 @@ same v0.4.0 template headings.
 The library accepts UTF-8 TXT, Markdown and a strict RTF subset with explicit numbered template
 headings and structured CTA fields. It normalizes heading wrappers, surrounding
 whitespace, line endings and the UTF-8 BOM. If the existing parser would omit
-or reinterpret article or CTA copy, the job needs attention. Free-form
-rewrites, DOCX extraction, and substantive copyediting belong to a
-later slice. The media check uses the existing extension, size and signature
+or reinterpret article or CTA copy, the job needs attention. Free-form rewrites and substantive copyediting belong to a later slice.
+Use the DOCX entry point below for Word submissions. The media check uses the existing extension, size and signature
 validation. Full image decoding is outside this slice.
 
 After the CTA, a Google sleutelwoorde section can carry one keyword or
@@ -78,3 +77,44 @@ It rejects text that the existing extractor would change, apart from outer
 whitespace. This deliberately excludes many ordinary Word exports. For
 an unsupported file, supply the explicitly templated copy as UTF-8 TXT
 or Markdown and retain the RTF as the original submission revision.
+
+## Offline DOCX
+
+On Node 24, call `receive` as for other source formats and then await
+`prepareDocx(jobId, now)`. Continue calling synchronous `prepare` for TXT,
+Markdown and supported RTF. DOCX preparation allows one in-flight attempt
+per job. The job can be corrected, retried or cancelled after the attempt
+ends under the existing revision guards.
+
+The DOCX result records extractor `offline-docx@1`, original source ID,
+name and SHA-256, and an explicit extraction outcome. The result's source
+snapshot and revision identify the original file, company and job. The
+extract contains ordered paragraph blocks, declared style IDs, recognizable
+heading or quotation roles, and text, tab and break tokens. Exact extracted
+text and its separate SHA-256 are available for a complete or usable partial
+extract. A failed package carries diagnostics. Unsupported material such as
+tables, links, numbering, tracked revisions and embedded content produces an
+incomplete outcome and requires editorial review.
+
+An unstructured complete extract stays in `needs_attention` with its source
+and extraction artifact. A guarded correction preserves that revision for
+inspection. Canonical preparation also stops for non-template styled headings, styled quotations and
+inline breaks because the canonical parser has no corresponding structure.
+Only complete extracts that pass the canonical, CTA and media checks can
+reach `ready`. Draft ingestion and publication still require their own
+workflow.
+
+The v1 caps are 4 MiB per ZIP archive, 128 entries, 8 MiB expanded per entry
+and 32 MiB expanded overall. XML caps are 2 MiB per parsed part, 8 MiB total,
+64 levels, 150,000 elements and 64 attributes per element. Extracted text is
+limited to 400,000 UTF-8 bytes. The ZIP reader checks local and central
+records, covered byte ranges, CRC32 and actual sizes. Node inflation stops
+at the entry or remaining archive budget and verifies input consumption.
+XML with DTDs or custom entities is rejected. External content is never
+fetched. ZIP64, encrypted files, unsupported methods and malformed packages
+require a fresh export.
+
+Run `npm run test:offline -- --run` on Node 24 for the editorial preparation
+and DOCX acceptance tests. The DOCX fixtures are synthetic. These limits
+describe the offline contract. Intake coverage and operational compatibility
+belong to the separate rollout gate.

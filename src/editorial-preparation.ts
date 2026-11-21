@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { parseAdvertorial } from './article-content';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
+import { extractOfflineDocx, type DocxExtraction } from './offline-docx';
 import { validateImage } from './pipeline-utils';
 
 interface SourceFile {
@@ -68,6 +69,7 @@ interface Snapshot {
   original: Submission;
   revision: string;
   history: HistoryEvent[];
+  extraction?: DocxExtraction & { sourceId: string; sourceName: string; sourceSha256: string };
 }
 
 type Result = Snapshot & (
@@ -106,8 +108,8 @@ function snapshot(source: Submission): Snapshot {
 }
 
 function next(job: Snapshot, state: State, reason?: string): Snapshot {
-  const { original, revision, history } = job;
-  return { original, revision, history: [...history, { state, revision, ...(reason ? { reason } : {}) }] };
+  const { original, revision, history, extraction } = job;
+  return { original, revision, ...(extraction && { extraction }), history: [...history, { state, revision, ...(reason ? { reason } : {}) }] };
 }
 
 function prepareMedia(source: Submission) {
@@ -292,6 +294,7 @@ function validateSubmission(source: Submission, companies: ReadonlySet<string>) 
 export class EditorialPreparation {
   readonly #companies: ReadonlySet<string>;
   readonly #jobs = new Map<string, Result>();
+  readonly #preparingDocx = new Set<string>();
   readonly #previous = new Map<string, Map<string, Result>>();
 
   constructor(companyIds: Iterable<string>) {
@@ -319,18 +322,70 @@ export class EditorialPreparation {
   }
 
   prepare(jobId: string, now: number): Result {
+    const job = this.#start(jobId, now);
+    if (/\.docx$/i.test(job.original.article.name)) throw new Error('Use prepareDocx for DOCX submissions.');
+    return this.#finish(job, now);
+  }
+
+  async prepareDocx(jobId: string, now: number): Promise<Result> {
+    let job = this.#start(jobId, now);
+    const source = job.original;
+    if (!/\.docx$/i.test(source.article.name)) throw new Error('Use prepare for TXT, Markdown or RTF submissions.');
+    this.#preparingDocx.add(jobId);
+    try {
+      validateSubmission(source, this.#companies);
+      job = next(job, 'extracting');
+      job.extraction = {
+        ...await extractOfflineDocx(source.article.bytes),
+        sourceId: source.article.id,
+        sourceName: source.article.name,
+        sourceSha256: sha256(source.article.bytes),
+      };
+      return this.#finish(job, now);
+    } catch (error) {
+      return this.#failure(job, error);
+    } finally {
+      this.#preparingDocx.delete(jobId);
+    }
+  }
+
+  #start(jobId: string, now: number): Snapshot {
     const current = this.#job(jobId);
-    if (current.status !== 'raw_received' && current.status !== 'raw_validating') {
+    if (this.#preparingDocx.has(jobId) || (current.status !== 'raw_received' && current.status !== 'raw_validating')) {
       throw new Error('Preparation requires newly received input or an explicit correction or retry.');
     }
     if (!Number.isFinite(now)) throw new Error('Supply a valid evaluation time in epoch milliseconds.');
-    let job: Snapshot = current.status === 'raw_received' ? next(current, 'raw_validating') : current;
+    return current.status === 'raw_received' ? next(current, 'raw_validating') : current;
+  }
+
+  #finish(initial: Snapshot, now: number): Result {
+    let job = initial;
     const source = job.original;
     try {
-      validateSubmission(source, this.#companies);
+      let extracted;
+      if (job.extraction) {
+        const result = job.extraction;
+        if (result.outcome !== 'complete') {
+          const diagnostic = result.diagnostics[0];
+          throw new InputIssue(diagnostic.code, diagnostic.detail);
+        }
+        // The canonical parser treats each line as a separate paragraph and
+        // has no quotation-role field. Preserve these documents for editing.
+        if (result.paragraphs.some(paragraph => paragraph.role === 'quotation' ||
+            (paragraph.role === 'heading' && !numberedHeading.test(paragraph.tokens.map(token =>
+              token.kind === 'text' ? token.value : ' ').join('').trim())) ||
+            paragraph.tokens.some(token => token.kind === 'break' || (token.kind === 'text' && /[\r\n]/.test(token.value))))) {
+          throw new InputIssue('docx_editorial_reconstruction', 'Review Word headings, quotation styles and inline breaks before canonical preparation.');
+        }
+        extracted = result.text;
+      } else {
+        validateSubmission(source, this.#companies);
+      }
       const featured = prepareMedia(source);
-      job = next(job, 'extracting');
-      const extracted = extract(source.article);
+      if (extracted === undefined) {
+        job = next(job, 'extracting');
+        extracted = extract(source.article);
+      }
       const extractedSha256 = sha256(extracted);
       job = next(job, 'editing');
       const { text, ...changes } = normalize(extracted);
@@ -339,7 +394,7 @@ export class EditorialPreparation {
       if (promotion.image === 'featured' && !featured.output) {
         throw new InputIssue('cta_media_required', 'The CTA explicitly requests the featured image. Select an asset or correct the CTA.');
       }
-      const name = jobId + '.txt';
+      const name = source.jobId + '.txt';
       return this.#save({
         ...next(job, 'ready'), status: 'ready',
         canonical: { name, text, featured: featured.output },
@@ -355,12 +410,16 @@ export class EditorialPreparation {
         publication: publication(source.plannedPublishAt, now),
       });
     } catch (error) {
-      const inputIssue = error instanceof InputIssue || error instanceof OfflineRtfIssue;
-      const status = inputIssue ? 'needs_attention' : 'failed';
-      const reason = inputIssue ? { code: error.code, detail: error.message }
-        : { code: 'preparation_failed', detail: 'A local preparation step failed. Resolve the failure before retrying.' };
-      return this.#save({ ...next(job, status, reason.code), status, reason });
+      return this.#failure(job, error);
     }
+  }
+
+  #failure(job: Snapshot, error: unknown): Result {
+    const inputIssue = error instanceof InputIssue || error instanceof OfflineRtfIssue;
+    const status = inputIssue ? 'needs_attention' : 'failed';
+    const reason = inputIssue ? { code: error.code, detail: error.message }
+      : { code: 'preparation_failed', detail: 'A local preparation step failed. Resolve the failure before retrying.' };
+    return this.#save({ ...next(job, status, reason.code), status, reason });
   }
 
   correct(source: Submission, expectedRevision: string, reason: string): Result {
@@ -393,6 +452,7 @@ export class EditorialPreparation {
 
   #guard(jobId: string, expectedRevision: string, reason: string) {
     const current = this.#job(jobId);
+    if (this.#preparingDocx.has(jobId)) throw new Error('DOCX extraction is in progress.');
     if (current.revision !== expectedRevision || !reason.trim()) throw new Error('Supply the current revision and an explicit reason.');
     return current;
   }
