@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { parseAdvertorial } from './article-content';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
+import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
 import { validateImage } from './pipeline-utils';
 
 interface SourceFile {
@@ -46,6 +47,7 @@ interface Candidate {
   report: {
     contractVersion: '0.4.0';
     article: FileReport & {
+      extractedSha256: string;
       removedUtf8Bom: boolean;
       normalizedLineEndings: boolean;
       addedFinalNewline: boolean;
@@ -131,10 +133,11 @@ function prepareMedia(source: Submission) {
 }
 
 function extract(file: SourceFile) {
-  if (!/\.(txt|md)$/i.test(file.name)) throw new InputIssue('unsupported_file', 'This offline slice accepts UTF-8 TXT and Markdown.');
+  if (!/\.(txt|md|rtf)$/i.test(file.name)) throw new InputIssue('unsupported_file', 'Supply UTF-8 TXT, Markdown or supported RTF.');
   if (!file.bytes.length || file.bytes.length > 400_000) {
     throw new InputIssue('invalid_text', 'Article is empty or exceeds the offline text limit.');
   }
+  if (/\.rtf$/i.test(file.name)) return extractOfflineRtf(file.bytes);
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   try {
     return decoder.decode(file.bytes);
@@ -328,6 +331,7 @@ export class EditorialPreparation {
       const featured = prepareMedia(source);
       job = next(job, 'extracting');
       const extracted = extract(source.article);
+      const extractedSha256 = sha256(extracted);
       job = next(job, 'editing');
       const { text, ...changes } = normalize(extracted);
       job = next(job, 'canonical_validating');
@@ -343,7 +347,7 @@ export class EditorialPreparation {
           contractVersion: '0.4.0',
           article: {
             sourceId: source.article.id, sourceName: source.article.name, sourceSha256: sha256(source.article.bytes),
-            outputName: name, outputSha256: sha256(text), ...changes,
+            extractedSha256, outputName: name, outputSha256: sha256(text), ...changes,
           },
           featured: featured.report,
         },
@@ -351,8 +355,9 @@ export class EditorialPreparation {
         publication: publication(source.plannedPublishAt, now),
       });
     } catch (error) {
-      const status = error instanceof InputIssue ? 'needs_attention' : 'failed';
-      const reason = error instanceof InputIssue ? { code: error.code, detail: error.message }
+      const inputIssue = error instanceof InputIssue || error instanceof OfflineRtfIssue;
+      const status = inputIssue ? 'needs_attention' : 'failed';
+      const reason = inputIssue ? { code: error.code, detail: error.message }
         : { code: 'preparation_failed', detail: 'A local preparation step failed. Resolve the failure before retrying.' };
       return this.#save({ ...next(job, status, reason.code), status, reason });
     }

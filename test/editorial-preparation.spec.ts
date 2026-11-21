@@ -2,6 +2,10 @@
 /// <reference types="node" />
 import af from './fixtures/editorial/Kliënt se kopie.md?raw';
 import en from './fixtures/editorial/submission 9.txt?raw';
+import rtf from './fixtures/editorial/strict-source.rtf?raw';
+import expectedRtfText from './fixtures/editorial/strict-expected.txt?raw';
+import { createHash } from 'node:crypto';
+import { extractOfflineRtf } from '../src/offline-rtf';
 import { describe, expect, it, vi } from 'vitest';
 import { parseAdvertorial } from '../src/article-content';
 import { EditorialPreparation, type Submission } from '../src/editorial-preparation';
@@ -53,6 +57,7 @@ describe('offline editorial preparation', () => {
     expect(result.original.article).toEqual(source.article);
     expect(result.original.media).toEqual(source.media);
     expect(result.report.article.sourceSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.report.article.extractedSha256).toBe(result.report.article.sourceSha256);
     expect(result.report.article.outputSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(result.report.article.lineChanges.length).toBe(english ? 0 : 4);
     expect(result.canonical.featured?.name).toBe(english ? 'job-2.featured.png' : undefined);
@@ -261,5 +266,65 @@ describe('offline editorial preparation', () => {
     expect(jobs.prepare('job-1', now)).toMatchObject({ reason: { code: 'unknown_company' } });
     jobs.receive({ ...submission(true), media: [image, image] });
     expect(jobs.prepare('job-2', now)).toMatchObject({ reason: { code: 'invalid_source_identity' } });
+  });
+});
+
+describe('strict offline RTF', () => {
+  function rtfSubmission(content = rtf): Submission {
+    const source = submission();
+    return { ...source, article: { ...source.article, name: 'Client original.RTF', bytes: bytes(content) } };
+  }
+
+  it('matches independently written text and preserves the original identity and digest', () => {
+    const jobs = preparation();
+    const source = rtfSubmission();
+    const original = source.article.bytes.slice();
+    jobs.receive(source);
+    source.article.bytes.fill(0);
+    const result = jobs.prepare(source.jobId, now);
+    expect(result.status).toBe('ready');
+    if (result.status !== 'ready') throw new Error(JSON.stringify(result));
+    const expectedExtracted = expectedRtfText.replace(/\n$/, '');
+    expect(extractOfflineRtf(original)).toBe(expectedExtracted);
+    expect(result.canonical.text).toBe(expectedRtfText.replace('1 – Opskrif', '1 - Opskrif'));
+    expect(result.original.article).toEqual({ ...source.article, bytes: original });
+    const expectedHashes = {
+      sourceSha256: createHash('sha256').update(original).digest('hex'),
+      extractedSha256: createHash('sha256').update(expectedExtracted, 'utf8').digest('hex'),
+      outputSha256: createHash('sha256').update(result.canonical.text, 'utf8').digest('hex'),
+    };
+    expect(result.report.article).toMatchObject(expectedHashes);
+    expect(new Set(Object.values(expectedHashes)).size).toBe(3);
+    expect(parseAdvertorial(result.canonical.text).promotion).toMatchObject({
+      kind: 'structured', value: { url: 'https://example.org/fiets?taal=af&groep=2' },
+    });
+    expect(result.publication.exception).toBe('date_missing');
+    expect(jobs.receive(rtfSubmission())).toEqual(result);
+  });
+
+  it.each([
+    ['truncated group', rtf.trimEnd().slice(0, -1), 'rtf_malformed'],
+    ['extra group close', rtf + '}', 'rtf_malformed'],
+    ['hidden text', rtf.replace('Bring 2', '\\v Bring 2'), 'rtf_unsupported'],
+    ['optional destination', rtf.replace('Bring 2', '{\\*\\unknown omitted}Bring 2'), 'rtf_unsupported'],
+    ['metadata destination', rtf.replace('Bring 2', '{\\header omitted}Bring 2'), 'rtf_unsupported'],
+    ['alternate encoding', rtf.replace('1252', '1251'), 'rtf_unsupported'],
+    ['raw non-ASCII', rtf.replace('R250', '€250'), 'rtf_encoding'],
+    ['fallback text', rtf.replace('8217?', '8217x'), 'rtf_unsupported'],
+    ['surrogate', rtf.replace('8217?', '-10179?'), 'rtf_unsupported'],
+    ['lossy spacing', rtf.replace('Bring 2', 'Bring  2'), 'rtf_fidelity'],
+    ['lossy blank lines', rtf.replace('\\par\\par', '\\par\\par\\par'), 'rtf_fidelity'],
+    ['unsafe CTA', rtf.replace('https:', 'http:'), 'invalid_cta'],
+  ])('routes %s to attention and permits a guarded correction', (_label, content, code) => {
+    const jobs = preparation();
+    const source = rtfSubmission(content);
+    jobs.receive(source);
+    const blocked = jobs.prepare(source.jobId, now);
+    expect(blocked).toMatchObject({ status: 'needs_attention', reason: { code }, original: { article: source.article } });
+    expect(blocked).not.toHaveProperty('canonical');
+    expect(() => jobs.correct(rtfSubmission(), 'stale', 'Replaced source')).toThrow();
+    jobs.correct(rtfSubmission(), blocked.revision, 'Client supplied corrected RTF');
+    expect(jobs.prepare(source.jobId, now).status).toBe('ready');
+    expect(jobs.get(source.jobId, blocked.revision)).toEqual(blocked);
   });
 });
