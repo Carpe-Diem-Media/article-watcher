@@ -4,6 +4,10 @@ import { parseAdvertorial } from './article-content';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
 import { extractOfflineDocx, type DocxExtraction } from './offline-docx';
+import {
+  buildTransformRequest, copyTransformInputs, digest, limits, proposeWithDeadline, TransformIssue, validateProposal,
+  type Binding, type TransformInputs, type TransformOptions, type TransformReport,
+} from './editorial-transform';
 import { validateImage } from './pipeline-utils';
 
 interface SourceFile {
@@ -65,15 +69,22 @@ interface Candidate {
   };
 }
 
+interface EditorialEvidence {
+  attempts: { attempt: number; inputHash: string; outcome: string; reason?: Reason; report?: TransformReport }[];
+  review?: Candidate & { binding: Binding; transformation: TransformReport };
+  decision?: { binding: Binding; actor: string; reason: string; action: 'approve' | 'reject' };
+}
+
 interface Snapshot {
   original: Submission;
   revision: string;
   history: HistoryEvent[];
+  editorial?: EditorialEvidence;
   extraction?: DocxExtraction & { sourceId: string; sourceName: string; sourceSha256: string };
 }
 
 type Result = Snapshot & (
-  | { status: 'raw_received' | 'raw_validating' | 'extracting' | 'cancelled' }
+  | { status: 'raw_received' | 'raw_validating' | 'extracting' | 'editing' | 'canonical_validating' | 'cancelled' }
   | { status: 'needs_attention' | 'failed'; reason: Reason }
   | ({ status: 'ready' } & Candidate)
 );
@@ -108,8 +119,8 @@ function snapshot(source: Submission): Snapshot {
 }
 
 function next(job: Snapshot, state: State, reason?: string): Snapshot {
-  const { original, revision, history, extraction } = job;
-  return { original, revision, ...(extraction && { extraction }), history: [...history, { state, revision, ...(reason ? { reason } : {}) }] };
+  const { original, revision, history, extraction, editorial } = job;
+  return { original, revision, ...(extraction && { extraction }), ...(editorial && { editorial }), history: [...history, { state, revision, ...(reason ? { reason } : {}) }] };
 }
 
 function prepareMedia(source: Submission) {
@@ -296,8 +307,20 @@ export class EditorialPreparation {
   readonly #jobs = new Map<string, Result>();
   readonly #previous = new Map<string, Map<string, Result>>();
 
-  constructor(companyIds: Iterable<string>) {
+  readonly #transformOptions?: TransformOptions;
+  readonly #processing = new Set<string>();
+  readonly #attemptInputs = new Map<string, { revision: string; inputs: TransformInputs }>();
+  #attempt = 0;
+
+  constructor(companyIds: Iterable<string>, options?: TransformOptions) {
     this.#companies = new Set(companyIds);
+    if (options) {
+      const deadline = options.deadlineMs ?? limits.deadlineMs;
+      if (!Number.isSafeInteger(deadline) || deadline < 1 || deadline > limits.deadlineMs) {
+        throw new Error('Supply a supported transform deadline.');
+      }
+      this.#transformOptions = { ...options, profiles: { ...options.profiles } };
+    }
   }
 
   receive(source: Submission): Result {
@@ -322,12 +345,14 @@ export class EditorialPreparation {
 
   prepare(jobId: string, now: number): Result {
     const job = this.#start(jobId, now);
+    this.#requireDeterministicEntry(job);
     if (/\.docx$/i.test(job.original.article.name)) throw new Error('Use prepareDocx for DOCX submissions.');
     return this.#finish(job, now);
   }
 
   async prepareDocx(jobId: string, now: number): Promise<Result> {
     let job = this.#start(jobId, now);
+    this.#requireDeterministicEntry(job);
     const source = job.original;
     if (!/\.docx$/i.test(source.article.name)) throw new Error('Use prepare for TXT, Markdown or RTF submissions.');
     try {
@@ -346,8 +371,154 @@ export class EditorialPreparation {
     }
   }
 
+  async transform(jobId: string, now: number, inputs: TransformInputs = {}): Promise<Result> {
+    const options = this.#transformOptions;
+    if (!options) throw new Error('Configure the opt-in offline transformation adapter.');
+    let job = this.#start(jobId, now);
+    const source = job.original;
+    this.#processing.add(jobId);
+    const identity = { companyId: source.companyId, jobId, revision: job.revision, attempt: ++this.#attempt };
+    const attempts = [...job.editorial?.attempts ?? []];
+    let inputHash = digest(identity);
+    try {
+      const trusted = copyTransformInputs(inputs);
+      const previous = this.#attemptInputs.get(jobId);
+      inputHash = digest(trusted);
+      if (previous?.revision === job.revision && digest(previous.inputs) !== inputHash) {
+        throw new TransformIssue('authoritative_input_changed', 'Correct the source revision before changing authoritative inputs.');
+      }
+      this.#attemptInputs.set(jobId, { revision: job.revision, inputs: trusted });
+      validateSubmission(source, this.#companies);
+      prepareMedia(source);
+      job = next(job, 'extracting');
+      this.#jobs.set(jobId, { ...job, status: 'extracting' });
+      if (/\.docx$/i.test(source.article.name)) {
+        job.extraction = {
+          ...await extractOfflineDocx(source.article.bytes),
+          sourceId: source.article.id, sourceName: source.article.name, sourceSha256: sha256(source.article.bytes),
+        };
+        if (job.extraction.outcome !== 'complete') {
+          const diagnostic = job.extraction.diagnostics[0];
+          throw new InputIssue(diagnostic.code, diagnostic.detail);
+        }
+      }
+      const docx = job.extraction?.outcome === 'complete' ? job.extraction : undefined;
+      const extracted = docx?.text ?? extract(source.article);
+      const deterministic = this.#finish(job, now, extracted, false);
+      if (deterministic.status === 'ready') {
+        if (trusted.cta) {
+          const approved = parsePromotionCtaLines(trusted.cta.lines);
+          if (!trusted.cta.authority.trim() || digest(approved) !== digest(parseAdvertorial(deterministic.canonical.text).promotion)) {
+            throw new InputIssue('cta_conflict', 'Resolve the conflict between source and approved CTA.');
+          }
+        }
+        attempts.push({ attempt: identity.attempt, inputHash, outcome: 'deterministic_ready' });
+        return this.#save({ ...deterministic, editorial: { attempts } });
+      }
+      if (deterministic.status !== 'needs_attention' ||
+          !['malformed_article', 'docx_editorial_reconstruction', 'missing_structured_cta', 'ambiguous_text'].includes(deterministic.reason.code)) {
+        if (deterministic.status !== 'needs_attention' && deterministic.status !== 'failed') throw new Error('Unexpected preparation state.');
+        throw new TransformIssue(deterministic.reason.code, deterministic.reason.detail, deterministic.status === 'failed');
+      }
+      const context = buildTransformRequest(identity, sha256(source.article.bytes), sha256(extracted), extracted,
+        docx, Object.hasOwn(options.profiles, source.companyId) ? options.profiles[source.companyId] : undefined, trusted);
+      inputHash = digest(context);
+      job = next(job, 'editing');
+      this.#jobs.set(jobId, { ...job, status: 'editing' });
+      const response = await proposeWithDeadline(options, context.request);
+      job = next(job, 'canonical_validating');
+      this.#jobs.set(jobId, { ...job, status: 'canonical_validating' });
+      const proposal = validateProposal(response, context);
+      const candidate = this.#candidate(job.original, now, extracted, proposal.text);
+      if (digest(parseAdvertorial(candidate.canonical.text)) !== digest(proposal.expected)) {
+        throw new InputIssue('canonical_round_trip', 'The canonical parser would reinterpret proposed copy.');
+      }
+      const binding: Binding = {
+        ...identity, candidateHash: sha256(candidate.canonical.text),
+        reportHash: digest({ preparation: candidate.report, transformation: proposal.report }),
+      };
+      const reason = { code: 'editorial_review_required', detail: 'Review the exact candidate and source changes.' };
+      attempts.push({ attempt: identity.attempt, inputHash, outcome: reason.code, report: proposal.report });
+      return this.#save({
+        ...next(job, 'needs_attention', reason.code), status: 'needs_attention', reason,
+        editorial: { attempts, review: { ...candidate, binding, transformation: proposal.report } },
+      });
+    } catch (error) {
+      const failure = this.#failure(job, error, false);
+      if (failure.status !== 'failed' && failure.status !== 'needs_attention') throw error;
+      attempts.push({ attempt: identity.attempt, inputHash, outcome: failure.reason.code, reason: failure.reason });
+      return this.#save({ ...failure, editorial: { attempts } });
+    } finally {
+      this.#processing.delete(jobId);
+    }
+  }
+
+  approveTransform(binding: Binding, actor: string, reason: string): Result {
+    return this.#decide(binding, actor, reason, 'approve');
+  }
+
+  rejectTransform(binding: Binding, actor: string, reason: string): Result {
+    return this.#decide(binding, actor, reason, 'reject');
+  }
+
+  #decide(binding: Binding, actor: string, reason: string, action: 'approve' | 'reject'): Result {
+    const current = this.#guard(binding.jobId, binding.revision, reason);
+    const evidence = current.editorial;
+    const review = evidence?.review;
+    if (current.status !== 'needs_attention' || current.reason.code !== 'editorial_review_required' || !review ||
+      Object.keys(binding).length !== Object.keys(review.binding).length ||
+      !Object.entries(review.binding).every(([key, value]) => binding[key as keyof Binding] === value)) {
+      throw new Error('Review requires the exact current artifact binding.');
+    }
+    const jobId = review.binding.jobId;
+    this.#processing.add(jobId);
+    try {
+      if (!actor.trim() || this.#transformOptions?.authorize({ ...review.binding, actor, action }) !== true) {
+        throw new Error('The editor is not authorized for this company and job.');
+      }
+      const { canonical, report, transformation, publication: publicationState, ingestion } = review;
+      const source = current.original;
+      const docx = current.extraction?.outcome === 'complete' ? current.extraction : undefined;
+      const extracted = docx?.text ?? extract(source.article);
+      const pinned = this.#attemptInputs.get(jobId);
+      if (pinned?.revision !== current.revision) throw new Error('Authoritative inputs changed.');
+      const context = buildTransformRequest(transformation.identity, sha256(source.article.bytes), sha256(extracted),
+        extracted, docx, this.#transformOptions.profiles[source.companyId], pinned.inputs);
+      const replay = validateProposal(JSON.stringify({
+        version: 1, kind: 'proposal', diagnostics: transformation.diagnostics,
+        blocks: transformation.changes.map(({ role, after, refs }) => ({ role, text: after, refs })),
+      }), context);
+      const check = this.#candidate(source, publicationState.evaluatedAtMs, extracted, replay.text);
+      if (check.canonical.text !== canonical.text ||
+          digest(check.report) !== digest(report) || digest(replay.report) !== digest(transformation) ||
+          digest(parseAdvertorial(check.canonical.text)) !== digest(replay.expected) ||
+          review.binding.candidateHash !== sha256(canonical.text) ||
+          review.binding.reportHash !== digest({ preparation: report, transformation })) {
+        throw new Error('The artifact failed deterministic approval checks.');
+      }
+      const editorial = { attempts: evidence.attempts, decision: { binding: { ...review.binding }, actor, reason: reason.trim(), action } };
+      if (action === 'reject') {
+        const rejection = { code: 'editorial_rejected', detail: 'Correct the source revision or cancel the job.' };
+        return this.#save({ ...next(current, 'needs_attention', rejection.code), status: 'needs_attention', reason: rejection, editorial });
+      }
+      return this.#save({
+        ...next(current, 'ready'), status: 'ready', canonical, report,
+        publication: publicationState, ingestion, editorial,
+      });
+    } finally {
+      this.#processing.delete(jobId);
+    }
+  }
+
+  #requireDeterministicEntry(job: Snapshot) {
+    if (this.#attemptInputs.get(job.original.jobId)?.revision === job.revision) {
+      throw new Error('Retry the current revision through the editorial transformation entry point.');
+    }
+  }
+
   #start(jobId: string, now: number): Snapshot {
     const current = this.#job(jobId);
+    if (this.#processing.has(jobId)) throw new Error('Preparation is in progress.');
     if (current.status !== 'raw_received' && current.status !== 'raw_validating') {
       throw new Error('Preparation requires newly received input or an explicit correction or retry.');
     }
@@ -355,11 +526,11 @@ export class EditorialPreparation {
     return current.status === 'raw_received' ? next(current, 'raw_validating') : current;
   }
 
-  #finish(initial: Snapshot, now: number): Result {
+  #finish(initial: Snapshot, now: number, suppliedText?: string, persist = true): Result {
     let job = initial;
     const source = job.original;
     try {
-      let extracted;
+      let extracted = suppliedText;
       if (job.extraction) {
         const result = job.extraction;
         if (result.outcome !== 'complete') {
@@ -386,40 +557,45 @@ export class EditorialPreparation {
         job = next(job, 'extracting');
         extracted = extract(source.article);
       }
-      const extractedSha256 = sha256(extracted);
-      job = next(job, 'editing');
-      const { text, ...changes } = normalize(extracted);
-      job = next(job, 'canonical_validating');
-      const promotion = validateCanonical(text);
-      if (promotion.image === 'featured' && !featured.output) {
-        throw new InputIssue('cta_media_required', 'The CTA explicitly requests the featured image. Select an asset or correct the CTA.');
-      }
-      const name = source.jobId + '.txt';
-      return this.#save({
-        ...next(job, 'ready'), status: 'ready',
-        canonical: { name, text, featured: featured.output },
-        report: {
-          contractVersion: '0.4.0',
-          article: {
-            sourceId: source.article.id, sourceName: source.article.name, sourceSha256: sha256(source.article.bytes),
-            extractedSha256, outputName: name, outputSha256: sha256(text), ...changes,
-          },
-          featured: featured.report,
-        },
-        ingestion: { state: 'not_started' },
-        publication: publication(source.plannedPublishAt, now),
-      });
+      job = next(next(job, 'editing'), 'canonical_validating');
+      const candidate = this.#candidate(source, now, extracted, undefined, featured);
+      const ready: Result = { ...next(job, 'ready'), status: 'ready', ...candidate };
+      return persist ? this.#save(ready) : ready;
     } catch (error) {
-      return this.#failure(job, error);
+      return this.#failure(job, error, persist);
     }
   }
 
-  #failure(job: Snapshot, error: unknown): Result {
-    const inputIssue = error instanceof InputIssue || error instanceof OfflineRtfIssue;
-    const status = inputIssue ? 'needs_attention' : 'failed';
-    const reason = inputIssue ? { code: error.code, detail: error.message }
+  #candidate(source: Submission, now: number, extracted: string, proposal?: string, featured = prepareMedia(source)): Candidate {
+    const { text, ...changes } = normalize(proposal ?? extracted);
+    const promotion = validateCanonical(text);
+    if (promotion.image === 'featured' && !featured.output) {
+      throw new InputIssue('cta_media_required', 'The CTA explicitly requests the featured image. Select an asset or correct the CTA.');
+    }
+    const name = source.jobId + '.txt';
+    return {
+      canonical: { name, text, featured: featured.output },
+      report: {
+        contractVersion: '0.4.0',
+        article: {
+          sourceId: source.article.id, sourceName: source.article.name, sourceSha256: sha256(source.article.bytes),
+          extractedSha256: sha256(extracted), outputName: name, outputSha256: sha256(text), ...changes,
+        },
+        featured: featured.report,
+      },
+      ingestion: { state: 'not_started' },
+      publication: publication(source.plannedPublishAt, now),
+    };
+  }
+
+  #failure(job: Snapshot, error: unknown, persist = true): Result {
+    const issue = error instanceof SourcePromotionError ? new InputIssue('invalid_cta', error.message)
+      : error instanceof InputIssue || error instanceof OfflineRtfIssue || error instanceof TransformIssue ? error : undefined;
+    const status = issue && !(issue instanceof TransformIssue && issue.failed) ? 'needs_attention' : 'failed';
+    const reason = issue ? { code: issue.code, detail: issue.message }
       : { code: 'preparation_failed', detail: 'A local preparation step failed. Resolve the failure before retrying.' };
-    return this.#save({ ...next(job, status, reason.code), status, reason });
+    const result: Result = { ...next(job, status, reason.code), status, reason };
+    return persist ? this.#save(result) : result;
   }
 
   correct(source: Submission, expectedRevision: string, reason: string): Result {
@@ -447,11 +623,17 @@ export class EditorialPreparation {
   cancel(jobId: string, expectedRevision: string, reason: string): Result {
     const current = this.#guard(jobId, expectedRevision, reason);
     if (current.status === 'cancelled' || current.status === 'ready') throw new Error('Preparation already reached a terminal state.');
-    return this.#save({ ...next(current, 'cancelled', reason.trim()), status: 'cancelled' });
+    const cancelled = next(current, 'cancelled', reason.trim());
+    if (cancelled.editorial) {
+      const { attempts, decision } = cancelled.editorial;
+      cancelled.editorial = { attempts, ...(decision && { decision }) };
+    }
+    return this.#save({ ...cancelled, status: 'cancelled' });
   }
 
   #guard(jobId: string, expectedRevision: string, reason: string) {
     const current = this.#job(jobId);
+    if (this.#processing.has(jobId)) throw new Error('Editorial processing is in progress.');
     if (current.status === 'extracting') throw new Error('DOCX extraction is in progress.');
     if (current.revision !== expectedRevision || !reason.trim()) throw new Error('Supply the current revision and an explicit reason.');
     return current;

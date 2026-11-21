@@ -448,3 +448,55 @@ it('exposes extracting while awaiting the extractor and guards competing transit
     extractor.mockRestore();
   }
 });
+
+it('offers complete unstructured DOCX to the opt-in editor with native run spans', async () => {
+  const paragraphs = ['Werkswinkel', 'Leer iets nuuts.', 'Besonderhede', 'Die span help.'];
+  const xml = paragraphs.slice(0, 3).map(p).join('') +
+    '<w:p><w:r><w:t xml:space="preserve">Die span </w:t></w:r><w:r><w:t>help.</w:t></w:r></w:p>';
+  const propose = vi.fn(async () => JSON.stringify({
+    version: 1, kind: 'proposal', diagnostics: [],
+    blocks: paragraphs.map((text, index) => ({
+      role: ['headline', 'summary', 'heading', 'body'][index],
+      text,
+      refs: index === 3 ? [
+        { paragraph: index, run: 0, start: 0, end: 9 },
+        { paragraph: index, run: 1, start: 0, end: 5 },
+      ] : [{ paragraph: index, run: 0, start: 0, end: text.length }],
+    })),
+  }));
+  const preparation = new EditorialPreparation(['fixture'], {
+    profiles: { fixture: 'af' }, propose, authorize: () => false,
+  });
+  const submission = {
+    jobId: 'docx-fixture', companyId: 'fixture', media: [], featured: { waiver: 'Fixture' },
+    article: { id: 'source', name: 'article.docx', bytes: article(xml) },
+  };
+  preparation.receive(submission);
+  const fields = [
+    'CTA opskrif: Winkel', 'CTA teks: Besoek die winkel.', 'CTA bestemming: https://example.com/winkel',
+    'CTA knoppie: Besoek', 'CTA slot: Koop aanlyn.',
+  ];
+  const pending = preparation.transform(submission.jobId, 0, { cta: { authority: 'Fixture', lines: fields } });
+  expect(preparation.get(submission.jobId).status).toBe('extracting');
+  const result = await pending;
+  expect(result).toMatchObject({
+    status: 'needs_attention', extraction: { outcome: 'complete' },
+    editorial: { review: { canonical: { text: [
+      '1 - Opskrif', paragraphs[0], '2 - Samevatting van artikel', paragraphs[1],
+      '3 - Subopskrif 1', ...paragraphs.slice(2), '4 - Oproep tot aksie', ...fields, '',
+    ].join('\n') } } },
+  });
+  expect(result.editorial?.review?.transformation.changes[3].refs).toEqual([
+    { paragraph: 3, run: 0, start: 0, end: 9 },
+    { paragraph: 3, run: 1, start: 0, end: 5 },
+  ]);
+  const incomplete = {
+    ...submission, jobId: 'incomplete',
+    article: { ...submission.article, bytes: article(xml + '<w:tbl/>') },
+  };
+  preparation.receive(incomplete);
+  expect(await preparation.transform(incomplete.jobId, 0)).toMatchObject({
+    status: 'needs_attention', extraction: { outcome: 'incomplete' },
+  });
+  expect(propose).toHaveBeenCalledTimes(1);
+});
