@@ -11,11 +11,11 @@ the job ID and evaluation time in epoch milliseconds. See the offline spec
 for example submissions, including Afrikaans and English prose under the
 same v0.4.0 template headings.
 
-The library accepts UTF-8 TXT and Markdown with explicit numbered template
+The library accepts UTF-8 TXT, Markdown and a strict RTF subset with explicit numbered template
 headings and structured CTA fields. It normalizes heading wrappers, surrounding
 whitespace, line endings and the UTF-8 BOM. If the existing parser would omit
 or reinterpret article or CTA copy, the job needs attention. Free-form
-rewrites, RTF and DOCX extraction, and substantive copyediting belong to a
+rewrites, DOCX extraction, and substantive copyediting belong to a
 later slice. The media check uses the existing extension, size and signature
 validation. Full image decoding is outside this slice.
 
@@ -50,3 +50,23 @@ invalid and past or due-now timestamps are publication exceptions. They leave
 a safe candidate ready for draft ingestion. Scheduling and publication require
 separate editorial authorization. The offline library contains no integration
 with the Worker, WordPress, SharePoint, Teams or D1.
+
+## Strict offline RTF
+
+Supply a single ASCII-encoded RTF 1 document beginning with
+`{\rtf1\ansi`. The header may declare Windows-1252 and one Unicode fallback
+character, in that order. Represent non-ASCII text with printable
+Windows-1252 hex escapes or signed BMP Unicode escapes followed by a
+literal question mark fallback. Use `\par` and `\line` for text boundaries.
+Physical CR and LF in the RTF source are formatting whitespace. Balanced
+nested groups and bold, italic, underline and paragraph resets are supported.
+Escaped braces, backslashes and the supported quote and dash controls retain
+their text values.
+
+The adapter rejects raw non-ASCII bytes, unknown control words, alternate
+encodings, surrogate code units, malformed groups and every destination
+group, including font tables, fields, headers, tracked changes and objects.
+It rejects text that the existing extractor would change, apart from outer
+whitespace. This deliberately excludes many ordinary Word exports. For
+an unsupported file, supply the explicitly templated copy as UTF-8 TXT
+or Markdown and retain the RTF as the original submission revision.

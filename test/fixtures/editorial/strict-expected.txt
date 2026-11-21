@@ -1,0 +1,18 @@
+1 – Opskrif
+Herstel jou fiets
+
+2 - Samevatting van artikel
+Leer hoe om jou bande reg te maak.
+
+3 - Subopskrif 1
+Bring jou fiets
+Die reëls is eenvoudig: “Bring 2 bande.”
+Keep the receipt for R250. Use ’n bandligter.
+
+4 - Oproep tot aksie
+CTA Opskrif: Fietswerkswinkel
+CTA Teks: Lees wat jy moet saambring.
+CTA Bestemming: https://example.org/fiets?taal=af&groep=2
+CTA Knoppie: Lees meer
+CTA Slot: Sien jou daar.
+CTA Beeld: none
