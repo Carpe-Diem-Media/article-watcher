@@ -1,0 +1,43 @@
+# Offline editorial preparation
+
+VAW-28A provides a local library for testing Pipeline A from an original
+submission to an Article Watcher v0.4.0 candidate.
+
+Create an EditorialPreparation instance with the known company IDs. Call
+receive with a stable job ID, assigned company ID, original article filename
+and bytes, and the job's media files. Supply each file's source ID and select
+the featured image by that ID or record an explicit waiver. Call prepare with
+the job ID and evaluation time in epoch milliseconds. See the offline spec
+for example submissions, including Afrikaans and English prose under the
+same v0.4.0 template headings.
+
+The library accepts UTF-8 TXT and Markdown with explicit numbered template
+headings and structured CTA fields. It normalizes heading wrappers, surrounding
+whitespace, line endings and the UTF-8 BOM. If the existing parser would omit
+or reinterpret article or CTA copy, the job needs attention. Free-form
+rewrites, RTF and DOCX extraction, and substantive copyediting belong to a
+later slice. The media check uses the existing extension, size and signature
+validation. Full image decoding is outside this slice.
+
+The returned candidate has its own job-based filename. Its change report
+lists the original and output names, SHA-256 digests, formatting edits and
+featured image selection or waiver. The original bytes and filenames remain
+available in the job's source snapshot. Re-receiving identical input returns
+the existing job. A competing revision or company returns a conflict and
+leaves the stored job alone.
+
+A new job advances through raw_received, raw_validating, extracting, editing,
+canonical_validating and ready. Input problems stop at needs_attention with
+a reason. Correct that state with a new same-company revision, the expected
+current revision and a reason. An unexpected local error stops at failed and
+requires an explicit retry of the same revision. Cancel accepts a reason and
+the current revision before ready. Ready and cancelled are terminal for
+preparation. The process keeps previous corrected revisions in memory.
+Persistence and cross-process deduplication belong to the integration work.
+
+Ready means that the candidate passed preparation. Draft ingestion stays
+not_started and publication stays awaiting_editorial_authorization. Missing,
+invalid and past or due-now timestamps are publication exceptions. They leave
+a safe candidate ready for draft ingestion. Scheduling and publication require
+separate editorial authorization. The offline library contains no integration
+with the Worker, WordPress, SharePoint, Teams or D1.
