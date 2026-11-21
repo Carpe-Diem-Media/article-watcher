@@ -1,0 +1,18 @@
+1 - Opskrif
+Repair your own bicycle
+
+2 - Samevatting van artikel
+The workshop shows you how to fix a flat tyre.
+
+3 - Subopskrif 1
+Bring your bicycle
+You can practise on your own bicycle.
+The workshop demonstrates how to use a tyre lever.
+
+4 - Oproep tot aksie
+CTA Opskrif: Bicycle repair workshop
+CTA Teks: Read what you need to bring.
+CTA Bestemming: https://example.org/bicycles?lang=en
+CTA Knoppie: Read more
+CTA Slot: See you at the workshop.
+CTA Beeld: featured
