@@ -19,6 +19,15 @@ rewrites, RTF and DOCX extraction, and substantive copyediting belong to a
 later slice. The media check uses the existing extension, size and signature
 validation. Full image decoding is outside this slice.
 
+After the CTA, a Google sleutelwoorde section can carry one keyword or
+phrase per line with a single adjacent hash, such as #Fiets Herstel. The
+library verifies that the production parser returns every keyword in order.
+A spaced hash can be read as a Markdown heading and requires clarification.
+The parser has no output fields for Hashtags or Teikenmark content. Empty
+placeholders are accepted. Populated sections, duplicate sections and
+trailing headings with extra text require editorial attention. The source
+snapshot retains the original metadata for correction.
+
 The returned candidate has its own job-based filename. Its change report
 lists the original and output names, SHA-256 digests, formatting edits and
 featured image selection or waiver. The original bytes and filenames remain

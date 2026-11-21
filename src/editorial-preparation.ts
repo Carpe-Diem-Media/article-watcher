@@ -171,6 +171,50 @@ function normalize(extracted: string) {
   };
 }
 
+interface CanonicalBlock {
+  heading: string;
+  lines: string[];
+}
+
+function validateTrailingMetadata(blocks: CanonicalBlock[], parsedKeywords: string[]) {
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+  for (const { heading, lines } of blocks) {
+    const title = heading.replace(/^\d{1,3} - /, '');
+    const kind = title.toLowerCase();
+    // The parser accepts suffixes on these headings but never returns them.
+    if (!['google sleutelwoorde', 'hashtags', 'teikenmark'].includes(kind)) {
+      throw new InputIssue('unsupported_metadata_heading', 'The parser would discard part of the trailing heading: ' + heading);
+    }
+    if (seen.has(kind)) {
+      throw new InputIssue('duplicate_metadata_section', 'Use only one trailing ' + title + ' section.');
+    }
+    seen.add(kind);
+    if (kind !== 'google sleutelwoorde') {
+      if (lines.length) {
+        throw new InputIssue('unsupported_campaign_metadata', 'The v0.4.0 parser has no output field for content in ' + heading + '.');
+      }
+      continue;
+    }
+
+    for (const [index, line] of lines.entries()) {
+      const location = heading + ', entry ' + (index + 1);
+      if (/^#{1,6}\s/.test(line)) {
+        throw new InputIssue('ambiguous_keyword', location + ' resembles a Markdown heading and will be stripped by the parser.');
+      }
+      // One adjacent hash marks a keyword. Keep the source spelling in the
+      // candidate and compare every decoded value and its order to the parser.
+      if (!/^#[^#\s]/.test(line)) {
+        throw new InputIssue('invalid_keyword', location + ' must start with one # immediately followed by the keyword.');
+      }
+      keywords.push(line.slice(1));
+    }
+  }
+  if (keywords.length !== parsedKeywords.length || keywords.some((keyword, index) => keyword !== parsedKeywords[index])) {
+    throw new InputIssue('invalid_keyword', 'The v0.4.0 parser would omit or reinterpret a Google sleutelwoorde entry.');
+  }
+}
+
 function validateCanonical(text: string) {
   let article;
   try {
@@ -185,24 +229,25 @@ function validateCanonical(text: string) {
 
   // The production parser tolerates preambles and skips template instructions.
   // Refuse a candidate if it would silently lose or reinterpret core copy.
-  const blocks: string[][] = [];
+  const blocks: CanonicalBlock[] = [];
   for (const line of text.split('\n').filter(Boolean)) {
-    if (numberedHeading.test(line)) blocks.push([]);
-    else if (blocks.length) blocks[blocks.length - 1].push(line);
+    if (numberedHeading.test(line)) blocks.push({ heading: line, lines: [] });
+    else if (blocks.length) blocks[blocks.length - 1].lines.push(line);
     else throw new InputIssue('ambiguous_text', 'Resolve text before the first template heading.');
   }
   const coreLines = [[article.headline], [article.summary], ...article.sections.map(section => [section.heading, ...section.paragraphs])];
   const bodyMatches = coreLines.every((expected, index) => {
-    const actual = index === 1 ? [blocks[index]?.join(' ')] : blocks[index];
+    const actual = index === 1 ? [blocks[index]?.lines.join(' ')] : blocks[index]?.lines;
     return JSON.stringify(actual) === JSON.stringify(expected);
   });
   let ctaMatches = false;
   try {
-    ctaMatches = JSON.stringify(parsePromotionCtaLines(blocks[coreLines.length] ?? [])) === JSON.stringify(article.promotion);
+    ctaMatches = JSON.stringify(parsePromotionCtaLines(blocks[coreLines.length]?.lines ?? [])) === JSON.stringify(article.promotion);
   } catch (error) {
     if (!(error instanceof SourcePromotionError)) throw error;
   }
   if (!bodyMatches || !ctaMatches) throw new InputIssue('ambiguous_text', 'The parser would omit or reinterpret article or CTA text.');
+  validateTrailingMetadata(blocks.slice(coreLines.length + 1), article.seoKeywords);
   const { url } = article.promotion.value;
   // Reject URL spellings that rely on WHATWG repair or bypass the legacy
   // hostname suffix checks via a trailing DNS root dot.
