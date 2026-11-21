@@ -92,6 +92,44 @@ describe('offline editorial preparation', () => {
     expect(jobs.get('job-1')).not.toHaveProperty('canonical');
   });
 
+  it('preserves explicit Google keyword phrases and empty optional placeholders', () => {
+    const jobs = preparation();
+    const tail = '## 5 - Google sleutelwoorde\n#Fiets Herstel\n#Werkswinkel\n6 - Hashtags\n7 - Teikenmark\n';
+    const source = edit(submission(), text => text + tail);
+    jobs.receive(source);
+    const result = jobs.prepare(source.jobId, now);
+    if (result.status !== 'ready') throw new Error('Expected a candidate');
+    expect(result.canonical.text).toContain(tail.replace('## 5', '5'));
+    expect(parseAdvertorial(result.canonical.text).seoKeywords).toEqual(['Fiets Herstel', 'Werkswinkel']);
+  });
+
+  it.each([
+    ['5 - Google sleutelwoorde\nBelangrike sleutelwoord', 'invalid_keyword', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde\n#Fiets\nBelangrike sleutelwoord', 'invalid_keyword', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde\n# Fiets Herstel', 'ambiguous_keyword', 'Markdown'],
+    ['5 - Google sleutelwoorde\n### Fiets Herstel', 'ambiguous_keyword', 'Markdown'],
+    ['5 - Google sleutelwoorde\n**#Fiets**', 'invalid_keyword', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde\n#', 'invalid_keyword', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde\n##Fiets', 'invalid_keyword', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde\n#Fiets\n6 - Google sleutelwoorde\n#Herstel', 'duplicate_metadata_section', 'Google sleutelwoorde'],
+    ['5 - Google sleutelwoorde (Gewysig)\n#Fiets', 'unsupported_metadata_heading', 'Gewysig'],
+    ['5 - Hashtags\n#Fiets', 'unsupported_campaign_metadata', 'Hashtags'],
+    ['5 - Hashtags: #Fiets', 'unsupported_metadata_heading', '#Fiets'],
+    ['5 - Teikenmark\nGauteng', 'unsupported_campaign_metadata', 'Teikenmark'],
+    ['5 - Teikenmark\nTeks 2', 'unsupported_campaign_metadata', 'Teikenmark'],
+    ['5 - Veldtognotas\nKontak die kliënt', 'malformed_article', 'unrecognised numbered heading'],
+  ])('routes unrepresentable trailing data to needs_attention (%s)', (tail, code, detail) => {
+    const jobs = preparation();
+    const source = edit(submission(), text => text + tail);
+    jobs.receive(source);
+    const result = jobs.prepare(source.jobId, now);
+    expect(result).toMatchObject({
+      status: 'needs_attention', original: { article: { bytes: source.article.bytes } },
+      reason: { code, detail: expect.stringContaining(detail) },
+    });
+    expect(result).not.toHaveProperty('canonical');
+  });
+
   it.each([
     ['2026-11-21T11:59:59+02:00', 'late_submission'],
     ['2026-11-21T12:00:00+02:00', 'late_submission'],
