@@ -119,3 +119,77 @@ Run `npm run test:offline -- --run` on Node 24 for the editorial preparation
 and DOCX acceptance tests. The DOCX fixtures are synthetic. These limits
 describe the offline contract. Intake coverage and operational compatibility
 belong to the separate rollout gate.
+
+## Opt-in editorial transformation
+
+VAW-28D adds `transform(jobId, now, inputs)` to the offline library. Configure
+the constructor with a company-to-language map (`af` or `en`), an injected
+`propose(request, signal)` adapter, and a company/job-scoped `authorize`
+callback. The existing synchronous and DOCX entry points remain available.
+The opt-in path first tries deterministic preparation and does not call
+the adapter for a lossless canonical result or a failed/incomplete extract.
+
+Use an injected mock with synthetic data. The request contains instructions,
+a versioned language profile, identity and hashes, plus source paragraphs
+as data. The adapter has no tool interface. Return a JSON string tagged
+`proposal` or `cannot_transform` with `version: 1`. A proposal has ordered
+`blocks` and `diagnostics`. Each block carries `role`, `text` and `refs`.
+Roles are `headline`, `summary`, `heading` and `body`. References use
+zero-based `paragraph` and `run` IDs and half-open UTF-16 `start` and `end`
+offsets into the exact run. Diagnostics identify a source `paragraph` and
+give a `detail`. For text, Markdown and strict RTF, each extracted nonblank
+line has one synthetic run. For DOCX, references address native runs.
+
+Version 1 reconstructs roles from existing copy. It permits final-period
+adjustments and exact synthetic spelling substitutions. Arbitrary new
+wording, omissions, reordering, splits, merges and invented summaries or
+headings require source correction. A valid proposal preserves complete
+runs in order. Explicit roles stay bound to their source paragraphs.
+Protected paragraphs retain their text and order, including price/product
+context. Inferred multiple sections with protected body claims require
+explicit source boundaries. The validators detect many literal and
+context changes. Human review is still required for every model proposal.
+These checks establish source fidelity within the supported operations.
+They establish neither real-world claim accuracy nor model editorial quality.
+
+Use labelled CTA lines in the source or pass `inputs.cta` with the fixture
+caller’s approved `authority` reference and exact `lines`. The trusted caller
+establishes that authority. The offline library records it, checks any source
+CTA for conflicts, validates structured fields and never asks the model to
+supply them. `inputs.protectedLiterals` can pin source names, products and
+terms. Styled quotation roles, semantic DOCX runs and inline breaks that
+cannot round-trip require correction. Plain-text quotations stay intact.
+Both opt-in paths accept bare template markers and the known
+`Subopskrif N (van M)` section-count suffix, with `M` between 1 and 24.
+Other marker suffixes require correction. Move meaningful text into the
+article body. Quotation roles, semantic run roles and inline breaks also
+require correction on a marker.
+
+The v1 envelope limits request and response JSON to 256,000 UTF-8 bytes
+each. The request allows at most 512 source paragraphs, 2,048 runs and 128
+protected literals. A proposal allows 512 output blocks, 2,048 references and
+32 diagnostics. Output fields and textual input metadata are limited to
+6,000 UTF-16 code units per line. The existing 100,000-code-unit canonical
+limit and the CTA, section and extraction limits also apply. The default
+adapter deadline is 5,000 ms and can be shortened to at least 1 ms. A timeout
+aborts the supplied signal and discards late responses. Synchronous checks
+are bounded by size and count limits. A local callback must yield for a
+JavaScript timer to fire.
+
+`get` and duplicate intake expose the current extracting or editing state.
+A schema or adapter failure requires a guarded retry with the same revision
+and pinned inputs. A hard source or content diagnostic requires a guarded
+correction. A valid proposal lives under `editorial.review` with the canonical
+preview, source/output hashes, field provenance, changes and exact binding.
+Call `approveTransform(binding, actor, reason)` or
+`rejectTransform(binding, actor, reason)`. The binding includes company,
+job, revision, attempt, candidate SHA-256 and report SHA-256. Approval
+revalidates the proposal against pinned source and CTA data. A rejection
+retains the report for correction and removes the review-only candidate.
+Correction retains previous revisions. Every returned state and adapter
+request is detached from stored evidence.
+
+Offline readiness keeps ingestion at `not_started` and publication at
+`awaiting_editorial_authorization`. This interface is in-memory and uses
+fixture-injected authorization. Gate B and live model rollout require
+separate approval.
