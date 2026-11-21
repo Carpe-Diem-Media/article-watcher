@@ -9,7 +9,7 @@ import {
   type GraphFile,
 } from './pipeline-utils';
 import type { Env, ClientConfig, FormattedArticle, ScanOptions, ScanSummary } from './index';
-import { parseAdvertorial } from './article-content';
+import { buildArticleHtml, parseAdvertorial } from './article-content';
 import { SourcePromotionError, type PromotionSpec } from './promo-cta';
 
 const ROOT_FOLDER_ID = '01LCOY4GWJN6DHJ2ZZWJG32E6AOSE2LG2B';
@@ -210,9 +210,48 @@ async function moveAndVerify(token: string, driveId: string, fileId: string,
   if (after.parentReference?.id !== archiveFolder) throw new Error('Graph did not confirm destination folder');
 }
 
+export interface PreparedImport {
+  key: string;
+  digest: string;
+  article: { name: string; text: string };
+  image?: { name: string; bytes: Uint8Array };
+  readyFolder: string;
+  archiveFolder: string;
+  requestedDate: string | null;
+  /** Return null only after an authoritative lookup confirms no draft exists. */
+  findDraft(): Promise<number | null>;
+  verifyDraft(job: ArticleJob): Promise<void>;
+  archive(): Promise<void>;
+}
+
+export async function importPreparedArticle(env: Env, client: ClientConfig, prepared: PreparedImport,
+  deps: PipelineDependencies) {
+  const parsed = parseAdvertorial(prepared.article.text);
+  if (parsed.promotion.kind !== 'structured') throw new Error('An approved structured CTA is required');
+  if (prepared.image) validateImage(prepared.image.bytes, prepared.image.name);
+  if (parsed.promotion.value.image === 'featured' && !prepared.image) throw new Error('CTA requires featured media');
+  const source = { id: prepared.key, eTag: prepared.digest, name: prepared.article.name, createdDateTime: nowIso() };
+  const image = prepared.image && { id: prepared.key + ':featured', eTag: prepared.digest, name: prepared.image.name };
+  await insertJob(env, client.company_slug, source, prepared.readyFolder, prepared.archiveFolder, image ?? null);
+  const existing = await sqlJob(env, source.id);
+  if (!existing || existing.source_etag !== source.eTag || existing.client_slug !== client.company_slug)
+    throw new Error('Prepared revision conflicts with the existing ingestion claim');
+  const job = await acquireJob(env, source.id, source.eTag);
+  if (!job) return existing;
+  try {
+    await processClaimedJob(env, client, '', job, deps, prepared);
+  } catch (error) {
+    await recordFailure(env, (await sqlJob(env, source.id)) ?? job, error);
+    throw error;
+  } finally {
+    await updateJob(env, source.id, { lease_until: null });
+  }
+  return (await sqlJob(env, source.id))!;
+}
+
 /** Resumes from durable checkpoints; never recreates a known WP draft after later failures. */
 async function processClaimedJob(env: Env, client: ClientConfig, token: string,
-  current: ArticleJob, deps: PipelineDependencies): Promise<{ postId: number; status: string }> {
+  current: ArticleJob, deps: PipelineDependencies, prepared?: PreparedImport): Promise<{ postId: number; status: string }> {
   let job = current;
   const id = job.file_id;
   const checkpoint = async (fields: Partial<ArticleJob>) => {
@@ -223,27 +262,39 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   };
   let sourceText: string | undefined;
   if (!job.wp_post_id) {
-    // If a previous create succeeded but D1 was unavailable, createDraft is idempotent via WP source metadata.
-    const source = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, id, '?$select=id,eTag,parentReference'), token);
-    if (source.eTag !== job.source_etag || source.parentReference?.id !== job.ready_folder_id) {
-      await checkpoint({ status: 'needs_attention', last_error: 'Source changed/moved before drafting' });
-      return { postId: 0, status: 'needs_attention' };
-    }
-    sourceText = await deps.extract(token, env.DRIVE_ID, id, job.source_name);
-    if (!sourceText.trim()) throw new Error('No extracted article content');
     let formatted: FormattedArticle;
-    try {
-      formatted = await deps.format(env, client, job.source_name, sourceText);
-    } catch (error) {
-      if (error instanceof SourcePromotionError) {
-        // Invalid advertiser fields are a stable editorial problem, not an AI retry.
-        await checkpoint({status:'needs_attention',promo_status:'needs_attention',
-          last_error:`CTA source rejected: ${error.message.slice(0,260)}`});
-        return {postId:0,status:'needs_attention'};
+    if (prepared) {
+      sourceText = prepared.article.text;
+      const parsed = parseAdvertorial(sourceText);
+      formatted = {
+        title: parsed.headline, excerpt: parsed.summary, content_html: buildArticleHtml(parsed),
+        focus_keyword: parsed.seoKeywords[0] ?? parsed.headline,
+        suggested_publish_iso: prepared.requestedDate ?? 'No approved publication date',
+        editorial_status: 'approved_canonical',
+      };
+    } else {
+      // If a previous create succeeded but D1 was unavailable, createDraft is idempotent via WP source metadata.
+      const source = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, id, '?$select=id,eTag,parentReference'), token);
+      if (source.eTag !== job.source_etag || source.parentReference?.id !== job.ready_folder_id) {
+        await checkpoint({ status: 'needs_attention', last_error: 'Source changed/moved before drafting' });
+        return { postId: 0, status: 'needs_attention' };
       }
-      throw error;
+      sourceText = await deps.extract(token, env.DRIVE_ID, id, job.source_name);
+      if (!sourceText.trim()) throw new Error('No extracted article content');
+      try {
+        formatted = await deps.format(env, client, job.source_name, sourceText);
+      } catch (error) {
+        if (error instanceof SourcePromotionError) {
+          // Invalid advertiser fields are a stable editorial problem, not an AI retry.
+          await checkpoint({status:'needs_attention',promo_status:'needs_attention',
+            last_error:`CTA source rejected: ${error.message.slice(0,260)}`});
+          return {postId:0,status:'needs_attention'};
+        }
+        throw error;
+      }
     }
-    const postId = await deps.createDraft(client, formatted, id, job.source_etag);
+    const found = prepared ? await prepared.findDraft() : null;
+    const postId = found ?? await deps.createDraft(client, formatted, id, job.source_etag);
     if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error('Invalid WordPress post ID');
     await checkpoint({ wp_post_id: postId, article_title: formatted.title,
       article_excerpt: formatted.excerpt, suggested_publish_iso: formatted.suggested_publish_iso,
@@ -254,14 +305,17 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
       await checkpoint({ media_status: 'missing', status: 'media_complete' });
     } else {
       try {
-        const image = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, job.image_file_id,
-          '?$select=id,name,eTag,size,parentReference,file'), token);
-        if (image.parentReference?.id !== job.ready_folder_id || image.eTag !== job.image_etag)
-          throw new Error('Featured image changed or moved before attachment');
-        if (image.size !== undefined && image.size > MAX_IMAGE_BYTES)
-          throw new Error('Featured image exceeds 3 MiB');
-        const bytes = await graphBytes(token, env.DRIVE_ID, job.image_file_id, MAX_IMAGE_BYTES);
-        validateImage(bytes, job.image_name!, image.size);
+        let bytes = prepared?.image?.bytes;
+        if (!bytes) {
+          const image = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, job.image_file_id,
+            '?$select=id,name,eTag,size,parentReference,file'), token);
+          if (image.parentReference?.id !== job.ready_folder_id || image.eTag !== job.image_etag)
+            throw new Error('Featured image changed or moved before attachment');
+          if (image.size !== undefined && image.size > MAX_IMAGE_BYTES)
+            throw new Error('Featured image exceeds 3 MiB');
+          bytes = await graphBytes(token, env.DRIVE_ID, job.image_file_id, MAX_IMAGE_BYTES);
+          validateImage(bytes, job.image_name!, image.size);
+        }
         const attachmentId = await deps.attachImage(client, job.wp_post_id!, job.image_file_id,
           job.image_etag!, job.image_name!, bytes);
         if (!Number.isSafeInteger(attachmentId) || attachmentId <= 0)
@@ -277,14 +331,16 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   // CTA fields are a separate checkpoint after featured media (for CTA beeld: featured).
   // Re-read only on retry; never call Workers AI a second time. No new file is required.
   if (job.promo_status === 'pending') {
-    const source = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, id,
-      '?$select=id,eTag,parentReference'), token);
-    if (source.eTag !== job.source_etag || source.parentReference?.id !== job.ready_folder_id) {
-      await checkpoint({status:'needs_attention',promo_status:'needs_attention',
-        last_error:'Source changed or moved before promotional ACF write'});
-      return {postId:job.wp_post_id!,status:'needs_attention'};
+    if (!prepared) {
+      const source = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, id,
+        '?$select=id,eTag,parentReference'), token);
+      if (source.eTag !== job.source_etag || source.parentReference?.id !== job.ready_folder_id) {
+        await checkpoint({status:'needs_attention',promo_status:'needs_attention',
+          last_error:'Source changed or moved before promotional ACF write'});
+        return {postId:job.wp_post_id!,status:'needs_attention'};
+      }
     }
-    sourceText ??= await deps.extract(token, env.DRIVE_ID, id, job.source_name);
+    sourceText ??= prepared?.article.text ?? await deps.extract(token, env.DRIVE_ID, id, job.source_name);
     let promotion: ReturnType<typeof parseAdvertorial>['promotion'];
     try {
       promotion = parseAdvertorial(sourceText).promotion;
@@ -308,6 +364,13 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   if (job.promo_status === 'needs_attention') {
     await checkpoint({status:'needs_attention'});
     return {postId:job.wp_post_id!,status:'needs_attention'};
+  }
+  if (prepared) {
+    if (job.media_status === 'needs_attention' || job.promo_status !== 'written') {
+      await checkpoint({ status: 'needs_attention' });
+      return { postId: job.wp_post_id!, status: 'needs_attention' };
+    }
+    if (job.notification_status === 'pending') await prepared.verifyDraft(job);
   }
   // Notification send has no provider idempotency key. Don't automatically resend unknown outcomes.
   if (job.notification_status === 'sending' || job.notification_status === 'unknown') {
@@ -349,6 +412,12 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
     return {postId:job.wp_post_id!,status:'needs_attention'};
   }
   await checkpoint({ status: 'archive_pending' });
+  if (prepared) {
+    await prepared.archive();
+    await checkpoint({ status: 'archived', source_move_status: 'moved',
+      image_move_status: prepared.image ? 'moved' : 'not_required', last_error: null, retry_after: null });
+    return { postId: job.wp_post_id!, status: job.status };
+  }
   // Archive image first. If document move then failed, resume using its stable Graph ID.
   if (job.image_file_id && job.image_move_status === 'pending') {
     await moveAndVerify(token, env.DRIVE_ID, job.image_file_id, job.ready_folder_id,

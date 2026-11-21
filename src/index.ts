@@ -34,7 +34,7 @@ export interface FormattedArticle {
     suggested_publish_iso: string;
     focus_keyword: string;
     /** Visible in Teams and WordPress; no silent AI failures. */
-    editorial_status: "ai_metadata_edited" | "deterministic_fallback";
+    editorial_status: "ai_metadata_edited" | "deterministic_fallback" | "approved_canonical";
 }
 
 const AUTOMATED_WORKFLOW_FOLDER_ID = "01LCOY4GWJN6DHJ2ZZWJG32E6AOSE2LG2B";
@@ -727,7 +727,7 @@ async function writePromotionViaNovamira(client: ClientConfig, postId: number,
     if (data?.promo_status !== 'written') throw new Error('WordPress did not confirm ACF CTA fields');
 }
 
-async function sendTeamsAdaptiveCard(
+export async function sendTeamsAdaptiveCard(
 	env: Env,
 	client: ClientConfig,
 	fileName: string,
@@ -737,6 +737,11 @@ async function sendTeamsAdaptiveCard(
     promoMessage = ''
 ): Promise<void> {
 	const editUrl = `${client.wp_site_url}/wp-admin/post.php?post=${postId}&action=edit`;
+	const editorialQa = {
+		ai_metadata_edited: "AI edited metadata; body preserved from source",
+		deterministic_fallback: "AI unavailable: source wording, manual editing required",
+		approved_canonical: "Approved canonical package; WordPress editorial scheduling pending",
+	}[article.editorial_status];
 
 	const cardPayload = {
 		type: "message",
@@ -761,7 +766,7 @@ async function sendTeamsAdaptiveCard(
 								{ title: "Source File:", value: fileName },
 								{ title: "WP Post ID:", value: `#${postId}` },
 								{ title: "Target Slot:", value: article.suggested_publish_iso },
-                                { title: "Editorial QA:", value: article.editorial_status === "ai_metadata_edited" ? "AI edited metadata; body preserved from source" : "AI unavailable: source wording, manual editing required" },
+                                { title: "Editorial QA:", value: editorialQa },
                                 { title: "Featured Image:", value: mediaMessage || "Not verified" },
                                 { title: "ACF Promotional CTA:", value: promoMessage || "Not verified" },
 							],
