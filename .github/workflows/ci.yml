@@ -32,6 +32,8 @@ jobs:
         run: php -l wordpress/qa/vaw-20-promotional-cta-preview.php
       - name: Run tests
         run: npm test -- --run
+      - name: Run offline editorial tests on Node
+        run: npm run test:offline -- --run
 
   secrets:
     name: Gitleaks

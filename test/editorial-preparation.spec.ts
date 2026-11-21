@@ -172,7 +172,7 @@ describe('offline editorial preparation', () => {
   it('blocks unsupported formats and invalid UTF-8 while preserving the originals', () => {
     const source = submission();
     for (const [name, content, code] of [
-      ['original.docx', source.article.bytes, 'unsupported_file'],
+      ['original.doc', source.article.bytes, 'unsupported_file'],
       ['original.txt', Uint8Array.of(0xff), 'invalid_text'],
     ] as const) {
       const jobs = preparation();
