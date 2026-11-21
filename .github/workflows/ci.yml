@@ -28,6 +28,8 @@ jobs:
         run: npm ci
       - name: Check types
         run: npx tsc --noEmit
+      - name: Check QA snippet syntax
+        run: php -l wordpress/qa/vaw-20-promotional-cta-preview.php
       - name: Run tests
         run: npm test -- --run
 
