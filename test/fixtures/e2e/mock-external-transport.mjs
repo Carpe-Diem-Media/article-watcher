@@ -20,7 +20,20 @@ readline.createInterface = () => ({
   close() {},
   async question(prompt) {
     const confirmation = prompt.match(/Type ((?:EXECUTE|APPROVE) [a-z0-9-]+)/);
-    if (confirmation) return confirmation[1];
+    if (confirmation) {
+      if (confirmation[1].startsWith('APPROVE')) {
+        if (process.env.MOCK_REJECT === '1') {
+          const command = confirmation[1];
+          return command.slice(0, -1) + (command.endsWith('0') ? '1' : '0');
+        }
+        if (process.env.MOCK_DRIFT === '1') {
+          const image = Object.values(state.items).find(value => value.name === 'Selected photo.png');
+          image.eTag = '"changed-during-review"';
+          writeFileSync(MOCK_STATE, JSON.stringify(state));
+        }
+      }
+      return confirmation[1];
+    }
     if (prompt.startsWith('Verify the one card') && state.writes.includes('teams'))
       return 'https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
         '/12345?groupId=' + targets.teams.teamId;
@@ -49,6 +62,12 @@ function itemResponse(value, status = 200) {
 
 const wpResult = value => Response.json({ result: { structuredContent: { data: { return_value: value } } } });
 
+function phpBytes(php, variable) {
+  const match = php.match(new RegExp('\\$' + variable + " = base64_decode\\('([A-Za-z0-9+/=]+)'"));
+  if (!match) throw new Error('Missing WordPress payload field ' + variable);
+  return Buffer.from(match[1], 'base64');
+}
+
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(input instanceof Request ? input.url : input);
@@ -62,14 +81,36 @@ globalThis.fetch = async (input, init = {}) => {
     if (php.includes('wp_insert_post(')) {
       const digest = Buffer.from(php.match(/\$source_etag = base64_decode\('([^']+)'\)/)[1], 'base64').toString();
       state.post = { id: 21, digest, status: 'draft' };
+      if (targets.captureWpWrites) {
+        state.draftWrite = {
+          sourceKey: phpBytes(php, 'source_file_id').toString(),
+          title: phpBytes(php, 'title').toString(),
+          excerpt: phpBytes(php, 'excerpt').toString(),
+          content: phpBytes(php, 'content').toString(),
+          status: php.split('wp_insert_post(')[1].match(/'post_status'\s*=>\s*'([^']+)'/)[1],
+        };
+      }
       record('draft');
       return wpResult({ post_id: 21 });
     }
     if (php.includes('media_handle_sideload(')) {
+      if (targets.captureWpWrites) {
+        state.attachmentWrite = {
+          sourceKey: phpBytes(php, 'source_image_id').toString(),
+          digest: phpBytes(php, 'source_image_etag').toString(),
+          bytes: phpBytes(php, 'raw').toString('base64'),
+        };
+      }
       record('attachment');
       return wpResult({ attachment_id: 31 });
     }
     if (php.includes("update_field('field_vg_promo_v1_items'")) {
+      if (targets.captureWpWrites) {
+        state.acfWrite = {
+          postId: Number(php.match(/^\$post_id = (\d+);/m)[1]),
+          ...JSON.parse(phpBytes(php, 'payload_json').toString()),
+        };
+      }
       record('acf');
       return wpResult({ promo_status: 'written' });
     }

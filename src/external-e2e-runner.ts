@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import type { PipelineDependencies } from './article-pipeline';
 import { assertStagingTarget, GraphPackageStore, sha256, sharePoint, stagingEndpoint, stagingOrigin, teamsChannel } from './external-e2e-adapters';
+import { loadStagingInput } from './external-e2e-input';
 import { openLocalDatabase } from './external-e2e-database';
 import { findStagingDraft, preflightWordPress, verifyStagingDraft, webhookMatches } from './external-e2e-wordpress';
 import {
@@ -20,16 +21,20 @@ async function guarded<T>(operation: string, call: () => Promise<T>) {
   catch { throw new Error(operation + ' failed or was unconfirmed'); }
 }
 
+const usage = 'npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--input <absolute-input.json> | --interrupt-after-move]';
+
 export async function runExternalE2E(args: string[]) {
   if (args.length === 1 && args[0] === '--help') {
-    console.log('npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move]');
+    console.log(usage);
     return;
   }
-  const [mode, configFile, directory, fault] = args;
-  if (!['--preflight', '--execute'].includes(mode) || !configFile || args.length > 4 ||
-      (fault !== undefined && (mode !== '--execute' || fault !== '--interrupt-after-move')) ||
-      (mode === '--execute' && (!directory || !isAbsolute(directory))) || (mode === '--preflight' && directory))
-    throw new Error('Usage: npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move]');
+  const [mode, configFile, directory, flag, inputFile] = args;
+  const inputRequested = flag === '--input' && args.length === 5 && isAbsolute(inputFile);
+  const fixtureInterruption = flag === '--interrupt-after-move' && args.length === 4;
+  if (!configFile || !(mode === '--preflight' && args.length === 2 ||
+      mode === '--execute' && directory && isAbsolute(directory) &&
+      (args.length === 3 || inputRequested || fixtureInterruption)))
+    throw new Error('Usage: ' + usage);
   const targets = JSON.parse(await readFile(configFile, 'utf8'));
   const { jobId, staging, teams, entra, verification } = targets;
   if (targets.site !== sharePoint.site || targets.drive !== sharePoint.drive || targets.root !== sharePoint.root ||
@@ -39,6 +44,12 @@ export async function runExternalE2E(args: string[]) {
   if (!/^e2e-[a-f0-9]{32}$/.test(jobId) || teams?.teamId !== teamsChannel.teamId ||
       teams?.channelId !== teamsChannel.channelId || typeof teams?.webhookSha256 !== 'string')
     throw new Error('Exact synthetic job and Teams team/channel/webhook binding required');
+
+  if (mode === '--execute' && (!stdin.isTTY || !stdout.isTTY))
+    throw new Error('The external run requires a supervised terminal');
+  if (mode === '--execute' && Boolean(verification?.inputSha256) !== inputRequested)
+    throw new Error('Supplied mode requires the authorized input digest and --input');
+  const supplied = inputRequested ? await loadStagingInput(inputFile, jobId, verification?.inputSha256, Date.now()) : undefined;
 
   const need = (key: string) => {
     const value = process.env[key];
@@ -64,10 +75,9 @@ export async function runExternalE2E(args: string[]) {
   await new GraphPackageStore(jobId, token).preflight();
   const fingerprints = await preflightWordPress(client);
   console.log(JSON.stringify({ jobId, sharePoint, staging: { ...fingerprints, category: staging.category },
-    teams: { teamId: teams.teamId, channelId: teams.channelId }, status: 'read_only_preflight_passed' }));
+    teams: { teamId: teams.teamId, channelId: teams.channelId }, status: 'read_only_preflight_passed', ...(supplied && { inputSha256: supplied.inputSha256 }) }));
   if (mode === '--preflight') return;
 
-  if (!stdin.isTTY || !stdout.isTTY) throw new Error('The external run requires a supervised terminal');
   if (!verification || verification.database !== fingerprints.database || verification.uploads !== fingerprints.uploads ||
       !['scannerExclusion', 'stagingIsolation', 'teamsBinding', 'sharePointGrant', 'authorization']
         .every(key => typeof verification[key] === 'string' && verification[key].trim()))
@@ -88,7 +98,7 @@ export async function runExternalE2E(args: string[]) {
       const { db, close } = await openLocalDatabase(directory);
       try {
         const store = new GraphPackageStore(jobId, token, fetch, {
-          interruptAfterMove: fault === '--interrupt-after-move',
+          interruptAfterMove: fixtureInterruption,
           async companyFolderCreated(id, parentId) {
             await db.prepare('INSERT INTO external_created_company_folders VALUES (?, ?)').bind(id, parentId).run();
           },
@@ -113,18 +123,20 @@ export async function runExternalE2E(args: string[]) {
         const journey = new LocalArticleJourney(env, client, jobId, store, importer, {
           findDraft: (key, digest) => findStagingDraft(client, key, digest),
           async verifyDraft(job, manifest) {
-            if (!('sha256' in manifest.featured)) throw new Error('Approved synthetic media is missing');
+            if (!('sha256' in manifest.featured)) throw new Error('Approved featured media is missing');
             const bytes = await store.read(journey.ready, manifest.article.name);
             if (sha256(bytes) !== manifest.article.sha256) throw new Error('Approved article changed before WordPress verification');
             await verifyStagingDraft(client, job, new TextDecoder().decode(bytes), manifest.featured.sha256);
           },
           authorize: async () => null, schedule: unavailable, observe: unavailable, verifyPublished: unavailable,
-        }, { cta: { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
+        }, supplied?.inputs ?? { cta: { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
 
-        const binding = sha256(JSON.stringify({ jobId, sharePoint, staging, teams, entra, fingerprints }));
+        const binding = sha256(JSON.stringify({ jobId, sharePoint, staging, teams, entra, fingerprints,
+          ...(supplied && { inputSha256: supplied.inputSha256, authorization: verification.authorization }),
+        }));
         const prior = await db.prepare('SELECT binding, ready_id, message_url FROM external_run WHERE id = 1')
           .first<{ binding: string; ready_id: string | null; message_url: string | null }>();
-        if (prior && prior.binding !== binding) throw new Error('Local D1 belongs to a different job or destination');
+        if (prior && prior.binding !== binding) throw new Error('Local D1 belongs to a different job, destination or approved input');
         if (!prior) {
           for (const lane of [journey.raw, journey.ready, journey.archive]) {
             if (await store.packageId(lane)) throw new Error('The synthetic job already exists in SharePoint');
@@ -132,7 +144,7 @@ export async function runExternalE2E(args: string[]) {
           await db.prepare('INSERT INTO external_run (id, binding) VALUES (1, ?)').bind(binding).run();
         }
 
-        const sources = [
+        const sources = supplied?.sources ?? [
           { name: 'Synthetic advertiser submission.docx', bytes: rawDocument },
           { name: 'Synthetic featured source.png', bytes: rawImage },
         ];
@@ -161,14 +173,14 @@ export async function runExternalE2E(args: string[]) {
           if (evidence !== savedOriginals.files) throw new Error('Original item identity, eTag or hash changed');
         } else {
           if (originals.some((file, i) => sha256(file.bytes) !== sha256(sources[i].bytes)))
-            throw new Error('Original read-back differs from the synthetic fixture');
+            throw new Error('Original read-back differs from the snapshotted input');
           await db.prepare('INSERT INTO external_originals (job_key, folder_id, files) VALUES (?, ?, ?)')
             .bind(journey.key, rawFolderId, evidence).run();
         }
         const [article, image] = originals;
         const approval = await journey.prepare({
           companyId: 'synthetic', jobId, article, media: [image], featured: { sourceId: image.id },
-        }, { [article.id]: article.etag, [image.id]: image.etag }, {
+        }, { [article.id]: article.etag, [image.id]: image.etag }, supplied?.options ?? {
           profiles: { synthetic: 'en' }, authorize: decision => decision.actor === 'supervised-editor',
           propose: async request => JSON.stringify({
             version: 1, kind: 'proposal', diagnostics: [],
@@ -178,11 +190,18 @@ export async function runExternalE2E(args: string[]) {
             })),
           }),
         }, async (candidate, text) => {
+          if (supplied && candidate.candidateHash !== supplied.candidateHash)
+            throw new Error('Staged candidate differs from the locally validated candidate');
           console.log(text);
+          if (supplied) console.log(JSON.stringify(candidate));
           const answer = await terminal.question('Type APPROVE ' + candidate.candidateHash + ' to approve those exact bytes: ');
-          return { binding: candidate, actor: 'supervised-editor', reason: 'Supervised synthetic E2E review',
-            action: answer === 'APPROVE ' + candidate.candidateHash ? 'approve' : 'reject' };
+          const approved = answer === 'APPROVE ' + candidate.candidateHash;
+          if (supplied && approved && JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
+            throw new Error('Original item identity, eTag or hash changed during review');
+          return { binding: candidate, actor: supplied?.editor ?? 'supervised-editor', reason: supplied ? 'Supervised staging editorial review' : 'Supervised synthetic E2E review',
+            action: approved ? 'approve' : 'reject' };
         }, Date.now());
+        if (approval === 'rejected') throw new Error('Candidate approval was rejected');
         if (!['ready', 'awaiting_editor'].includes(approval)) throw new Error('Synthetic package did not pass guarded approval');
         const location = await store.location(journey.ready, journey.archive);
         const folderId = await store.packageId(location === 'ready' ? journey.ready : journey.archive);
@@ -190,6 +209,8 @@ export async function runExternalE2E(args: string[]) {
           throw new Error('Prepared folder identity changed');
         await db.prepare('UPDATE external_run SET ready_id = ? WHERE id = 1').bind(folderId).run();
 
+        if (supplied && JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
+          throw new Error('Original item identity, eTag or hash changed before import');
         const job = await journey.ingest();
         if (job.status !== 'archived') throw new Error('Ingest stopped at ' + job.status + '; preserve state for reconciliation');
         const archived = await store.packageId(journey.archive);
@@ -209,7 +230,7 @@ export async function runExternalE2E(args: string[]) {
         const { results: createdCompanyFolders } = await db.prepare('SELECT id, parent_id FROM external_created_company_folders').all();
         console.log(JSON.stringify({ jobId, status: 'archived', createdCompanyFolders, rawFolderId, preparedFolderId: archived,
           postId: job.wp_post_id, attachmentId: job.wp_attachment_id, messageUrl: receipt.message_url,
-          manifestDigest: approvedArchive.digest,
+          manifestDigest: approvedArchive.digest, ...(supplied && { inputSha256: supplied.inputSha256 }),
           originals: originals.map(originalEvidence) }));
       } finally {
         await close();
