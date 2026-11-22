@@ -89,12 +89,18 @@ globalThis.fetch = async (input, init = {}) => {
       return new Response(Buffer.from(state.items[key].bytes, 'base64'));
     if (action === 'upload' && method === 'PUT') {
       const parts = JSON.parse(Buffer.from(key, 'base64url').toString());
+      const range = 'bytes 0-' + (init.body.byteLength - 1) + '/' + init.body.byteLength;
+      const headers = new Headers(init.headers);
+      if (headers.has('Authorization') || headers.get('Content-Range') !== range)
+        return Response.json({ error: { code: 'invalidRequest' } }, { status: 400 });
+      if (Object.values(state.items).some(value => value.parentReference.id === parts.parent && value.name === parts.name))
+        return Response.json({ error: { code: 'nameAlreadyExists' } }, { status: 409 });
       const value = item(parts.name, parts.parent);
       delete value.folder;
       value.bytes = Buffer.from(init.body).toString('base64');
       state.items[value.id] = value;
       record('upload');
-      return itemResponse(value, 201);
+      return itemResponse(value, parts.name.endsWith('.docx') ? 200 : 201);
     }
   }
   if (url.hostname === 'graph.microsoft.com') {
@@ -109,6 +115,17 @@ globalThis.fetch = async (input, init = {}) => {
       const upload = rest.match(/^([^:]+):\/(.+):\/createUploadSession$/);
       if (upload && method === 'POST') {
         const [, parent, name] = upload;
+        const headers = new Headers(init.headers);
+        const body = JSON.parse(init.body);
+        const expectedPath = '/v1.0/drives/' + encodeURIComponent(targets.drive) + '/items/' +
+          encodeURIComponent(parent) + ':/' + encodeURIComponent(name) + ':/createUploadSession';
+        if (url.pathname !== expectedPath || !state.items[parent]?.folder ||
+            state.items[parent].name !== targets.jobId || headers.get('Authorization') !== 'Bearer fixture-token' ||
+            headers.get('Content-Type') !== 'application/json' || Object.keys(body).length !== 1 ||
+            Object.keys(body.item ?? {}).length !== 1 || body.item['@microsoft.graph.conflictBehavior'] !== 'fail')
+          return Response.json({ error: { code: 'invalidRequest' } }, { status: 400 });
+        if (Object.values(state.items).some(value => value.parentReference.id === parent && value.name === name))
+          return Response.json({ error: { code: 'nameAlreadyExists' } }, { status: 409 });
         record('upload-session');
         return Response.json({
           uploadUrl: 'https://fixture.sharepoint.com/upload/' +
