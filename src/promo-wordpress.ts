@@ -19,7 +19,7 @@ function encodeB64(value: string): string {
 
 /** No arbitrary source document HTML or URL is executed inside PHP. */
 export function buildAcfPromotionPhp(postId: number, sourceFileId: string, sourceETag: string,
-  promo: PromotionSpec, attachmentId: number | null): string {
+  promo: PromotionSpec, attachmentId: number | null, readOnly = false): string {
   if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error('Invalid post ID');
   if (!sourceFileId || !sourceETag || sourceFileId.length > 512 || sourceETag.length > 512)
     throw new Error('Invalid source file identity');
@@ -123,6 +123,7 @@ $matches = static function () use ($post_id, $expected_meta) {
   }
   return true;
 };
+${readOnly ? `return ['verified' => $previous_signature !== '' && $matches()];` : `
 if ($previous_signature !== '') {
   if (!$matches()) return ['error' => 'ACF CTA changed after import; refusing overwrite'];
   return ['promo_status' => 'written', 'post_id' => $post_id, 'reconciled' => true];
@@ -154,5 +155,6 @@ if (!$has_cta) {
 if (!$matches()) return ['error' => 'ACF fields did not verify after update_field'];
 update_post_meta($post_id, '_article_watcher_promo_signature', $signature);
 return ['promo_status' => 'written', 'post_id' => $post_id, 'reconciled' => false];
+`}
 `.trim();
 }

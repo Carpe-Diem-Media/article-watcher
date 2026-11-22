@@ -1,0 +1,140 @@
+// Loaded only by the runner subprocess regression. All remote requests are intercepted.
+import { readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { stdin, stdout } from 'node:process';
+import readline from 'node:readline/promises';
+
+const { MOCK_TARGETS, MOCK_STATE, MOCK_CLOCK, TEAMS_WEBHOOK_URL } = process.env;
+const targets = JSON.parse(readFileSync(MOCK_TARGETS, 'utf8'));
+const state = JSON.parse(readFileSync(MOCK_STATE, 'utf8'));
+const now = Date.parse(MOCK_CLOCK);
+const RealDate = Date;
+globalThis.Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [now])); }
+  static now() { return now; }
+};
+
+Object.defineProperty(stdin, 'isTTY', { value: true });
+Object.defineProperty(stdout, 'isTTY', { value: true });
+readline.createInterface = () => ({
+  close() {},
+  async question(prompt) {
+    const confirmation = prompt.match(/Type ((?:EXECUTE|APPROVE) [a-z0-9-]+)/);
+    if (confirmation) return confirmation[1];
+    if (prompt.startsWith('Verify the one card') && state.writes.includes('teams'))
+      return 'https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
+        '/12345?groupId=' + targets.teams.teamId;
+    throw new Error('Unexpected fixture prompt');
+  },
+});
+syncBuiltinESMExports();
+
+function record(action) {
+  state.writes.push(action);
+  writeFileSync(MOCK_STATE, JSON.stringify(state));
+}
+
+function item(name, parent, id = 'item-' + state.writes.length) {
+  return { id, name, parentReference: { id: parent, driveId: targets.drive }, eTag: '"initial"', folder: {} };
+}
+
+function itemResponse(value, status = 200) {
+  if (!value) return new Response(null, { status: 404 });
+  const { bytes, ...metadata } = value;
+  return Response.json(bytes === undefined ? metadata : {
+    ...metadata, file: {}, size: Buffer.from(bytes, 'base64').length,
+    '@microsoft.graph.downloadUrl': 'https://fixture.sharepoint.com/download/' + value.id,
+  }, { status });
+}
+
+const wpResult = value => Response.json({ result: { structuredContent: { data: { return_value: value } } } });
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  const method = init.method ?? 'GET';
+  if (url.origin === targets.staging.origin && url.pathname === new URL(targets.staging.endpoint).pathname) {
+    const rpc = JSON.parse(init.body);
+    if (rpc.method === 'initialize') return Response.json({});
+    const php = rpc.params.arguments.parameters.code;
+    if (php.includes("'database' => hash")) return wpResult({ state: true, ...targets.verification });
+    if (php.includes("return ['matches'")) return wpResult({ matches: state.post ? [state.post] : [] });
+    if (php.includes('wp_insert_post(')) {
+      const digest = Buffer.from(php.match(/\$source_etag = base64_decode\('([^']+)'\)/)[1], 'base64').toString();
+      state.post = { id: 21, digest, status: 'draft' };
+      record('draft');
+      return wpResult({ post_id: 21 });
+    }
+    if (php.includes('media_handle_sideload(')) {
+      record('attachment');
+      return wpResult({ attachment_id: 31 });
+    }
+    if (php.includes("update_field('field_vg_promo_v1_items'")) {
+      record('acf');
+      return wpResult({ promo_status: 'written' });
+    }
+    if (php.includes("return ['verified'")) return wpResult({ verified: true });
+    throw new Error('Unexpected staged WordPress operation');
+  }
+  if (url.hostname === 'login.microsoftonline.com' && method === 'POST') {
+    return Response.json({ access_token: 'fixture-token' });
+  }
+  if (url.href === TEAMS_WEBHOOK_URL && method === 'POST') {
+    record('teams');
+    return new Response(null, { status: 202 });
+  }
+  if (url.hostname === 'fixture.sharepoint.com') {
+    const [, action, key] = url.pathname.split('/');
+    if (action === 'download' && method === 'GET')
+      return new Response(Buffer.from(state.items[key].bytes, 'base64'));
+    if (action === 'upload' && method === 'PUT') {
+      const parts = JSON.parse(Buffer.from(key, 'base64url').toString());
+      const value = item(parts.name, parts.parent);
+      delete value.folder;
+      value.bytes = Buffer.from(init.body).toString('base64');
+      state.items[value.id] = value;
+      record('upload');
+      return itemResponse(value, 201);
+    }
+  }
+  if (url.hostname === 'graph.microsoft.com') {
+    const path = decodeURIComponent(url.pathname);
+    if (path === '/v1.0/sites/' + targets.site + '/drive' && method === 'GET')
+      return Response.json({ id: targets.drive });
+    const drivePath = '/v1.0/drives/' + targets.drive;
+    if (path === drivePath + '/root:/automated-workflow/promosie-artikels' && method === 'GET')
+      return itemResponse(item('promosie-artikels', 'workflow', targets.root));
+    if (path.startsWith(drivePath + '/items/')) {
+      const rest = path.slice((drivePath + '/items/').length);
+      const upload = rest.match(/^([^:]+):\/(.+):\/createUploadSession$/);
+      if (upload && method === 'POST') {
+        const [, parent, name] = upload;
+        record('upload-session');
+        return Response.json({
+          uploadUrl: 'https://fixture.sharepoint.com/upload/' +
+            Buffer.from(JSON.stringify({ parent, name })).toString('base64url'),
+        });
+      }
+      const child = rest.match(/^([^:]+):\/(.+)$/);
+      if (child && method === 'GET') {
+        return itemResponse(Object.values(state.items).find(value =>
+          value.parentReference.id === child[1] && value.name === child[2]));
+      }
+      if (rest.endsWith('/children') && method === 'POST') {
+        const value = item(JSON.parse(init.body).name, rest.slice(0, -'/children'.length));
+        state.items[value.id] = value;
+        record('folder');
+        return itemResponse(value, 201);
+      }
+      if (method === 'PATCH') {
+        state.items[rest].parentReference.id = JSON.parse(init.body).parentReference.id;
+        record('move');
+        return itemResponse(state.items[rest]);
+      }
+      if (method === 'GET') return itemResponse(state.items[rest]);
+    }
+  }
+  // Miniflare uses loopback for its private D1 runtime.
+  if (url.hostname === '127.0.0.1') return realFetch(input, init);
+  throw new Error('Unmocked outbound request: ' + url.hostname);
+};

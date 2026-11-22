@@ -8,7 +8,8 @@
     "start": "wrangler dev",
     "test": "vitest",
     "test:offline": "vitest --config vitest.node.config.mts",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types",
+    "e2e:external": "node scripts/external-e2e.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",

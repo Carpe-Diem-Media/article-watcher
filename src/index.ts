@@ -25,6 +25,7 @@ export interface ClientConfig {
 	wp_auth_header: string;
 	default_category_id: number;
 	style_notes: string | null;
+	request_redirect?: 'error';
 }
 
 export interface FormattedArticle {
@@ -190,7 +191,7 @@ function hasValidAdminToken(request: Request, secret: string): boolean {
 	return provided === `Bearer ${secret}`;
 }
 
-async function getGraphToken(env: Env): Promise<string> {
+export async function getGraphToken(env: Env): Promise<string> {
 	const params = new URLSearchParams({
 		client_id: env.MS_CLIENT_ID,
 		client_secret: env.MS_CLIENT_SECRET,
@@ -434,7 +435,7 @@ export async function rewriteArticleWithWorkersAI(
  * Performs Streamable HTTP MCP initialization to obtain Mcp-Session-Id,
  * then executes a WordPress ability via mcp-adapter-execute-ability.
  */
-async function executeNovamiraAbility(
+export async function executeNovamiraAbility(
 	client: ClientConfig,
 	abilityName: string,
 	parameters: Record<string, unknown>
@@ -447,6 +448,7 @@ async function executeNovamiraAbility(
 	};
 
 	const initRes = await fetch(client.novamira_mcp_url, {
+		redirect: client.request_redirect,
 		method: "POST",
 		headers: baseHeaders,
 		body: JSON.stringify({
@@ -469,6 +471,7 @@ async function executeNovamiraAbility(
 	const callHeaders = sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : baseHeaders;
 
 	const execRes = await fetch(client.novamira_mcp_url, {
+		redirect: client.request_redirect,
 		method: "POST",
 		headers: callHeaders,
 		body: JSON.stringify({
@@ -492,7 +495,7 @@ async function executeNovamiraAbility(
 	return execRes.json();
 }
 
-async function createDraftViaNovamira(
+export async function createDraftViaNovamira(
 	client: ClientConfig,
 	article: FormattedArticle,
 	sourceFileId: string,
@@ -607,7 +610,7 @@ return ['post_id' => (int) $post_id];
  * The image bytes come from the validated SharePoint Graph download, never an arbitrary URL.
  * Keep the media cap low because MCP execute-php transmits base64 in its request body.
  */
-async function attachFeaturedImageViaNovamira(
+export async function attachFeaturedImageViaNovamira(
     client: ClientConfig, postId: number, sourceImageId: string, sourceETag: string,
     filename: string, bytes: Uint8Array
 ): Promise<number> {
@@ -705,7 +708,7 @@ try {
 }
 
 /** ACF CTA writer uses the same authenticated WordPress route as existing draft/media stages. */
-async function writePromotionViaNovamira(client: ClientConfig, postId: number,
+export async function writePromotionViaNovamira(client: ClientConfig, postId: number,
     sourceFileId: string, sourceETag: string, promotion: PromotionSpec,
     attachmentId: number | null): Promise<void> {
     const php = buildAcfPromotionPhp(postId, sourceFileId, sourceETag, promotion, attachmentId);
@@ -791,6 +794,7 @@ export async function sendTeamsAdaptiveCard(
 	};
 
 	const res = await fetch(env.TEAMS_WEBHOOK_URL, {
+		redirect: client.request_redirect,
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(cardPayload),

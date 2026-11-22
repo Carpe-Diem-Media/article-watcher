@@ -100,7 +100,7 @@ export class LocalArticleJourney {
   }
 
   async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
-    review: (binding: Binding) => Promise<ReviewDecision>, now: number) {
+    review: (binding: Binding, candidate: string) => Promise<ReviewDecision>, now: number) {
     if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
@@ -137,7 +137,7 @@ export class LocalArticleJourney {
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
       );
       await this.transition('received', 'awaiting_review', { binding: candidate.binding, history: proposal.history });
-      const decision = await review(structuredClone(candidate.binding));
+      const decision = await review(structuredClone(candidate.binding), candidate.canonical.text);
       if (decision.action === 'reject') {
         const rejected = preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
         await this.transition('awaiting_review', 'rejected', { decision, history: rejected.history });
@@ -241,16 +241,29 @@ export class LocalArticleJourney {
     return { manifest, article, image };
   }
 
+  private async readReleasedPackage(folder: string, row: Journey) {
+    const approved = await this.readPackage(folder, row);
+    if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new Error('Missing approved Ready marker');
+    return approved;
+  }
+
+  async verifyArchivedPackage() {
+    const row = await this.row();
+    if (await this.store.location(this.ready, this.archive) !== 'archived')
+      throw new Error('Prepared package archive not confirmed');
+    const approved = await this.readReleasedPackage(this.archive, row);
+    return { ...approved, digest: row.manifest_digest! };
+  }
+
   async ingest() {
     const row = await this.row();
     if (['awaiting_editor', 'schedule_requested', 'scheduled', 'published'].includes(row.state)) {
-      this.approvedManifest(row);
+      await this.verifyArchivedPackage();
       return (await this.archivedDraft()).job;
     }
     if (row.state !== 'ready') throw new Error('Job has no approved Ready package');
     const folder = await this.store.location(this.ready, this.archive) === 'archived' ? this.archive : this.ready;
-    const { manifest, article, image } = await this.readPackage(folder, row);
-    if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new Error('Missing approved Ready marker');
+    const { manifest, article, image } = await this.readReleasedPackage(folder, row);
     const job = await importPreparedArticle(this.env, this.client, {
       key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
       requestedDate: manifest.publication.exception ? null : manifest.publication.requested,
@@ -258,16 +271,10 @@ export class LocalArticleJourney {
       verifyDraft: job => this.wordpress.verifyDraft(job, manifest),
       archive: async () => {
         if (await this.store.location(this.ready, this.archive) === 'ready') {
-          await this.readPackage(this.ready, row);
-          if (decode(await this.store.read(this.ready, 'READY')) !== row.manifest_digest)
-            throw new Error('Ready marker changed before archive');
+          await this.readReleasedPackage(this.ready, row);
           await this.store.move(this.ready, this.archive);
         }
-        if (await this.store.location(this.ready, this.archive) !== 'archived')
-          throw new Error('Prepared package archive not confirmed');
-        await this.readPackage(this.archive, row);
-        if (decode(await this.store.read(this.archive, 'READY')) !== row.manifest_digest)
-          throw new Error('Archived package lacks its Ready marker');
+        await this.verifyArchivedPackage();
       },
     }, this.importer);
     if (job.status === 'archived') {
