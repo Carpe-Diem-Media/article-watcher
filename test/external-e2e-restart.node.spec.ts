@@ -200,3 +200,135 @@ it.each(['approve', 'reject', 'review drift', 'invalid authority', 'invalid sour
     expect(await readState()).toEqual(state);
   }), 45_000,
 );
+
+it('archives independent copy and transmits its exact draft and CTA values', () =>
+  withRunner(async ({ directory, configFile, verification, readState, run }) => {
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const { strToU8, zipSync } = await import('fflate');
+    const { sha256, sharePoint } = await import('../src/external-e2e-adapters');
+    const jobId = 'e2e-8d2c0d606a2e4b85a157bcc58da687bf';
+    const headline = 'A second life for old bicycles';
+    const summary = 'The neighbourhood repair club shares tools and skills.';
+    const heading = 'Bring a bicycle to the repair bench';
+    const paragraph = 'Volunteers demonstrate how to patch a puncture.';
+    const source = [
+      { role: 'headline', runs: [headline] },
+      { role: 'summary', runs: [summary] },
+      { role: 'heading', runs: [heading] },
+      { role: 'body', runs: [paragraph.slice(0, -1)], proposed: paragraph },
+    ];
+    const document = zipSync({
+      '[Content_Types].xml': strToU8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+      '_rels/.rels': strToU8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
+      'word/document.xml': strToU8('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+        source.map(({ runs }) => '<w:p>' + runs.map(text => '<w:r><w:t>' + text + '</w:t></w:r>').join('') + '</w:p>').join('') +
+        '</w:body></w:document>'),
+    });
+    // A two-pixel PNG supplied separately from the built-in fixture.
+    const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNgqNDNU2AAAASdATTsWkojAAAAAElFTkSuQmCC', 'base64');
+    const article = { name: 'Repair club submission.docx', sha256: sha256(document) };
+    const image = { name: 'Workshop bench.png', sha256: sha256(picture) };
+    const promo = {
+      heading: 'Join the repair session',
+      body: 'Reserve a space at the bicycle bench.',
+      url: 'https://example.org/bicycle-repair',
+      buttonLabel: 'Reserve a space',
+      closingText: 'Bring your bicycle along.',
+      image: 'featured',
+      placement: 'auto',
+    };
+    const cta = { authority: 'repair-club-approved-copy', lines: [
+      'CTA opskrif: ' + promo.heading, 'CTA teks: ' + promo.body, 'CTA bestemming: ' + promo.url,
+      'CTA knoppie: ' + promo.buttonLabel, 'CTA slot: ' + promo.closingText, 'CTA beeld: ' + promo.image,
+    ] };
+    const editor = 'Repair club staging editor';
+    const input = JSON.stringify({
+      version: 1, jobId, article, image, language: 'en', editor, cta,
+      proposal: {
+        version: 1, kind: 'proposal', diagnostics: [],
+        blocks: source.map(({ role, runs, proposed }, paragraph) => ({
+          role, text: proposed ?? runs.join(''),
+          refs: runs.map((text, run) => ({ paragraph, run, start: 0, end: text.length })),
+        })),
+      },
+    });
+    const inputFile = join(directory, 'independent-input.json');
+    await writeFile(inputFile, input);
+    await writeFile(join(directory, article.name), document);
+    await writeFile(join(directory, image.name), picture);
+    const targets = JSON.parse(await readFile(configFile, 'utf8'));
+    await writeFile(configFile, JSON.stringify({
+      ...targets, jobId, captureWpWrites: true, verification: { ...verification, inputSha256: sha256(input) },
+    }));
+
+    const initial = run('2026-11-22T06:00:00Z', '--input', inputFile);
+    expect(initial.status, initial.stderr).toBe(0);
+    const receipt = JSON.parse(initial.stdout.trimEnd().split('\n').at(-1)!);
+    expect(receipt).toMatchObject({ jobId, status: 'archived', inputSha256: sha256(input), postId: 21, attachmentId: 31 });
+    const state = await readState();
+    const items = Object.values(state.items);
+    const rawFolder = state.items[receipt.rawFolderId];
+    const archiveFolder = state.items[receipt.preparedFolderId];
+    expect(rawFolder.name).toBe(jobId);
+    expect(state.items[rawFolder.parentReference.id].parentReference.id).toBe(sharePoint.lanes['00-raw-unedited']);
+    expect(archiveFolder.name).toBe(jobId);
+    expect(state.items[archiveFolder.parentReference.id].parentReference.id).toBe(sharePoint.lanes['02-drafts-created']);
+    expect(items.filter(item => item.name === jobId).map(item => item.id).sort())
+      .toEqual([rawFolder.id, archiveFolder.id].sort());
+    const archived = (name: string) => {
+      const item = items.find(file => file.name === name && file.parentReference.id === archiveFolder.id);
+      return Buffer.from(item!.bytes!, 'base64');
+    };
+    const manifestBytes = archived('manifest.json');
+    const manifestDigest = sha256(manifestBytes);
+    expect(archived('READY').toString()).toBe(manifestDigest);
+    expect(receipt.manifestDigest).toBe(manifestDigest);
+
+    const originals = [article, image].map(original => {
+      const item = items.find(file => file.name === original.name && file.parentReference.id === rawFolder.id)!;
+      expect(sha256(Buffer.from(item.bytes!, 'base64'))).toBe(original.sha256);
+      return { ...original, id: item.id, etag: item.eTag };
+    });
+    expect(receipt.originals).toEqual(originals);
+    const canonical = [
+      '1 - Opskrif', headline, '2 - Samevatting van artikel', summary,
+      '3 - Subopskrif 1', heading, paragraph, '4 - Oproep tot aksie', ...cta.lines, '',
+    ].join('\n');
+    const manifest = JSON.parse(manifestBytes.toString());
+    expect(manifest).toMatchObject({
+      version: 1, company: 'synthetic', job: jobId, originals,
+      article: { name: jobId + '.txt', sha256: sha256(canonical) },
+      featured: { name: jobId + '.featured.png', sha256: image.sha256, sourceId: originals[1].id, sourceETag: originals[1].etag },
+      approval: { actor: editor, binding: { jobId, candidateHash: sha256(canonical) } },
+    });
+    expect(archived(manifest.article.name).toString()).toBe(canonical);
+    expect(archived(manifest.featured.name)).toEqual(picture);
+    const report = archived(manifest.report.name);
+    expect(sha256(report)).toBe(manifest.report.sha256);
+    expect(JSON.parse(report.toString()).transformation).toMatchObject({
+      sourceHash: article.sha256, cta: { approval: cta, lines: cta.lines },
+      changes: expect.arrayContaining([{
+        role: 'body', before: paragraph.slice(0, -1), after: paragraph,
+        refs: [{ paragraph: 3, run: 0, start: 0, end: paragraph.length - 1 }],
+      }]),
+    });
+
+    const sourceKey = 'package:synthetic:' + jobId;
+    expect(state).toMatchObject({
+      draftWrite: {
+        sourceKey, title: headline, excerpt: summary, status: 'draft',
+        content: '<!-- wp:heading --><h2 class="wp-block-heading">' + heading + '</h2><!-- /wp:heading -->\n\n' +
+          '<!-- wp:paragraph --><p>' + paragraph + '</p><!-- /wp:paragraph -->',
+      },
+      attachmentWrite: { sourceKey: sourceKey + ':featured', digest: manifestDigest, bytes: picture.toString('base64') },
+      acfWrite: { postId: receipt.postId, sourceFileId: sourceKey, sourceETag: manifestDigest, promo, imageId: receipt.attachmentId },
+    });
+    expect(state.writes.filter(action => ['draft', 'attachment', 'acf', 'teams', 'move'].includes(action)))
+      .toEqual(['draft', 'attachment', 'acf', 'teams', 'move']);
+
+    const replay = run('2026-11-22T06:06:00Z', '--input', inputFile);
+    expect(replay.status, replay.stderr).toBe(0);
+    expect(JSON.parse(replay.stdout.trimEnd().split('\n').at(-1)!)).toEqual(receipt);
+    expect(await readState()).toEqual(state);
+  }), 45_000);
