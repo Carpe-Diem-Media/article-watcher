@@ -60,3 +60,21 @@ If the application uses Durable Objects or Workflows, refer to the relevant best
 
 - Durable Objects: https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/
 - Workflows: https://developers.cloudflare.com/workflows/build/rules-of-workflows/
+
+## Local staging credentials and supervised recovery
+
+The approved local staging environment file is `~/.config/article-watcher/staging.env`. Its directory must be mode `0700` and the file mode `0600`. Use Node 24 with `--env-file` for authorized staging checks. Check variable presence programmatically and print only variable names and present/absent status. Keep credential values, authorization headers, signed URLs and webhook URLs out of chat, logs, commands and repository files.
+
+The saved variables are `MS_CLIENT_ID`, `MS_TENANT_ID`, `MS_CLIENT_SECRET`, `ARTICLE_WATCHER_STAGING_WP_AUTH` and `TEAMS_WEBHOOK_URL`. Supervised recovery separately requires `ARTICLE_WATCHER_TEAMS_READ_TOKEN` with existing delegated access to the approved Teams channel. Recovery does not use the webhook.
+
+For an authorized read-only staging preflight, use the documented entry point and report its observed exit status:
+
+```sh
+node --env-file="$HOME/.config/article-watcher/staging.env" scripts/external-e2e.mjs --preflight "$HOME/.config/article-watcher/targets.json"
+```
+
+A passing runner preflight does not establish current scanner exclusion, staging isolation, SharePoint contents, or Teams message identity and uniqueness. Verify those separately using the runbook.
+
+`~/.config/article-watcher/targets.json` is the staging preflight copy. For one-job recovery, use the original `targets.json` beside the preserved private D1 state under `~/.local/state/article-watcher/<job-id>/`. Compare the files before substituting either path. During VAW-28, the config copy had only the staging fingerprints in `verification`; the original job targets also had the five evidence references. Validate those references against current evidence and never invent missing references.
+
+Normal execution requires the five evidence references. The merged recovery entry point checks staging fingerprints and destination binding. Supervised recovery also requires a separately verified Plane decision, the real human operator's identity in the private receipt, and manual confirmation in a real terminal. The runner does not independently authenticate the Plane decision. Keep job-specific IDs and current approvals in their approved stores and run records, not this file.
