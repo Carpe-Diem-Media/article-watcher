@@ -8,7 +8,8 @@ import { GraphPackageStore, sha256, sharePoint, stagingEndpoint, stagingOrigin, 
 import { openLocalDatabase } from './external-e2e-database';
 import { preflightWordPress, readStaging, verifyStagingDraft } from './external-e2e-wordpress';
 import { getGraphToken, type ClientConfig, type Env } from './index';
-import { LocalArticleJourney } from './local-article-journey';
+import { LocalArticleJourney, canonicalIntakeSnapshot } from './local-article-journey';
+import { canonicalEditorialRevision } from './editorial-preparation';
 import { ctaLines } from './synthetic-e2e-fixture';
 
 const jobId = 'e2e-b3660c8db12c4aa9a4afa60d64fb00b8';
@@ -60,15 +61,35 @@ function decisionEvidence(receipt: Record<string, unknown>) {
 export async function verifyRecoverySources(store: Reader, journey: Pick<LocalArticleJourney, 'raw' | 'ready' | 'archive'>) {
   requireEvidence(await store.packageId(journey.raw) === rawFolder &&
     await store.packageId(journey.archive) === archiveFolder && !await store.packageId(journey.ready), 'Recovery folder identity changed');
+  const verifiedOriginals: Array<{ id: string; name: string; bytes: Uint8Array }> = [];
   for (const original of originals) {
     const current = await store.readOriginal(journey.raw, original.name);
     const tag = original === originals[1] ? observedTag : original.etag;
     requireEvidence(current.id === original.id && current.name === original.name && current.etag === tag &&
       sha256(current.bytes) === original.sha256, 'Original identity, tag or content changed');
+    verifiedOriginals.push(current);
   }
   const names = await store.fileNames(journey.archive);
   const expected = [jobId + '.txt', jobId + '.featured.png', 'preparation.json', 'manifest.json', 'READY'];
   requireEvidence(JSON.stringify(names.sort()) === JSON.stringify(expected.sort()), 'Archive inventory changed');
+  return verifiedOriginals;
+}
+
+/**
+ * Verify the independently approved editorial SOURCE revision using the
+ * actual read-back original bytes, never the durable intake digest.
+ */
+export function verifyRecoveryEditorialRevision(
+  verifiedOriginals: readonly { id: string; name: string; bytes: Uint8Array }[],
+  approvedManifest: { revision: string; approval: { binding: { revision: string } } },
+) {
+  requireEvidence(verifiedOriginals.length === originals.length, 'Approved original source inventory changed');
+  const [article, image] = verifiedOriginals;
+  requireEvidence(canonicalEditorialRevision({
+    jobId, companyId: 'synthetic', article, media: [image], featured: { sourceId: image.id },
+  }) === revision && approvedManifest.revision === revision &&
+    approvedManifest.approval.binding.revision === revision,
+  'Approved original editorial revision changed');
 }
 
 export async function reconcileExistingJob(db: D1Database, receipt: Record<string, unknown>,
@@ -93,7 +114,7 @@ export async function reconcileExistingJob(db: D1Database, receipt: Record<strin
     job.status === (event ? 'archived' : 'archive_pending') &&
     job.source_move_status === (event ? 'moved' : 'pending') && job.image_move_status === job.source_move_status &&
     (event ? job.retry_after === null : typeof job.retry_after === 'string' && Date.parse(job.retry_after) <= Date.now()) &&
-    journey.state === (event ? 'awaiting_editor' : 'ready') && journey.intake_digest === revision &&
+    journey.state === (event ? 'awaiting_editor' : 'ready') && typeof journey.intake_digest === 'string' &&
     journey.manifest_digest === digest && typeof journey.manifest === 'string' && sha256(journey.manifest) === digest &&
     run.binding === runBinding && run.ready_id === archiveFolder && run.message_url === messageUrl &&
     saved.folder_id === rawFolder && typeof saved.files === 'string' &&
@@ -103,6 +124,15 @@ export async function reconcileExistingJob(db: D1Database, receipt: Record<strin
   requireEvidence(Array.isArray(savedFiles) && savedFiles.length === originals.length &&
     originals.every((file, i) => Object.entries(file).every(([field, value]) => savedFiles[i]?.[field] === value)),
   'Approved originals changed');
+
+  // Reconstruct the original intake snapshot, including the ORIGINAL source eTags.
+  // The manifest digest above pins contractDigest; an observed Graph eTag change
+  // is handled by the separate approved content-equivalence decision.
+  const preservedManifest = JSON.parse(journey.manifest) as { contractDigest?: unknown };
+  requireEvidence(typeof preservedManifest.contractDigest === 'string' &&
+    journey.intake_digest === sha256(JSON.stringify(canonicalIntakeSnapshot(
+      originals, { sourceId: originals[1].id }, undefined, preservedManifest.contractDigest))),
+  'Approved original intake digest changed');
   await verify(job as unknown as ArticleJob);
 
   // A NULL guard value must fail inside batch so a stale snapshot rolls back every statement.
@@ -247,10 +277,9 @@ export async function runExistingRecovery(args: string[]) {
         observe: disabled, verifyPublished: disabled }, { cta: { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
       await reconcileExistingJob(db, receipt, async job => {
         const approved = await journey.verifyArchivedPackage();
-        requireEvidence(approved.digest === digest && approved.image && approved.manifest.revision === revision &&
-          sha256(JSON.stringify({ originals, selected: { sourceId: originals[1].id },
-            contractDigest: approved.manifest.contractDigest })) === revision,
-        'Approved original intake revision changed');
+        requireEvidence(approved.digest === digest && approved.image, 'Approved archive digest or featured image changed');
+        const verifiedOriginals = await verifyRecoverySources(store, journey);
+        verifyRecoveryEditorialRevision(verifiedOriginals, approved.manifest);
         await verifyStagingDraft(client, job, approved.article.text, sha256(approved.image.bytes));
         const media = await readStaging<{ verified: boolean }>(client, `
           $ids = get_posts(['post_type' => 'attachment', 'post_status' => array_values(get_post_stati()), 'numberposts' => 2,
@@ -260,7 +289,6 @@ export async function runExistingRecovery(args: string[]) {
         `);
         requireEvidence(media.verified === true, 'Existing staging attachment identity is ambiguous');
         await verifyRecoveryTeams(teamsToken);
-        await verifyRecoverySources(store, journey);
       });
       console.log(JSON.stringify({ jobId, status: 'awaiting_editor', postId: 116544, attachmentId: 116545, messageId }));
     } finally {

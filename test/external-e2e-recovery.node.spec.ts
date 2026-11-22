@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { sharePoint, teamsChannel } from '../src/external-e2e-adapters';
 import { openLocalDatabase } from '../src/external-e2e-database';
-import { reconcileExistingJob, verifyRecoverySources, verifyRecoveryTeams } from '../src/external-e2e-recovery';
+import { canonicalEditorialRevision } from '../src/editorial-preparation';
+import { canonicalIntakeSnapshot } from '../src/local-article-journey';
+import { reconcileExistingJob, verifyRecoveryEditorialRevision, verifyRecoverySources, verifyRecoveryTeams } from '../src/external-e2e-recovery';
 import { rawDocument, rawImage } from '../src/synthetic-e2e-fixture';
 import checkpoint from './fixtures/e2e/reconciliation-checkpoint.json';
 
@@ -37,7 +40,7 @@ beforeEach(async () => {
   ({ db, close } = await openLocalDatabase(directory));
   await insert('article_jobs', { ...checkpoint.job, client_slug: 'synthetic', source_name: jobId + '.txt',
     ready_folder_id: '01-ready-for-wp/synthetic/' + jobId, archive_folder_id: '02-drafts-created/synthetic/' + jobId, source_created_at: '2026-11-22', created_at: '2026-11-22', updated_at: '2026-11-22' });
-  await insert('local_article_journeys', { ...checkpoint.journey, job_key: key, intake_digest: manifest.revision, evidence: '{}' });
+  await insert('local_article_journeys', { ...checkpoint.journey, job_key: key, evidence: '{}' });
   await insert('external_run', checkpoint.run);
   await insert('external_originals', { ...checkpoint.original, files: JSON.stringify(checkpoint.original.files) });
   await insert('processed_files', { file_id: key, etag: digest, status: 'draft_created', wp_post_id: 116544 });
@@ -51,6 +54,51 @@ afterEach(async () => {
 const state = () => db.prepare('SELECT status, source_etag, source_move_status, image_move_status FROM article_jobs').first();
 const recoveryTable = () => db.prepare("SELECT name FROM sqlite_master WHERE name = 'external_reconciliations'").first();
 
+/** Read-only source identities used to construct the real approved editorial revision. */
+const verifiedOriginals = () => [
+  { ...checkpoint.original.files[0], bytes: rawDocument },
+  { ...checkpoint.original.files[1], bytes: rawImage },
+];
+
+it('keeps the preserved canonical intake digest separate from the editorial revision', () => {
+  const intake = canonicalIntakeSnapshot(checkpoint.original.files,
+    { sourceId: checkpoint.original.files[1].id }, undefined, manifest.contractDigest);
+  const intakeDigest = createHash('sha256').update(JSON.stringify(intake)).digest('hex');
+  expect(intakeDigest).toBe('b372ebbaedb9c8da72afea193336872cb1e251c487a8cae0e41fcf3815988ff1');
+  expect(checkpoint.journey.intake_digest).toBe(intakeDigest);
+  expect(intakeDigest).not.toBe(manifest.revision);
+
+  const [article, image] = verifiedOriginals();
+  expect(canonicalEditorialRevision({
+    jobId, companyId: 'synthetic', article, media: [image], featured: { sourceId: image.id },
+  })).toBe('98ab2d882141cb3bed6533000abe4353ef57e4f64cbdbff8f0bb8d355247b2e5');
+  expect(() => verifyRecoveryEditorialRevision(verifiedOriginals(), manifest)).not.toThrow();
+});
+
+it('rejects a substituted intake digest before external verification or recovery writes', async () => {
+  await db.prepare('UPDATE local_article_journeys SET intake_digest = ? WHERE job_key = ?')
+    .bind(manifest.revision, key).run();
+  const verify = vi.fn();
+  await expect(reconcileExistingJob(db, receipt, verify)).rejects.toThrow('Approved original intake digest changed');
+  expect(verify).not.toHaveBeenCalled();
+  expect(await state()).toMatchObject({ status: 'archive_pending', source_move_status: 'pending' });
+  expect(await recoveryTable()).toBeNull();
+});
+
+it.each(['article-bytes', 'image-bytes', 'image-id', 'manifest-revision', 'approval-revision'])(
+  'rejects changed %s in the editorial revision binding', fault => {
+    const verified = verifiedOriginals();
+    const approved = structuredClone(manifest);
+    if (fault === 'article-bytes') verified[0] = { ...verified[0], bytes: Uint8Array.of(0) };
+    if (fault === 'image-bytes') verified[1] = { ...verified[1], bytes: Uint8Array.of(0) };
+    if (fault === 'image-id') verified[1] = { ...verified[1], id: 'replaced-original' };
+    if (fault === 'manifest-revision') approved.revision = 'different-editorial-revision';
+    if (fault === 'approval-revision') approved.approval.binding.revision = 'different-editorial-revision';
+    expect(() => verifyRecoveryEditorialRevision(verified, approved))
+      .toThrow('Approved original editorial revision changed');
+  },
+);
+
 it('commits one immutable event and preserves intake, manifest and prior evidence across restart', async () => {
   const verify = vi.fn(async () => {});
   const oldEvents = await db.prepare('SELECT * FROM local_article_events').all();
@@ -62,7 +110,8 @@ it('commits one immutable event and preserves intake, manifest and prior evidenc
   expect(verify).toHaveBeenCalledTimes(3);
   expect(await state()).toEqual({ status: 'archived', source_etag: digest, source_move_status: 'moved', image_move_status: 'moved' });
   expect(await db.prepare('SELECT * FROM local_article_journeys').first()).toMatchObject({
-    state: 'awaiting_editor', manifest: checkpoint.journey.manifest, manifest_digest: digest, intake_digest: manifest.revision,
+    state: 'awaiting_editor', manifest: checkpoint.journey.manifest, manifest_digest: digest,
+    intake_digest: checkpoint.journey.intake_digest,
   });
   expect((await db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all()).results.slice(0, 1)).toEqual(oldEvents.results);
   expect(JSON.parse((await db.prepare('SELECT evidence FROM external_reconciliations').first<{ evidence: string }>())!.evidence))
