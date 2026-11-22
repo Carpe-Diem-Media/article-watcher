@@ -1,0 +1,35 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { URL, fileURLToPath } from 'node:url';
+import ts from 'typescript';
+
+const sourceRoot = new URL('../src/', import.meta.url).href;
+
+// The Node runner uses the same extensionless TypeScript imports as the Worker.
+registerHooks({
+  load(url, context, nextLoad) {
+    if (!url.startsWith(sourceRoot) || !url.endsWith('.ts')) return nextLoad(url, context);
+    const source = readFileSync(fileURLToPath(url), 'utf8');
+    return { format: 'module', shortCircuit: true, source: ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2024, module: ts.ModuleKind.ESNext },
+    }).outputText };
+  },
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const url = new URL(specifier + '.ts', context.parentURL);
+      if (existsSync(fileURLToPath(url))) return nextResolve(url.href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { runExternalE2E } = await import('../src/external-e2e-runner.ts');
+try {
+  await runExternalE2E(process.argv.slice(2));
+} catch (error) {
+  // Parser and transport errors can contain credentials or signed URLs.
+  if (!(error instanceof SyntaxError || error instanceof TypeError) && error instanceof Error)
+    console.error(error.message.replace(/https?:\/\/\S+/g, '[URL removed]'));
+  else console.error('Invalid run configuration or unconfirmed transport response');
+  process.exitCode = 1;
+}

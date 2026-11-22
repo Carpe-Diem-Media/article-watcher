@@ -100,7 +100,7 @@ export class LocalArticleJourney {
   }
 
   async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
-    review: (binding: Binding) => Promise<ReviewDecision>, now: number) {
+    review: (binding: Binding, candidate: string) => Promise<ReviewDecision>, now: number) {
     if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
@@ -137,7 +137,7 @@ export class LocalArticleJourney {
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
       );
       await this.transition('received', 'awaiting_review', { binding: candidate.binding, history: proposal.history });
-      const decision = await review(structuredClone(candidate.binding));
+      const decision = await review(structuredClone(candidate.binding), candidate.canonical.text);
       if (decision.action === 'reject') {
         const rejected = preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
         await this.transition('awaiting_review', 'rejected', { decision, history: rejected.history });

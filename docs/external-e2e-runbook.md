@@ -1,0 +1,60 @@
+# Supervised external article test
+
+This runner imports one synthetic article as a staging draft. It uses the existing ADVERTENSIES SharePoint workflow, the existing Teams Workflows webhook and one private local D1 database. The legacy scanner and production client configuration are outside the runner.
+
+## Read-only preflight
+
+1. Verify the Article Watcher app's site write grant through Entra and use its existing credential from the approved secret store. Verify the deployed scanner still has `auto_scan_enabled=0` and skips directories in the ready lane. The runner writes its articles two levels below that lane under `synthetic/<jobId>`.
+2. Bring the existing staging site on port 10059 online with its isolated database and uploads, cron disabled, and outbound integrations contained. Confirm the staging account and category are for this test. The runner reads both WordPress URLs, the environment type, a database fingerprint and an uploads fingerprint, capabilities, category and ACF field keys. Compare the fingerprints against the approved staging database and uploads. Confirm local-only egress behavior separately.
+3. Inspect the existing `WP Draft Ready Alert` workflow and confirm the callback used by Article Watcher still targets ADVERTENSIES / automated-workflow. Verify who can remove the Flow bot's test card. Inject the existing callback and calculate the SHA-256 of its exact UTF-8 bytes in the approved secret environment, without printing the callback. The existing hook is the sole notification method.
+4. Provide `MS_CLIENT_ID`, `MS_TENANT_ID`, `MS_CLIENT_SECRET`, `ARTICLE_WATCHER_STAGING_WP_AUTH` and `TEAMS_WEBHOOK_URL` through the existing secret mechanism. The WordPress value is the complete Authorization header. Keep secrets out of the target file.
+
+Use this local JSON structure. Fill in the registered Entra IDs, verified category and webhook digest. Choose a fresh `e2e-` job ID followed by 32 lowercase hex digits before requesting approval.
+
+```json
+{
+  "jobId": "e2e-b3660c8db12c4aa9a4afa60d64fb00b8",
+  "site": "carpediemmedia96.sharepoint.com,5c8793d3-d568-422d-84f4-9e7c0704cb50,8361b3fa-81f5-4f7b-a08d-0d0a8c122886",
+  "drive": "b!05OHXGjVLUKE9J58BwTLUPqzYYP1gXtPoI0NCowSKIbKPBlPDqqGRZ4JUvTckPVx",
+  "root": "01LCOY4GQIU4P5TVWLJBHZHEWSXGF6MAVP",
+  "lanes": {
+    "00-raw-unedited": "01LCOY4GTO33QYZ7DAHNEICRY6Z6MS5IP5",
+    "01-ready-for-wp": "01LCOY4GU7HSALSLDVXBGIRSV6Y4OTUUAL",
+    "02-drafts-created": "01LCOY4GXV7MUVIT7RZ5AJ3OAPW6H2ZJ66"
+  },
+  "entra": { "clientId": "", "tenantId": "" },
+  "staging": {
+    "origin": "http://localhost:10059",
+    "endpoint": "http://localhost:10059/wp-json/mcp/novamira",
+    "category": null
+  },
+  "teams": {
+    "teamId": "f4ec4b7b-36b3-45b7-9551-52e438941c44",
+    "channelId": "19:52ec819092d0485f88c5036d3f81dd41@thread.tacv2",
+    "webhookSha256": ""
+  }
+}
+```
+
+```sh
+npm run e2e:external -- --preflight /absolute/path/targets.json
+```
+
+Add a `verification` object. Set `database` and `uploads` to the fingerprints confirmed for staging, and `scannerExclusion`, `stagingIsolation`, `teamsBinding`, `sharePointGrant` and `authorization` to the corresponding operator evidence references. The runner compares fingerprints and checks that references are present. The supervised operator validates the evidence and starts the run only after the scoped owner approval.
+
+## Run and recover
+
+Use Node 24 and a terminal. Save the final JSON evidence outside the working tree. The first command deliberately interrupts the local checkpoint after confirming the archive move.
+
+```sh
+npm run e2e:external -- --execute /absolute/path/targets.json /absolute/private/state --interrupt-after-move
+npm run e2e:external -- --execute /absolute/path/targets.json /absolute/private/state
+```
+
+At the prompts, confirm the exact approved job and review the candidate bytes shown on screen. After the draft read-back succeeds, inspect ADVERTENSIES / automated-workflow. Paste the message link only after confirming there is exactly one card for the synthetic job and the correct post ID. A missing or ambiguous message leaves the job in `notification_unknown`. Inspect the channel and preserve state. The runner will not resend or move the folder from that state.
+
+After the deliberate move interruption, wait for the existing five-minute retry checkpoint before the second command. Use the same target file and D1 directory. Remove a stale `runner.lock` only after confirming the recorded process is gone. The resumed run verifies that the archive folder has the original prepared folder ID, rechecks raw file IDs, eTags and hashes, replays ingestion and verifies the same draft and attachment. Confirm the Teams channel still contains one matching message.
+
+## Evidence and cleanup
+
+Preserve the final JSON and the local D1 evidence. Verify exactly one archived package, one draft, one attachment, and one Teams message. After evidence capture and with the scoped approval, remove only the recorded raw and archived test folder IDs, staging draft and attachment IDs and test message ID. Check the job identity and current parent on each artifact before cleanup. A recorded synthetic company folder can be removed only if this run created it and it is empty. Leave every existing lane, shared folder and historic submission in place. If any cleanup cannot be verified, record that ID and stop.
