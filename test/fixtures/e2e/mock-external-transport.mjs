@@ -8,6 +8,8 @@ const { MOCK_TARGETS, MOCK_STATE, MOCK_CLOCK, TEAMS_WEBHOOK_URL } = process.env;
 const targets = JSON.parse(readFileSync(MOCK_TARGETS, 'utf8'));
 const state = JSON.parse(readFileSync(MOCK_STATE, 'utf8'));
 const now = Date.parse(MOCK_CLOCK);
+const stabilization = process.env.MOCK_STABILIZATION;
+let originalDownloads = 0;
 const RealDate = Date;
 globalThis.Date = class extends RealDate {
   constructor(...args) { super(...(args.length ? args : [now])); }
@@ -126,8 +128,20 @@ globalThis.fetch = async (input, init = {}) => {
   }
   if (url.hostname === 'fixture.sharepoint.com') {
     const [, action, key] = url.pathname.split('/');
-    if (action === 'download' && method === 'GET')
-      return new Response(Buffer.from(state.items[key].bytes, 'base64'));
+    if (action === 'download' && method === 'GET') {
+      const value = state.items[key];
+      const file = Buffer.from(value.bytes, 'base64');
+      if (stabilization && value.name === 'Synthetic featured source.png') {
+        originalDownloads++;
+        if (stabilization === 'unstable' || stabilization === 'settles' && originalDownloads === 1)
+          value.eTag = '"' + (originalDownloads + 2) + '"';
+        if (stabilization === 'bytes') file[0] ^= 1;
+        if (stabilization === 'identity') value.id = 'replacement-id';
+        if (stabilization === 'parent') value.parentReference.id = 'unexpected-folder';
+        writeFileSync(MOCK_STATE, JSON.stringify(state));
+      }
+      return new Response(file);
+    }
     if (action === 'upload' && method === 'PUT') {
       const parts = JSON.parse(Buffer.from(key, 'base64url').toString());
       const range = 'bytes 0-' + (init.body.byteLength - 1) + '/' + init.body.byteLength;
@@ -139,6 +153,7 @@ globalThis.fetch = async (input, init = {}) => {
       const value = item(parts.name, parts.parent);
       delete value.folder;
       value.bytes = Buffer.from(init.body).toString('base64');
+      if (stabilization && value.name === 'Synthetic featured source.png') value.eTag = '"2"';
       state.items[value.id] = value;
       record('upload');
       return itemResponse(value, parts.name.endsWith('.docx') ? 200 : 201);

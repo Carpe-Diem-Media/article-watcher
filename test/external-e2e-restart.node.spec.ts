@@ -55,10 +55,11 @@ async function setupRunner() {
       '--import', './test/fixtures/e2e/mock-external-transport.mjs', './scripts/external-e2e.mjs',
       '--execute', configFile, join(directory, 'd1'), ...flags.filter(flag => !flag.startsWith('--fixture-')),
     ], {
-      encoding: 'utf8', timeout: 15_000,
+      encoding: 'utf8', timeout: 35_000,
       env: { ...process.env, MOCK_TARGETS: configFile, MOCK_STATE: stateFile, MOCK_CLOCK: clock,
         MOCK_REJECT: flags.includes('--fixture-reject') ? '1' : '0',
         MOCK_DRIFT: flags.includes('--fixture-drift') ? '1' : '0',
+        MOCK_STABILIZATION: flags.find(flag => flag.startsWith('--fixture-original='))?.split('=')[1] ?? '',
         MS_CLIENT_ID: entra.clientId, MS_TENANT_ID: entra.tenantId, MS_CLIENT_SECRET: 'fixture',
         ARTICLE_WATCHER_STAGING_WP_AUTH: 'fixture', TEAMS_WEBHOOK_URL: webhook },
     });
@@ -332,3 +333,52 @@ it('archives independent copy and transmits its exact draft and CTA values', () 
     expect(JSON.parse(replay.stdout.trimEnd().split('\n').at(-1)!)).toEqual(receipt);
     expect(await readState()).toEqual(state);
   }), 45_000);
+
+
+it.each(['stable', 'settles', 'unstable', 'bytes', 'identity', 'parent'])(
+  'stabilizes freshly uploaded originals before review (%s)',
+  (scenario) => withRunner(async ({ directory, run, readState }) => {
+    const { readFile, readdir } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+    const result = run('2026-11-22T06:00:00Z', '--fixture-original=' + scenario);
+    const state = await readState();
+    const d1 = join(directory, 'd1');
+    const evidence = (await readFile(join(d1, 'original-stabilization.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const observations = evidence.filter(row => row.event === 'observation');
+    const effectNames = ['draft', 'attachment', 'acf', 'teams', 'move'];
+    if (scenario === 'stable' || scenario === 'settles') {
+      expect(result.status, result.stderr).toBe(0);
+      expect(evidence.at(-1)).toMatchObject({ event: 'stable', quietMs: 5000 });
+      expect(observations.length).toBeGreaterThan(1);
+      const pngTags = observations.flatMap(row => row.files[1].eTags);
+      expect(pngTags).toContain(scenario === 'settles' ? '"3"' : '"2"');
+      if (scenario === 'settles') expect(pngTags).toContain('"2"');
+      const manifest = Object.values(state.items).find(file => file.name === 'manifest.json')!;
+      expect(JSON.parse(Buffer.from(manifest.bytes!, 'base64').toString()).originals[1].etag)
+        .toBe(scenario === 'settles' ? '"3"' : '"2"');
+      expect(state.writes.filter(action => effectNames.includes(action))).toEqual(effectNames);
+      return;
+    }
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain(scenario === 'unstable' ? 'did not stabilize' :
+      scenario === 'bytes' ? 'read-back hash mismatch' : 'identity or parent changed');
+    expect(result.stdout).not.toContain('Oproep tot aksie');
+    expect(evidence.at(-1)).toMatchObject({ event: scenario === 'unstable' ? 'timeout' : 'failed' });
+    if (scenario === 'unstable') expect(observations.length).toBeGreaterThan(1);
+    else expect(observations).toHaveLength(0);
+    expect(state.writes.filter(action => effectNames.includes(action))).toEqual([]);
+    expect(Object.values(state.items).some(file => file.name === 'READY' || file.name === 'manifest.json')).toBe(false);
+    const checkpoints: number[][] = [];
+    for (const file of (await readdir(d1, { recursive: true })).filter(name => name.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(d1, file), { readOnly: true });
+      try {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='external_originals'").get())
+          checkpoints.push(['external_originals', 'local_article_journeys', 'article_jobs']
+            .map(table => Number(db.prepare('SELECT COUNT(*) AS count FROM ' + table).get()?.count)));
+      } finally { db.close(); }
+    }
+    expect(checkpoints).toEqual([[0, 0, 0]]);
+  }), 45_000,
+);

@@ -6,6 +6,7 @@ import type { PipelineDependencies } from './article-pipeline';
 import { assertStagingTarget, GraphPackageStore, sha256, sharePoint, stagingEndpoint, stagingOrigin, teamsChannel } from './external-e2e-adapters';
 import { loadStagingInput } from './external-e2e-input';
 import { openLocalDatabase } from './external-e2e-database';
+import { stabilizeOriginals } from './external-e2e-stabilization';
 import { findStagingDraft, preflightWordPress, verifyStagingDraft, webhookMatches } from './external-e2e-wordpress';
 import {
   attachFeaturedImageViaNovamira, createDraftViaNovamira, getGraphToken, sendTeamsAdaptiveCard,
@@ -150,30 +151,33 @@ export async function runExternalE2E(args: string[]) {
         ];
         const savedOriginals = await db.prepare('SELECT folder_id, files FROM external_originals WHERE job_key = ?')
           .bind(journey.key).first<{ folder_id: string; files: string }>();
+        let stabilized: Awaited<ReturnType<typeof stabilizeOriginals>> | undefined;
         if (!savedOriginals) {
-          // Older runner state lacks authoritative raw folder identity. Do not adopt or recreate it.
-          if (await db.prepare('SELECT 1 FROM local_article_journeys WHERE job_key = ?').bind(journey.key).first())
+          // A pre-checkpoint interruption has no durable upload identity. Do
+          // not adopt files from it or establish a new binding on replay.
+          if (prior || await db.prepare('SELECT 1 FROM local_article_journeys WHERE job_key = ?').bind(journey.key).first())
             throw new Error('Previously bound job lacks original folder evidence; reconciliation required');
-          for (const source of sources) await store.stageOriginal(journey.raw, source.name, source.bytes);
+          const uploaded = [];
+          for (const source of sources) uploaded.push(await store.stageOriginal(journey.raw, source.name, source.bytes, true));
+          stabilized = await stabilizeOriginals(directory, journey.raw, uploaded,
+            signal => new GraphPackageStore(jobId, token, (input, init) => fetch(input, { ...init, signal })));
         }
-        const rawFolderId = await store.packageId(journey.raw);
+        const rawFolderId = stabilized?.folderId ?? await store.packageId(journey.raw);
         if (!rawFolderId || (savedOriginals && rawFolderId !== savedOriginals.folder_id))
           throw new Error('Original folder is missing, moved or replaced');
         const originalEvidence = ({ bytes, ...file }: Awaited<ReturnType<GraphPackageStore['readOriginal']>>) =>
-          ({ ...file, sha256: sha256(bytes) });
+          ({ id: file.id, etag: file.etag, name: file.name, sha256: sha256(bytes) });
         const readOriginals = async () => {
           const files = await Promise.all(sources.map(source => store.readOriginal(journey.raw, source.name)));
           if (await store.packageId(journey.raw) !== rawFolderId)
             throw new Error('Original folder is missing, moved or replaced');
           return files;
         };
-        const originals = await readOriginals();
+        const originals = stabilized?.originals ?? await readOriginals();
         const evidence = JSON.stringify(originals.map(originalEvidence));
         if (savedOriginals) {
           if (evidence !== savedOriginals.files) throw new Error('Original item identity, eTag or hash changed');
         } else {
-          if (originals.some((file, i) => sha256(file.bytes) !== sha256(sources[i].bytes)))
-            throw new Error('Original read-back differs from the snapshotted input');
           await db.prepare('INSERT INTO external_originals (job_key, folder_id, files) VALUES (?, ?, ?)')
             .bind(journey.key, rawFolderId, evidence).run();
         }
@@ -196,7 +200,7 @@ export async function runExternalE2E(args: string[]) {
           if (supplied) console.log(JSON.stringify(candidate));
           const answer = await terminal.question('Type APPROVE ' + candidate.candidateHash + ' to approve those exact bytes: ');
           const approved = answer === 'APPROVE ' + candidate.candidateHash;
-          if (supplied && approved && JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
+          if (approved && JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
             throw new Error('Original item identity, eTag or hash changed during review');
           return { binding: candidate, actor: supplied?.editor ?? 'supervised-editor', reason: supplied ? 'Supervised staging editorial review' : 'Supervised synthetic E2E review',
             action: approved ? 'approve' : 'reject' };
@@ -209,7 +213,7 @@ export async function runExternalE2E(args: string[]) {
           throw new Error('Prepared folder identity changed');
         await db.prepare('UPDATE external_run SET ready_id = ? WHERE id = 1').bind(folderId).run();
 
-        if (supplied && JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
+        if (JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
           throw new Error('Original item identity, eTag or hash changed before import');
         const job = await journey.ingest();
         if (job.status !== 'archived') throw new Error('Ingest stopped at ' + job.status + '; preserve state for reconciliation');

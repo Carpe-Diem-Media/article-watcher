@@ -36,6 +36,15 @@ type Item = {
   parentReference?: { id: string; driveId: string };
 };
 
+export interface StagedOriginal {
+  id: string;
+  name: string;
+  parentId: string;
+  size: number;
+  sha256: string;
+  uploadETag: string;
+}
+
 const graph = 'https://graph.microsoft.com/v1.0';
 const maxBytes = 3 * 1024 * 1024;
 const itemPath = (id: string) => '/items/' + encodeURIComponent(id);
@@ -158,36 +167,70 @@ export class GraphPackageStore implements LocalPackageStore {
     return (await this.readOriginal(path, name)).bytes;
   }
 
-  private async write(path: string, name: string, bytes: Uint8Array, create: boolean) {
+  private async upload(folderId: string, name: string, bytes: Uint8Array) {
+    const response = await this.send(itemPath(folderId) + ':/' + segment(name) + ':/createUploadSession', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      // The URL supplies the filename. SharePoint rejects a redundant item.name for this request.
+      body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
+    });
+    if (!response.ok) throw new Error('Graph upload session failed with HTTP ' + response.status);
+    const uploadUrl = this.transferUrl((await response.json<{ uploadUrl: string }>()).uploadUrl, true);
+    const uploaded = await this.request(uploadUrl, {
+      method: 'PUT', redirect: 'error', headers: { 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length },
+      body: Uint8Array.from(bytes),
+    });
+    if (uploaded.status !== 200 && uploaded.status !== 201)
+      throw new Error('Graph upload did not confirm new file: HTTP ' + uploaded.status);
+    return this.check(await uploaded.json(), name, folderId, 'file');
+  }
+
+  private async write(path: string, name: string, bytes: Uint8Array, create: boolean, requireNew = false) {
     this.validateName(name);
-    if (!bytes.length || bytes.length > maxBytes) throw new Error('Synthetic artifact size outside limit');
+    if (!bytes.length || bytes.length > maxBytes) throw new Error('File exceeds staged upload limit');
     if (this.lane(path) === '02-drafts-created') throw new Error('Cannot write files to archived package');
     const folder = await this.package(path, create);
     if (!folder) throw new Error('Synthetic folder missing');
     const existing = await this.child(folder.id, name, 'file');
-    if (!existing) {
-      const response = await this.send(itemPath(folder.id) + ':/' + segment(name) + ':/createUploadSession', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        // The URL supplies the filename. SharePoint rejects a redundant item.name for this request.
-        body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
-      });
-      if (!response.ok) throw new Error('Graph upload session failed with HTTP ' + response.status);
-      const uploadUrl = this.transferUrl((await response.json<{ uploadUrl: string }>()).uploadUrl, true);
-      const uploaded = await this.request(uploadUrl, {
-        method: 'PUT', redirect: 'error', headers: { 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length },
-        body: Uint8Array.from(bytes),
-      });
-      if (uploaded.status !== 200 && uploaded.status !== 201)
-        throw new Error('Graph upload did not confirm new file: HTTP ' + uploaded.status);
-      this.check(await uploaded.json(), name, folder.id, 'file');
+    if (requireNew && existing) throw new Error('Fresh original already exists');
+    const uploaded = existing ?? await this.upload(folder.id, name, bytes);
+    if (!requireNew) {
+      const saved = await this.read(path, name);
+      if (sha256(saved) !== sha256(bytes)) throw new Error('Synthetic upload read-back hash mismatch');
     }
-    const saved = await this.read(path, name);
-    if (sha256(saved) !== sha256(bytes)) throw new Error('Synthetic upload read-back hash mismatch');
+    return { id: uploaded.id, name, parentId: folder.id, size: bytes.length, sha256: sha256(bytes), uploadETag: uploaded.eTag };
   }
 
-  stageOriginal(path: string, name: string, bytes: Uint8Array) {
+  stageOriginal(path: string, name: string, bytes: Uint8Array, requireNew = false) {
     if (this.lane(path) !== '00-raw-unedited') throw new Error('Original staging requires the raw lane');
-    return this.write(path, name, bytes, true);
+    return this.write(path, name, bytes, true, requireNew);
+  }
+
+  // Only initial stabilization uses this observer. Every observation proves the
+  // upload identity and bytes, even if SharePoint changes a tag mid-download.
+  async observeFreshOriginal(original: StagedOriginal) {
+    const verifyMetadata = (item: Item | null) => {
+      if (!item || item.id !== original.id || item.name !== original.name || !item.file ||
+          item.parentReference?.id !== original.parentId || item.parentReference.driveId !== sharePoint.drive)
+        throw new Error('Original identity or parent changed before checkpoint');
+      if (item.size !== original.size) throw new Error('Original size changed before checkpoint');
+      if (typeof item.eTag !== 'string' || !item.eTag) throw new Error('Original eTag is missing before checkpoint');
+      return item.eTag;
+    };
+    const readById = () => this.send(itemPath(original.id))
+      .then(response => this.metadata(response, 'original stabilization metadata')) as
+      Promise<Item & { '@microsoft.graph.downloadUrl'?: string }>;
+    const byPath = await this.child(original.parentId, original.name, 'file');
+    const pathETag = verifyMetadata(byPath);
+    const before = await readById();
+    const beforeETag = verifyMetadata(before);
+    const response = await this.request(this.transferUrl(before['@microsoft.graph.downloadUrl']), { redirect: 'error' });
+    if (!response.ok) throw new Error('Graph stabilization download failed with HTTP ' + response.status);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== original.size) throw new Error('Original size changed before checkpoint');
+    if (sha256(bytes) !== original.sha256) throw new Error('Original read-back hash mismatch before checkpoint');
+    const afterETag = verifyMetadata(await readById());
+    const pathAfterETag = verifyMetadata(await this.child(original.parentId, original.name, 'file'));
+    return { bytes, eTags: [pathETag, beforeETag, afterETag, pathAfterETag] };
   }
 
   async put(path: string, name: string, bytes: Uint8Array) {
@@ -198,8 +241,8 @@ export class GraphPackageStore implements LocalPackageStore {
     await this.write(path, name, bytes, true);
   }
 
-  putInExistingFolder(path: string, name: string, bytes: Uint8Array) {
-    return this.write(path, name, bytes, false);
+  async putInExistingFolder(path: string, name: string, bytes: Uint8Array) {
+    await this.write(path, name, bytes, false);
   }
 
   async fileNames(path: string) {
