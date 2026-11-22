@@ -100,7 +100,11 @@ export async function loadStagingInput(path: string, jobId: string): Promise<Sta
   ]);
   if (article.name === image.name || (isRecord(value.article) && isRecord(value.featured) &&
       value.article.path === value.featured.path)) throw new Error('Original staging filenames must be distinct');
-  validateImage(image.bytes, image.name);
+  // The shared validator intentionally accepts *canonical* .featured image names,
+  // while source originals retain arbitrary client filenames.
+  const imageExt = image.name.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase();
+  if (!imageExt) throw new Error('Unsupported staging image extension');
+  validateImage(image.bytes, jobId + '.featured.' + imageExt);
 
   exact(value.cta, ['authority', 'lines'], 'CTA');
   if (typeof value.cta.authority !== 'string' ||
