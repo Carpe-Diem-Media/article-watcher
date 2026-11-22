@@ -183,8 +183,17 @@ export class GraphPackageStore implements LocalPackageStore {
     if (sha256(saved) !== sha256(bytes)) throw new Error('Synthetic upload read-back hash mismatch');
   }
 
-  put(path: string, name: string, bytes: Uint8Array) {
+  stageOriginal(path: string, name: string, bytes: Uint8Array) {
+    if (this.lane(path) !== '00-raw-unedited') throw new Error('Original staging requires the raw lane');
     return this.write(path, name, bytes, true);
+  }
+
+  async put(path: string, name: string, bytes: Uint8Array) {
+    if (this.lane(path) === '00-raw-unedited') {
+      if (sha256(await this.read(path, name)) !== sha256(bytes)) throw new Error('Staged original changed: ' + name);
+      return;
+    }
+    await this.write(path, name, bytes, true);
   }
 
   putInExistingFolder(path: string, name: string, bytes: Uint8Array) {

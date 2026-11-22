@@ -436,3 +436,16 @@ it('checks the destination before recovering a lost create response using the sa
   expect((await sameDestination.ingest()).status).toBe('archived');
   expect(f.importer.createDraft).toHaveBeenCalledTimes(1);
 });
+
+it.each(['article', 'featured', 'report'] as const)('rechecks the archived %s on completed ingestion replay', async artifact => {
+  const f = fixture('archive-tamper-' + artifact);
+  await f.prepare();
+  const journey = f.open();
+  expect((await journey.ingest()).status).toBe('archived');
+  const files = f.storage.get(journey.archive)!;
+  const manifest = JSON.parse(new TextDecoder().decode(files.get('manifest.json')!));
+  files.set(manifest[artifact].name, new TextEncoder().encode('Changed after archive'));
+  await expect(f.open().ingest()).rejects.toThrow('Package artifact changed');
+  expect(f.posts.size).toBe(1);
+  expect(f.notifications).toEqual([21]);
+});

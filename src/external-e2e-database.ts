@@ -26,6 +26,9 @@ export async function openLocalDatabase(directory: string) {
         db.prepare('CREATE TABLE external_created_company_folders (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)'),
       ]);
     }
+    await db.prepare(`CREATE TABLE IF NOT EXISTS external_originals (
+      job_key TEXT PRIMARY KEY, folder_id TEXT NOT NULL, files TEXT NOT NULL
+    )`).run();
     return { db, close: () => runtime.dispose() };
   } catch (error) {
     await runtime.dispose();

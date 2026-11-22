@@ -136,10 +136,34 @@ export async function runExternalE2E(args: string[]) {
           { name: 'Synthetic advertiser submission.docx', bytes: rawDocument },
           { name: 'Synthetic featured source.png', bytes: rawImage },
         ];
-        const originals = [];
-        for (const source of sources) {
-          await store.put(journey.raw, source.name, source.bytes);
-          originals.push(await store.readOriginal(journey.raw, source.name));
+        const savedOriginals = await db.prepare('SELECT folder_id, files FROM external_originals WHERE job_key = ?')
+          .bind(journey.key).first<{ folder_id: string; files: string }>();
+        if (!savedOriginals) {
+          // Older runner state lacks authoritative raw folder identity. Do not adopt or recreate it.
+          if (await db.prepare('SELECT 1 FROM local_article_journeys WHERE job_key = ?').bind(journey.key).first())
+            throw new Error('Previously bound job lacks original folder evidence; reconciliation required');
+          for (const source of sources) await store.stageOriginal(journey.raw, source.name, source.bytes);
+        }
+        const rawFolderId = await store.packageId(journey.raw);
+        if (!rawFolderId || (savedOriginals && rawFolderId !== savedOriginals.folder_id))
+          throw new Error('Original folder is missing, moved or replaced');
+        const originalEvidence = ({ bytes, ...file }: Awaited<ReturnType<GraphPackageStore['readOriginal']>>) =>
+          ({ ...file, sha256: sha256(bytes) });
+        const readOriginals = async () => {
+          const files = await Promise.all(sources.map(source => store.readOriginal(journey.raw, source.name)));
+          if (await store.packageId(journey.raw) !== rawFolderId)
+            throw new Error('Original folder is missing, moved or replaced');
+          return files;
+        };
+        const originals = await readOriginals();
+        const evidence = JSON.stringify(originals.map(originalEvidence));
+        if (savedOriginals) {
+          if (evidence !== savedOriginals.files) throw new Error('Original item identity, eTag or hash changed');
+        } else {
+          if (originals.some((file, i) => sha256(file.bytes) !== sha256(sources[i].bytes)))
+            throw new Error('Original read-back differs from the synthetic fixture');
+          await db.prepare('INSERT INTO external_originals (job_key, folder_id, files) VALUES (?, ?, ?)')
+            .bind(journey.key, rawFolderId, evidence).run();
         }
         const [article, image] = originals;
         const approval = await journey.prepare({
@@ -169,31 +193,24 @@ export async function runExternalE2E(args: string[]) {
         const job = await journey.ingest();
         if (job.status !== 'archived') throw new Error('Ingest stopped at ' + job.status + '; preserve state for reconciliation');
         const archived = await store.packageId(journey.archive);
-        const rawFolderId = await store.packageId(journey.raw);
-        if (archived !== folderId || !rawFolderId || await store.packageId(journey.ready))
+        if (archived !== folderId || await store.packageId(journey.ready))
           throw new Error('Archive location was not confirmed');
-        for (const original of originals) {
-          const after = await store.readOriginal(journey.raw, original.name);
-          if (after.id !== original.id || after.etag !== original.etag || sha256(after.bytes) !== sha256(original.bytes))
-            throw new Error('Original changed during the test');
-        }
+        if (JSON.stringify((await readOriginals()).map(originalEvidence)) !== evidence)
+          throw new Error('Original item identity, eTag or hash changed');
         const receipt = await db.prepare('SELECT message_url FROM external_run WHERE id = 1').first<{ message_url: string }>();
         if (!receipt?.message_url || !job.wp_attachment_id || !job.wp_post_id) throw new Error('External evidence is incomplete');
-        const manifest = new TextDecoder().decode(await store.read(journey.archive, 'manifest.json'));
-        const packageDigest = sha256(manifest);
-        const marker = new TextDecoder().decode(await store.read(journey.archive, 'READY'));
-        if (packageDigest !== job.source_etag || marker !== packageDigest)
-          throw new Error('Archived manifest or Ready marker no longer matches the approved digest');
         const replay = await journey.ingest();
         if (replay.wp_post_id !== job.wp_post_id || replay.wp_attachment_id !== job.wp_attachment_id)
           throw new Error('Duplicate replay returned different WordPress IDs');
-        await verifyStagingDraft(client, job, new TextDecoder().decode(await store.read(journey.archive, JSON.parse(manifest).article.name)),
-          sha256(rawImage));
+        const approvedArchive = await journey.verifyArchivedPackage();
+        if (approvedArchive.digest !== job.source_etag || !approvedArchive.image)
+          throw new Error('Archived package revision or featured image did not verify');
+        await verifyStagingDraft(client, job, approvedArchive.article.text, sha256(approvedArchive.image.bytes));
         const { results: createdCompanyFolders } = await db.prepare('SELECT id, parent_id FROM external_created_company_folders').all();
         console.log(JSON.stringify({ jobId, status: 'archived', createdCompanyFolders, rawFolderId, preparedFolderId: archived,
           postId: job.wp_post_id, attachmentId: job.wp_attachment_id, messageUrl: receipt.message_url,
-          manifestDigest: packageDigest,
-          originals: originals.map(({ bytes, ...original }) => ({ ...original, sha256: sha256(bytes) })) }));
+          manifestDigest: approvedArchive.digest,
+          originals: originals.map(originalEvidence) }));
       } finally {
         await close();
       }
