@@ -20,7 +20,20 @@ readline.createInterface = () => ({
   close() {},
   async question(prompt) {
     const confirmation = prompt.match(/Type ((?:EXECUTE|APPROVE) [a-z0-9-]+)/);
-    if (confirmation) return confirmation[1];
+    if (confirmation) {
+      if (confirmation[1].startsWith('APPROVE')) {
+        if (process.env.MOCK_REJECT === '1') {
+          const command = confirmation[1];
+          return command.slice(0, -1) + (command.endsWith('0') ? '1' : '0');
+        }
+        if (process.env.MOCK_DRIFT === '1') {
+          const image = Object.values(state.items).find(value => value.name === 'Selected photo.png');
+          image.eTag = '"changed-during-review"';
+          writeFileSync(MOCK_STATE, JSON.stringify(state));
+        }
+      }
+      return confirmation[1];
+    }
     if (prompt.startsWith('Verify the one card') && state.writes.includes('teams'))
       return 'https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
         '/12345?groupId=' + targets.teams.teamId;

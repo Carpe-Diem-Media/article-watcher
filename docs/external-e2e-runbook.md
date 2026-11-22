@@ -1,6 +1,6 @@
 # Supervised external article test
 
-This runner imports one synthetic article as a staging draft. It uses the existing ADVERTENSIES SharePoint workflow, the existing Teams Workflows webhook and one private local D1 database. The legacy scanner and production client configuration are outside the runner.
+This runner imports one article as a staging draft. It accepts a separately approved staging submission or uses the built-in synthetic fixture. It uses the existing ADVERTENSIES SharePoint workflow, the existing Teams Workflows webhook and one private local D1 database. The legacy scanner and production client configuration are outside the runner.
 
 ## Read-only preflight
 
@@ -42,7 +42,33 @@ npm run e2e:external -- --preflight /absolute/path/targets.json
 
 Add a `verification` object. Set `database` and `uploads` to the fingerprints confirmed for staging, and `scannerExclusion`, `stagingIsolation`, `teamsBinding`, `sharePointGrant` and `authorization` to the corresponding operator evidence references. The runner compares fingerprints and checks that references are present. The supervised operator validates the evidence and starts the run only after the scoped owner approval.
 
-## Run and recover
+## Run one supplied staging submission
+
+Get a separate owner execution decision in VAW-28 for a fresh job ID, the exact input manifest digest, and the SharePoint, WordPress and Teams destinations. Use a new private state directory. Have the named editor operate the supervised terminal. The runner checks the configured digest and authority fields. The operator verifies the actual Plane decision and the editor's authority before execution. Gate B remains closed.
+
+In an owner-only directory outside the repository, place the DOCX and explicitly selected JPEG, PNG or WebP next to `input.json`. Each original must be a regular file of at most 3 MiB. Use its original basename and the lowercase SHA-256 of its exact bytes. Use a supported DOCX that needs an editorial proposal and supply the existing version 1 proposal object inline. The approved manifest ties that proposal to the original bytes. The validator checks each span against the extracted DOCX and rejects a document that does not produce a reviewable proposal. See the [editorial proposal contract](offline-editorial-preparation.md#opt-in-editorial-transformation).
+
+The manifest has these fields:
+
+- `version` is `1`. `jobId` matches the fresh job in the target file.
+- `article` and `image` each have `name` and `sha256` fields.
+- `language` is `af` or `en`. `editor` is the approved editor's identity for the audit record.
+- `cta` contains `authority`, the approved CTA reference, and `lines`, the exact structured CTA lines.
+- `proposal` is the version 1 object with `kind: "proposal"`, `blocks` and `diagnostics`. Use the exact run offsets of the approved original.
+
+Run `sha256sum /absolute/private/input.json` on the final manifest and compare it to the digest in the execution decision. Set `verification.inputSha256` in the target file to that digest and `verification.authorization` to the execution decision reference. Use the preflight above and verify all five evidence references. Keep the manifest, originals and terminal output private.
+
+```sh
+node --env-file="$HOME/.config/article-watcher/staging.env" scripts/external-e2e.mjs \
+  --execute /absolute/private/targets.json /absolute/private/new-state \
+  --input /absolute/private/input.json
+```
+
+Check the printed `inputSha256` before typing `EXECUTE <jobId>`. Review the exact candidate against the approved original, CTA and proposal, then type `APPROVE <candidateHash>` only to approve those bytes. Any other response rejects the candidate and releases no READY package. A new attempt after rejection requires a fresh approved job. The runner verifies the draft, featured media and ACF before posting the Teams card. Confirm exactly one card and enter its message link before the runner archives the prepared folder.
+
+A successful command exits 0 and emits a final JSON record with `status: "archived"`, the input and prepared manifest digests, raw and archive folder IDs, original item IDs, eTags and hashes, the WordPress post and attachment IDs, and the Teams message link. Verify those values and confirm the job is absent from READY. An identical replay with the same manifest, decision and state directory returns the same IDs without another draft, attachment, card or move. If the manifest, authority or originals change, stop and preserve the existing state. Use the cleanup procedure below only with scoped approval.
+
+## Run the built-in fixture with a deliberate interruption
 
 Use Node 24 and a terminal. Save the final JSON evidence outside the working tree. The first command deliberately interrupts the local checkpoint after confirming the archive move.
 
