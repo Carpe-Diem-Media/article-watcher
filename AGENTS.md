@@ -67,6 +67,8 @@ The approved local staging environment file is `~/.config/article-watcher/stagin
 
 The saved variables are `MS_CLIENT_ID`, `MS_TENANT_ID`, `MS_CLIENT_SECRET`, `ARTICLE_WATCHER_STAGING_WP_AUTH` and `TEAMS_WEBHOOK_URL`. Supervised recovery separately requires `ARTICLE_WATCHER_TEAMS_READ_TOKEN` with existing delegated access to the approved Teams channel. Recovery does not use the webhook.
 
+The staging environment file also registers `ARTICLE_WATCHER_TEAMS_READ_TOKEN`; an empty placeholder does not mean a token is available. Before authorized recovery, inject a fresh, short-lived Microsoft Graph token into the process environment using the existing delegated Microsoft 365 session. Disable shell tracing, check only whether the variable is present and nonempty, and unset it after use. Do not save the token in the file or print it.
+
 For an authorized read-only staging preflight, use the documented entry point and report its observed exit status:
 
 ```sh
