@@ -2,5 +2,13 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "article-watcher-local-tests",
   "main": "src/index.ts",
-  "compatibility_date": "2026-11-18"
+  "compatibility_date": "2026-11-18",
+  "d1_databases": [
+    {
+      "binding": "watcher_state",
+      "database_name": "article-watcher-local-tests",
+      "database_id": "00000000-0000-4000-8000-000000000001",
+      "remote": false
+    }
+  ]
 }

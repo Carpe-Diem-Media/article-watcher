@@ -1,0 +1,322 @@
+/** Node entry point for the isolated local journey. No Worker route imports it. */
+import { createHash } from 'node:crypto';
+import { importPreparedArticle, preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
+import { EditorialPreparation, type Submission } from './editorial-preparation';
+import { copyTransformInputs, type Binding, type TransformInputs, type TransformOptions } from './editorial-transform';
+import type { ClientConfig, Env } from './index';
+
+const encode = (value: string) => new TextEncoder().encode(value);
+const decode = (value: Uint8Array) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
+const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
+
+export interface LocalPackageStore {
+  /** The same bytes may be written again. Conflicting writes must fail. */
+  put(folder: string, name: string, bytes: Uint8Array): Promise<void>;
+  /** Update an existing folder. A move must never allow the old folder to be recreated. */
+  putInExistingFolder(folder: string, name: string, bytes: Uint8Array): Promise<void>;
+  read(folder: string, name: string): Promise<Uint8Array>;
+  location(ready: string, archive: string): Promise<'ready' | 'archived'>;
+  move(ready: string, archive: string): Promise<void>;
+}
+
+type Original = { id: string; name: string; sha256: string; etag: string };
+type Artifact = { name: string; sha256: string };
+interface Manifest {
+  version: 1;
+  revision: string;
+  contractDigest: string;
+  company: string;
+  job: string;
+  originals: Original[];
+  article: Artifact;
+  featured: (Artifact & { sourceId: string; sourceETag: string }) | { waiver: string };
+  report: Artifact;
+  approval: { actor: string; binding: Binding };
+  publication: { requested: string | null; exception: string | null };
+}
+
+interface Journey {
+  state: string;
+  intake_digest: string;
+  manifest: string | null;
+  manifest_digest: string | null;
+  evidence: string;
+}
+
+interface LocalWordPress {
+  findDraft(key: string, digest: string): Promise<number | null>;
+  verifyDraft(job: ArticleJob, manifest: Manifest): Promise<void>;
+  authorize(session: string, company: string, postId: number): Promise<string | null>;
+  schedule(postId: number, at: string): Promise<void>;
+  observe(postId: number): Promise<{ status: 'draft' | 'future' | 'publish'; at?: string; url?: string }>;
+  verifyPublished(postId: number, url: string, manifest: Manifest): Promise<void>;
+}
+
+interface ReviewDecision {
+  binding: Binding;
+  actor: string;
+  reason: string;
+  action: 'approve' | 'reject';
+}
+
+export class LocalArticleJourney {
+  readonly key: string;
+  readonly raw: string;
+  readonly ready: string;
+  readonly archive: string;
+  private readonly inputs: TransformInputs;
+  private readonly contractDigest: string;
+
+  constructor(private readonly env: Env, private readonly client: ClientConfig, private readonly jobId: string,
+    private readonly store: LocalPackageStore, private readonly importer: PipelineDependencies,
+    private readonly wordpress: LocalWordPress, inputs: TransformInputs) {
+    this.client = { ...client };
+    this.inputs = copyTransformInputs(inputs);
+    const { company_slug: company, wp_site_url: site, novamira_mcp_url: endpoint, default_category_id: category } = this.client;
+    if (!Number.isSafeInteger(category) || category <= 1) throw new Error('Missing approved WordPress category');
+    this.key = preparedArticleKey(company, jobId);
+    // Credentials can rotate without invalidating the reviewed business destination.
+    this.contractDigest = hash(JSON.stringify({ inputs: this.inputs, destination: { site, endpoint, category } }));
+    const suffix = `${company}/${jobId}`;
+    this.raw = `00-raw-unedited/${suffix}`;
+    this.ready = `01-ready-for-wp/${suffix}`;
+    this.archive = `02-drafts-created/${suffix}`;
+  }
+
+  private get db() { return this.env.watcher_state; }
+
+  private async row(): Promise<Journey> {
+    const row = await this.db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?')
+      .bind(this.key).first<Journey>();
+    if (!row) throw new Error('Unknown local job');
+    return row;
+  }
+
+  private async transition(from: string, to: string, details: object): Promise<void> {
+    const result = await this.db.prepare(
+      'UPDATE local_article_journeys SET state = ?, evidence = ? WHERE job_key = ? AND state = ?',
+    ).bind(to, JSON.stringify(details), this.key, from).run();
+    if (!result.meta.changes) throw new Error('Job state changed before transition');
+  }
+
+  async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
+    review: (binding: Binding) => Promise<ReviewDecision>, now: number) {
+    if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
+      throw new Error('Submission identity does not match job');
+    // Copy caller-owned buffers before the first asynchronous boundary.
+    source = structuredClone(source);
+    const files = [source.article, ...source.media];
+    if (new Set(files.map(file => file.name)).size !== files.length ||
+        new Set(files.map(file => file.id)).size !== files.length)
+      throw new Error('Original files require unique names and IDs');
+    const originals = files.map(file => {
+      const etag = etags[file.id];
+      if (!etag || !file.id || !file.name || /[/\\\x00-\x1f]/.test(file.name) || /^\.{1,2}$/.test(file.name))
+        throw new Error('Invalid original file reference');
+      return { id: file.id, name: file.name, sha256: hash(file.bytes), etag };
+    });
+    const intake = { originals, selected: source.featured, requested: source.plannedPublishAt, contractDigest: this.contractDigest };
+    const revision = hash(JSON.stringify(intake));
+    const claim = await this.db.prepare(
+      "INSERT OR IGNORE INTO local_article_journeys VALUES (?, ?, 'received', NULL, NULL, ?)",
+    ).bind(this.key, revision, JSON.stringify(intake)).run();
+    if (!claim.meta.changes) {
+      const row = await this.row();
+      if (row.intake_digest !== revision) throw new Error('Existing job has a different intake revision or authority contract; reconciliation required');
+      if (row.state === 'ready') await this.release(row);
+      return row.state;
+    }
+
+    try {
+      for (const file of files) await this.store.put(this.raw, file.name, file.bytes);
+      const preparation = new EditorialPreparation([source.companyId], options);
+      preparation.receive(source);
+      const proposal = await preparation.transform(source.jobId, now, this.inputs);
+      const candidate = proposal.editorial?.review;
+      if (!candidate) throw new Error(
+        'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
+      );
+      await this.transition('received', 'awaiting_review', { binding: candidate.binding, history: proposal.history });
+      const decision = await review(structuredClone(candidate.binding));
+      if (decision.action === 'reject') {
+        const rejected = preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
+        await this.transition('awaiting_review', 'rejected', { decision, history: rejected.history });
+        return 'rejected';
+      }
+
+      const write = async (name: string, bytes: Uint8Array): Promise<Artifact> => {
+        await this.store.put(this.ready, name, bytes);
+        return { name, sha256: hash(bytes) };
+      };
+      const article = await write(candidate.canonical.name, encode(candidate.canonical.text));
+      const image = candidate.canonical.featured;
+      const imageReport = candidate.report.featured;
+      let featured: Manifest['featured'];
+      if (image && 'sourceId' in imageReport) {
+        const original = originals.find(file => file.id === imageReport.sourceId);
+        if (!original) throw new Error('Selected image does not belong to this intake');
+        featured = { ...await write(image.name, image.bytes), sourceId: original.id, sourceETag: original.etag };
+      } else if ('waiver' in imageReport) {
+        featured = imageReport;
+      } else {
+        throw new Error('Featured media or explicit waiver required');
+      }
+      const report = await write('preparation.json', encode(JSON.stringify({
+        preparation: candidate.report, transformation: candidate.transformation, history: proposal.history,
+      })));
+      const result = preparation.approveTransform(decision.binding, decision.actor, decision.reason);
+      if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
+      const manifest: Manifest = {
+        version: 1, revision: decision.binding.revision, contractDigest: this.contractDigest,
+        company: source.companyId, job: source.jobId, originals, article, featured, report,
+        approval: { actor: decision.actor, binding: decision.binding },
+        publication: { requested: result.publication.plannedPublishAt ?? null, exception: result.publication.exception },
+      };
+      const serialized = JSON.stringify(manifest);
+      const saved = await this.db.prepare(`UPDATE local_article_journeys
+        SET state = 'ready', manifest = ?, manifest_digest = ?, evidence = ?
+        WHERE job_key = ? AND state = 'awaiting_review'`)
+        .bind(serialized, hash(serialized), JSON.stringify({ decision, manifestDigest: hash(serialized) }), this.key).run();
+      if (!saved.meta.changes) throw new Error('Review state changed before release');
+      await this.release(await this.row());
+      return 'ready';
+    } catch (error) {
+      const { state } = await this.row();
+      if (state === 'received' || state === 'awaiting_review')
+        await this.transition(state, 'needs_attention', { error: String(error) });
+      throw error;
+    }
+  }
+
+  private async release(row: Journey) {
+    const { manifest, manifest_digest: digest } = row;
+    if (!manifest || !digest) throw new Error('Missing durable package approval');
+    this.approvedManifest(row);
+    if (await this.store.location(this.ready, this.archive) === 'archived') return;
+    try {
+      await this.store.putInExistingFolder(this.ready, 'manifest.json', encode(manifest));
+      await this.readPackage(this.ready, row);
+      await this.store.putInExistingFolder(this.ready, 'READY', encode(digest));
+    } catch (error) {
+      if (await this.store.location(this.ready, this.archive) === 'ready') throw error;
+      await this.readPackage(this.archive, row);
+    }
+  }
+
+  private approvedManifest(row: Journey): Manifest {
+    if (!row.manifest || hash(row.manifest) !== row.manifest_digest) throw new Error('Unapproved manifest');
+    const manifest: Manifest = JSON.parse(row.manifest);
+    if (manifest.version !== 1 || manifest.company !== this.client.company_slug || manifest.job !== this.jobId ||
+        manifest.approval.binding.revision !== manifest.revision ||
+        manifest.approval.binding.candidateHash !== manifest.article.sha256)
+      throw new Error('Manifest does not match the approved job and article');
+    if (manifest.contractDigest !== this.contractDigest)
+      throw new Error('Approved inputs or WordPress destination changed; reconciliation required');
+    return manifest;
+  }
+
+  private async readPackage(folder: string, row: Journey) {
+    const manifest = this.approvedManifest(row);
+    const serialized = decode(await this.store.read(folder, 'manifest.json'));
+    if (serialized !== row.manifest) throw new Error('Unapproved manifest');
+    const read = async (artifact: Artifact) => {
+      const bytes = await this.store.read(folder, artifact.name);
+      if (hash(bytes) !== artifact.sha256) throw new Error('Package artifact changed: ' + artifact.name);
+      return bytes;
+    };
+    const article = { name: manifest.article.name, text: decode(await read(manifest.article)) };
+    let image: { name: string; bytes: Uint8Array } | undefined;
+    const featured = manifest.featured;
+    if ('sourceId' in featured) {
+      const original = manifest.originals.find(file => file.id === featured.sourceId);
+      if (!original || original.etag !== featured.sourceETag || original.sha256 !== featured.sha256)
+        throw new Error('Featured media does not match the selected original');
+      image = { name: featured.name, bytes: await read(featured) };
+    }
+    await read(manifest.report);
+    for (const original of manifest.originals) {
+      if (hash(await this.store.read(this.raw, original.name)) !== original.sha256)
+        throw new Error('Original changed: ' + original.name);
+    }
+    return { manifest, article, image };
+  }
+
+  async ingest() {
+    const row = await this.row();
+    if (['awaiting_editor', 'schedule_requested', 'scheduled', 'published'].includes(row.state)) {
+      this.approvedManifest(row);
+      return (await this.archivedDraft()).job;
+    }
+    if (row.state !== 'ready') throw new Error('Job has no approved Ready package');
+    const folder = await this.store.location(this.ready, this.archive) === 'archived' ? this.archive : this.ready;
+    const { manifest, article, image } = await this.readPackage(folder, row);
+    if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new Error('Missing approved Ready marker');
+    const job = await importPreparedArticle(this.env, this.client, {
+      key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
+      requestedDate: manifest.publication.exception ? null : manifest.publication.requested,
+      findDraft: () => this.wordpress.findDraft(this.key, row.manifest_digest!),
+      verifyDraft: job => this.wordpress.verifyDraft(job, manifest),
+      archive: async () => {
+        if (await this.store.location(this.ready, this.archive) === 'ready') {
+          await this.readPackage(this.ready, row);
+          if (decode(await this.store.read(this.ready, 'READY')) !== row.manifest_digest)
+            throw new Error('Ready marker changed before archive');
+          await this.store.move(this.ready, this.archive);
+        }
+        if (await this.store.location(this.ready, this.archive) !== 'archived')
+          throw new Error('Prepared package archive not confirmed');
+        await this.readPackage(this.archive, row);
+        if (decode(await this.store.read(this.archive, 'READY')) !== row.manifest_digest)
+          throw new Error('Archived package lacks its Ready marker');
+      },
+    }, this.importer);
+    if (job.status === 'archived') {
+      await this.db.prepare(`UPDATE local_article_journeys SET state = 'awaiting_editor', evidence = ?
+        WHERE job_key = ? AND state = 'ready'`)
+        .bind(JSON.stringify({ postId: job.wp_post_id }), this.key).run();
+    }
+    return job;
+  }
+
+  private async archivedDraft() {
+    const job = await this.db.prepare('SELECT * FROM article_jobs WHERE file_id = ?').bind(this.key).first<ArticleJob>();
+    if (!job?.wp_post_id || job.status !== 'archived') throw new Error('Verified draft ingestion required');
+    return { job, postId: job.wp_post_id };
+  }
+
+  async schedule(session: string, postId: number, at: string, now: number) {
+    const { job, postId: expected } = await this.archivedDraft();
+    const actor = postId === expected ? await this.wordpress.authorize(session, this.client.company_slug, postId) : null;
+    if (!actor) throw new Error('Editor is not authorized for this post');
+    const instant = Date.parse(at);
+    if (!Number.isFinite(now) || !Number.isFinite(instant) || new Date(instant).toISOString() !== at || instant <= now)
+      throw new Error('An explicit future UTC publication time is required');
+    const row = await this.row();
+    const { manifest } = await this.readPackage(this.archive, row);
+    if (row.state !== 'awaiting_editor') throw new Error('Job is not awaiting editorial authorization');
+    await this.wordpress.verifyDraft(job, manifest);
+    await this.transition('awaiting_editor', 'schedule_requested', { actor, postId, at, manifest: row.manifest_digest });
+    await this.wordpress.schedule(postId, at);
+    await this.reconcilePublication();
+  }
+
+  async reconcilePublication() {
+    const row = await this.row();
+    if (row.state !== 'schedule_requested' && row.state !== 'scheduled')
+      throw new Error('No authorized schedule to reconcile');
+    const { postId } = await this.archivedDraft();
+    const { manifest } = await this.readPackage(this.archive, row);
+    const approval = JSON.parse(row.evidence) as { actor: string; postId: number; at: string };
+    const observed = await this.wordpress.observe(postId);
+    if (approval.postId !== postId || observed.at !== approval.at)
+      throw new Error('Publication time does not match authorized schedule');
+    if (row.state === 'schedule_requested' && observed.status === 'future') {
+      await this.transition(row.state, 'scheduled', approval);
+    } else if (observed.status === 'publish' && observed.url) {
+      await this.wordpress.verifyPublished(postId, observed.url, manifest);
+      await this.transition(row.state, 'published', { ...approval, url: observed.url });
+    } else if (observed.status !== 'future') {
+      throw new Error('Publication state requires reconciliation');
+    }
+  }
+}
