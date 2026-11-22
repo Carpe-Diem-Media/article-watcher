@@ -1,0 +1,49 @@
+{
+  "run": {
+    "id": 1,
+    "binding": "efdf51f9b5c28eb7f47ae1a119e055f86178fb27deb72d630878e8aa1da33782",
+    "ready_id": "01LCOY4GVIFZ5FSZCO5FBKAFA2EIZZWD5S",
+    "message_url": "https://teams.microsoft.com/l/message/19%3A52ec819092d0485f88c5036d3f81dd41%40thread.tacv2/1795337270197?groupId=f4ec4b7b-36b3-45b7-9551-52e438941c44"
+  },
+  "original": {
+    "job_key": "package:synthetic:e2e-b3660c8db12c4aa9a4afa60d64fb00b8",
+    "folder_id": "01LCOY4GXCWPNDE7OVPVCINODCB4SVKLP7",
+    "files": [
+      {
+        "id": "01LCOY4GQGVN4CUQ75O5AIM6YIZQPYL5T3",
+        "etag": "\"{2A78AB06-FD43-4077-867B-08CC1F85F67B},2\"",
+        "name": "Synthetic advertiser submission.docx",
+        "sha256": "19959aebc510311e171f7926b8f24b15522b298fee054571250a73ac45685c6c"
+      },
+      {
+        "id": "01LCOY4GRF2WGPJ7F5T5FZJEDIHQO23ABY",
+        "etag": "\"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2\"",
+        "name": "Synthetic featured source.png",
+        "sha256": "ca9b3f6a5185b96230396dca88491d802b92f983593f1c02f1c483ac67cca1ba"
+      }
+    ]
+  },
+  "job": {
+    "status": "archive_pending",
+    "wp_post_id": 116544,
+    "wp_attachment_id": 116545,
+    "media_status": "attached",
+    "promo_status": "written",
+    "notification_status": "sent",
+    "source_move_status": "pending",
+    "image_move_status": "pending",
+    "lease_until": null,
+    "retry_after": "2026-11-22T08:53:33.909Z",
+    "last_error": "Error: Synthetic interruption after verified archive move",
+    "attempts": 1,
+    "file_id": "package:synthetic:e2e-b3660c8db12c4aa9a4afa60d64fb00b8",
+    "image_file_id": "package:synthetic:e2e-b3660c8db12c4aa9a4afa60d64fb00b8:featured",
+    "source_etag": "8fcfaac6136555105a23907054c6e4ccc522ee55ef543aea89598da33de85983",
+    "image_etag": "8fcfaac6136555105a23907054c6e4ccc522ee55ef543aea89598da33de85983"
+  },
+  "journey": {
+    "state": "ready",
+    "manifest_digest": "8fcfaac6136555105a23907054c6e4ccc522ee55ef543aea89598da33de85983",
+    "manifest": "{\"version\":1,\"revision\":\"98ab2d882141cb3bed6533000abe4353ef57e4f64cbdbff8f0bb8d355247b2e5\",\"contractDigest\":\"f6257bac01941f8ab8d6e53b7c0ee052fa8888ea2c9f85d97d370bc4602519ac\",\"company\":\"synthetic\",\"job\":\"e2e-b3660c8db12c4aa9a4afa60d64fb00b8\",\"originals\":[{\"id\":\"01LCOY4GQGVN4CUQ75O5AIM6YIZQPYL5T3\",\"name\":\"Synthetic advertiser submission.docx\",\"sha256\":\"19959aebc510311e171f7926b8f24b15522b298fee054571250a73ac45685c6c\",\"etag\":\"\\\"{2A78AB06-FD43-4077-867B-08CC1F85F67B},2\\\"\"},{\"id\":\"01LCOY4GRF2WGPJ7F5T5FZJEDIHQO23ABY\",\"name\":\"Synthetic featured source.png\",\"sha256\":\"ca9b3f6a5185b96230396dca88491d802b92f983593f1c02f1c483ac67cca1ba\",\"etag\":\"\\\"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2\\\"\"}],\"article\":{\"name\":\"e2e-b3660c8db12c4aa9a4afa60d64fb00b8.txt\",\"sha256\":\"36a58fd9025ca349b9aaf71c01c69b303a78f0dae90e5b2b9a2f7aab0428dd1d\"},\"featured\":{\"name\":\"e2e-b3660c8db12c4aa9a4afa60d64fb00b8.featured.png\",\"sha256\":\"ca9b3f6a5185b96230396dca88491d802b92f983593f1c02f1c483ac67cca1ba\",\"sourceId\":\"01LCOY4GRF2WGPJ7F5T5FZJEDIHQO23ABY\",\"sourceETag\":\"\\\"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2\\\"\"},\"report\":{\"name\":\"preparation.json\",\"sha256\":\"f2eb903f76f0acfdef9e2e7bc5c154b68d76734b4d64a26f0ca680a2221d1f14\"},\"approval\":{\"actor\":\"supervised-editor\",\"binding\":{\"companyId\":\"synthetic\",\"jobId\":\"e2e-b3660c8db12c4aa9a4afa60d64fb00b8\",\"revision\":\"98ab2d882141cb3bed6533000abe4353ef57e4f64cbdbff8f0bb8d355247b2e5\",\"attempt\":1,\"candidateHash\":\"36a58fd9025ca349b9aaf71c01c69b303a78f0dae90e5b2b9a2f7aab0428dd1d\",\"reportHash\":\"e3a6cf1f14b927b1612244fb42488d3ee64b8ea0ae2ffc41f2f62012ebbed166\"}},\"publication\":{\"requested\":null,\"exception\":\"date_missing\"}}"
+  }
+}

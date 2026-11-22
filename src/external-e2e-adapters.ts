@@ -202,6 +202,16 @@ export class GraphPackageStore implements LocalPackageStore {
     return this.write(path, name, bytes, false);
   }
 
+  async fileNames(path: string) {
+    const folder = await this.package(path);
+    if (!folder) throw new Error('Synthetic package missing');
+    const response = await this.send(itemPath(folder.id) + '/children?$top=100');
+    if (!response.ok) throw new Error('Graph package inventory failed');
+    const page = await response.json() as { value?: Item[]; '@odata.nextLink'?: string };
+    if (!Array.isArray(page.value) || page['@odata.nextLink']) throw new Error('Incomplete package inventory');
+    return page.value.map(item => this.check(item, item.name, folder.id, 'file').name);
+  }
+
   async packageId(path: string) {
     return (await this.package(path))?.id ?? null;
   }

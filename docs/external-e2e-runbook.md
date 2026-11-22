@@ -58,3 +58,56 @@ After the deliberate move interruption, wait for the existing five-minute retry 
 ## Evidence and cleanup
 
 Preserve the final JSON and the local D1 evidence. Verify exactly one archived package, one draft, one attachment, and one Teams message. After evidence capture and with the scoped approval, remove only the recorded raw and archived test folder IDs, staging draft and attachment IDs and test message ID. Check the job identity and current parent on each artifact before cleanup. A recorded synthetic company folder can be removed only if this run created it and it is empty. Leave every existing lane, shared folder and historic submission in place. If any cleanup cannot be verified, record that ID and stop.
+
+## One-job content-equivalence exception
+
+The `--reconcile-existing` entry point applies only to job
+`e2e-b3660c8db12c4aa9a4afa60d64fb00b8` and the approved PNG eTag transition
+from `"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2"` to
+`"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},3"`. The historical modification
+provenance is unverified. Plane comment `b8e80114-5159-49b6-bdaf-83aaac8272b6`
+authorizes source implementation only. Execution requires a separate owner
+decision after independent review and source integration.
+
+The supervised operator must verify that separate decision in Plane before
+preparing the local receipt. The receipt and terminal confirmation are
+human-governance controls. The runner checks their binding locally and does not
+independently authenticate Plane approval or check revocation. Keep the receipt
+outside the working tree with the run evidence. It must contain:
+
+- `ownerDecision` and `designReview` with the exact Plane comment IDs
+  `b8e80114-5159-49b6-bdaf-83aaac8272b6` and `881e2041-d408-40f7-8415-4201ed192dde`.
+- `executionDecision` with the separate Plane decision UUID and `reviewer` with the reviewer identity.
+- `jobId`, `drive`, `rawFolder`, and `manifestDigest` from the approved checkpoint.
+- `original` with the approved PNG fields `id`, `name`, `sha256`, and `etag`.
+- `observedTag` with the exact accepted PNG eTag.
+
+Use the existing target file and the same private D1 persistence directory
+passed to the original `--execute` command. Inject the existing staging
+and Entra credentials. Inject `ARTICLE_WATCHER_TEAMS_READ_TOKEN` with existing
+delegated Graph access to read the approved channel. The webhook is unused.
+
+```sh
+npm run e2e:external -- --reconcile-existing /absolute/path/targets.json /absolute/private/d1 /absolute/path/approved-receipt.json
+```
+
+Run the command with both stdin and stdout attached to an interactive
+terminal. When prompted, type the displayed line exactly, including the quoted
+eTags and the separately verified Plane comment UUID:
+
+```text
+CONFIRM e2e-b3660c8db12c4aa9a4afa60d64fb00b8 "{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2" -> "{F48CD525-BDFC-4B9F-9490-683C1DAD8038},3" <executionDecision>
+```
+
+Replace `<executionDecision>` with the UUID read back in Plane. Press Enter
+to confirm. Ctrl-C, end of input, a blank line or any mismatch aborts before
+the recovery database opens. Repeat the same supervision steps on replay.
+
+The command verifies the originals, archive, existing staging draft and media,
+ACF content, and Teams channel before advancing the local checkpoints. D1
+appends one immutable event and advances both states in a single batch. The
+SharePoint and staging checks cannot participate in the D1 transaction. A
+failed post-commit read-back leaves the committed evidence in place and blocks
+certification. Repeat with the same receipt only after resolving the read-back
+failure. Each replay revalidates the external evidence and confirms the existing
+event. This command has no cleanup mode.

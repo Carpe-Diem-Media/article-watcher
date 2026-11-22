@@ -25,7 +25,11 @@ registerHooks({
 
 const { runExternalE2E } = await import('../src/external-e2e-runner.ts');
 try {
-  await runExternalE2E(process.argv.slice(2));
+  const [mode, ...args] = process.argv.slice(2);
+  if (mode === '--reconcile-existing') {
+    const { runExistingRecovery } = await import('../src/external-e2e-recovery.ts');
+    await runExistingRecovery(args);
+  } else await runExternalE2E(process.argv.slice(2));
 } catch (error) {
   // Parser and transport errors can contain credentials or signed URLs.
   if (!(error instanceof SyntaxError || error instanceof TypeError) && error instanceof Error)
