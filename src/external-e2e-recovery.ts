@@ -92,6 +92,28 @@ export function verifyRecoveryEditorialRevision(
   'Approved original editorial revision changed');
 }
 
+/**
+ * Preserve the near-commit external evidence boundary. WordPress and paginated
+ * Teams reads can be slow; recheck RAW identities and archive location LAST,
+ * immediately before reconcileExistingJob enters its guarded D1 transaction.
+ * This exact ordering is shared by the live recovery callback and stubbed tests.
+ */
+export async function verifyRecoveryReadbacks(job: ArticleJob, readbacks: {
+  archive: () => ReturnType<LocalArticleJourney['verifyArchivedPackage']>;
+  wordpress: (job: ArticleJob, approvedText: string, approvedImageHash: string) => Promise<void>;
+  teams: () => Promise<void>;
+  sharePoint: () => ReturnType<typeof verifyRecoverySources>;
+}) {
+  const approved = await readbacks.archive();
+  requireEvidence(approved.digest === digest && approved.image, 'Approved archive digest or featured image changed');
+  await readbacks.wordpress(job, approved.article.text, sha256(approved.image.bytes));
+  await readbacks.teams();
+  // No additional network awaits between the final SharePoint identity check
+  // and the pure editorial digest verification before the D1 compare-and-swap.
+  const verifiedOriginals = await readbacks.sharePoint();
+  verifyRecoveryEditorialRevision(verifiedOriginals, approved.manifest);
+}
+
 export async function reconcileExistingJob(db: D1Database, receipt: Record<string, unknown>,
   verify: (job: ArticleJob) => Promise<void>) {
   const evidence = decisionEvidence(receipt);
@@ -275,21 +297,21 @@ export async function runExistingRecovery(args: string[]) {
         attachImage: disabled, writePromotion: disabled, notify: disabled,
       }, { findDraft: disabled, verifyDraft: disabled, authorize: disabled, schedule: disabled,
         observe: disabled, verifyPublished: disabled }, { cta: { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
-      await reconcileExistingJob(db, receipt, async job => {
-        const approved = await journey.verifyArchivedPackage();
-        requireEvidence(approved.digest === digest && approved.image, 'Approved archive digest or featured image changed');
-        const verifiedOriginals = await verifyRecoverySources(store, journey);
-        verifyRecoveryEditorialRevision(verifiedOriginals, approved.manifest);
-        await verifyStagingDraft(client, job, approved.article.text, sha256(approved.image.bytes));
-        const media = await readStaging<{ verified: boolean }>(client, `
-          $ids = get_posts(['post_type' => 'attachment', 'post_status' => array_values(get_post_stati()), 'numberposts' => 2,
-            'fields' => 'ids', 'meta_key' => '_article_watcher_source_image_id', 'meta_value' => '${key}:featured']);
-          return ['verified' => array_map('intval', $ids) === [116545] &&
-            (int) wp_get_post_parent_id(116545) === 116544];
-        `);
-        requireEvidence(media.verified === true, 'Existing staging attachment identity is ambiguous');
-        await verifyRecoveryTeams(teamsToken);
-      });
+      await reconcileExistingJob(db, receipt, job => verifyRecoveryReadbacks(job, {
+        archive: () => journey.verifyArchivedPackage(),
+        wordpress: async (verifiedJob, approvedText, approvedImageHash) => {
+          await verifyStagingDraft(client, verifiedJob, approvedText, approvedImageHash);
+          const media = await readStaging<{ verified: boolean }>(client, `
+            $ids = get_posts(['post_type' => 'attachment', 'post_status' => array_values(get_post_stati()), 'numberposts' => 2,
+              'fields' => 'ids', 'meta_key' => '_article_watcher_source_image_id', 'meta_value' => '${key}:featured']);
+            return ['verified' => array_map('intval', $ids) === [116545] &&
+              (int) wp_get_post_parent_id(116545) === 116544];
+          `);
+          requireEvidence(media.verified === true, 'Existing staging attachment identity is ambiguous');
+        },
+        teams: () => verifyRecoveryTeams(teamsToken),
+        sharePoint: () => verifyRecoverySources(store, journey),
+      }));
       console.log(JSON.stringify({ jobId, status: 'awaiting_editor', postId: 116544, attachmentId: 116545, messageId }));
     } finally {
       await close();

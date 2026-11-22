@@ -7,7 +7,7 @@ import { sharePoint, teamsChannel } from '../src/external-e2e-adapters';
 import { openLocalDatabase } from '../src/external-e2e-database';
 import { canonicalEditorialRevision } from '../src/editorial-preparation';
 import { canonicalIntakeSnapshot } from '../src/local-article-journey';
-import { reconcileExistingJob, verifyRecoveryEditorialRevision, verifyRecoverySources, verifyRecoveryTeams } from '../src/external-e2e-recovery';
+import { reconcileExistingJob, verifyRecoveryEditorialRevision, verifyRecoveryReadbacks, verifyRecoverySources, verifyRecoveryTeams } from '../src/external-e2e-recovery';
 import { rawDocument, rawImage } from '../src/synthetic-e2e-fixture';
 import checkpoint from './fixtures/e2e/reconciliation-checkpoint.json';
 
@@ -100,6 +100,84 @@ it.each(['article-bytes', 'image-bytes', 'image-id', 'manifest-revision', 'appro
       .toThrow('Approved original editorial revision changed');
   },
 );
+
+/**
+ * Exercise the SAME orchestration called by runExistingRecovery. No credentials,
+ * network calls or persisted production state are involved.
+ */
+function stubbedRecoveryReadbacks(trace: string[], drift: 'none' | 'raw-etag' | 'archive-location') {
+  const journey = { raw: 'raw', archive: 'archive', ready: 'ready' };
+  let teamsFinished = false;
+
+  const store = {
+    async packageId(path: string) {
+      if (path === journey.raw) return receipt.rawFolder;
+      if (path === journey.archive) {
+        return teamsFinished && drift === 'archive-location' ? 'moved-after-teams' : checkpoint.run.ready_id;
+      }
+      return null;
+    },
+    async fileNames() {
+      return [manifest.article.name, manifest.featured.name, 'preparation.json', 'manifest.json', 'READY'];
+    },
+    async readOriginal(_: string, name: string) {
+      const image = name === receipt.original.name;
+      const original = checkpoint.original.files[image ? 1 : 0];
+      return { id: original.id, name: original.name,
+        etag: image ? teamsFinished && drift === 'raw-etag' ? 'changed-after-teams' : receipt.observedTag : original.etag,
+        bytes: image ? rawImage : rawDocument };
+    },
+  };
+
+  return async (job: Parameters<typeof verifyRecoveryReadbacks>[0]) => verifyRecoveryReadbacks(job, {
+    archive: async () => {
+      trace.push('archive');
+      return { digest, article: { name: manifest.article.name, text: 'approved fixture' },
+        image: { name: manifest.featured.name, bytes: rawImage }, manifest };
+    },
+    wordpress: async (verifiedJob, articleText, imageHash) => {
+      trace.push('wordpress');
+      expect(verifiedJob.wp_post_id).toBe(116544);
+      expect(articleText).toBe('approved fixture');
+      expect(imageHash).toBe(checkpoint.original.files[1].sha256);
+    },
+    teams: async () => {
+      trace.push('teams');
+      teamsFinished = true; // Model drift DURING the earlier paginated Teams read.
+    },
+    sharePoint: async () => {
+      trace.push('sharepoint');
+      return verifyRecoverySources(store, journey);
+    },
+  });
+}
+
+it.each([
+  ['raw-etag', 'Original identity, tag or content changed'],
+  ['archive-location', 'Recovery folder identity changed'],
+] as const)('blocks D1 commit when %s drifts after Teams but before final SharePoint read-back',
+  async (drift, message) => {
+    const trace: string[] = [];
+    await expect(reconcileExistingJob(db, receipt, stubbedRecoveryReadbacks(trace, drift)))
+      .rejects.toThrow(message);
+    expect(trace).toEqual(['archive', 'wordpress', 'teams', 'sharepoint']);
+    expect(await state()).toMatchObject({
+      status: 'archive_pending', source_move_status: 'pending', image_move_status: 'pending',
+    });
+    expect(await db.prepare('SELECT state FROM local_article_journeys').first()).toEqual({ state: 'ready' });
+    expect(await recoveryTable()).toBeNull();
+  });
+
+it('commits with stubbed real ordered external checks, and repeats them post-commit', async () => {
+  const trace: string[] = [];
+  await reconcileExistingJob(db, receipt, stubbedRecoveryReadbacks(trace, 'none'));
+  expect(trace).toEqual([
+    'archive', 'wordpress', 'teams', 'sharepoint',
+    'archive', 'wordpress', 'teams', 'sharepoint',
+  ]);
+  expect(await state()).toMatchObject({ status: 'archived', source_move_status: 'moved', image_move_status: 'moved' });
+  expect(await db.prepare('SELECT count(*) AS n FROM external_reconciliations').first()).toEqual({ n: 1 });
+});
 
 it('commits one immutable event and preserves intake, manifest and prior evidence across restart', async () => {
   const verify = vi.fn(async () => {});
