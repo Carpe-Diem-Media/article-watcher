@@ -20,7 +20,8 @@ readline.createInterface = () => ({
   close() {},
   async question(prompt) {
     const confirmation = prompt.match(/Type ((?:EXECUTE|APPROVE) [a-z0-9-]+)/);
-    if (confirmation) return confirmation[1];
+    if (confirmation) return process.env.MOCK_REJECT_APPROVAL === '1' && confirmation[1].startsWith('APPROVE ')
+      ? 'REJECT' : confirmation[1];
     if (prompt.startsWith('Verify the one card') && state.writes.includes('teams'))
       return 'https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
         '/12345?groupId=' + targets.teams.teamId;

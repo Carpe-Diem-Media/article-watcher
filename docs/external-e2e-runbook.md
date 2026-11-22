@@ -111,3 +111,85 @@ failed post-commit read-back leaves the committed evidence in place and blocks
 certification. Repeat with the same receipt only after resolving the read-back
 failure. Each replay revalidates the external evidence and confirms the existing
 event. This command has no cleanup mode.
+
+## Slice 1 — independent operator-supplied staging input (source-only)
+
+This supervised option accepts **one independently supplied DOCX** and **one explicitly selected PNG,
+JPEG or WebP image**, instead of the bundled synthetic example. It is still restricted to
+`synthetic/<jobId>` and the exact existing SharePoint, staging WordPress and Teams destinations.
+It does not add a production Worker intake endpoint, a live AI provider, or editorial scheduling.
+
+Create a private JSON input manifest (use absolute paths to **existing** local files, with
+the exact original filenames; do not put client secrets in JSON):
+
+```json
+{
+  "version": 1,
+  "jobId": "e2e-00000000000000000000000000000001",
+  "article": {
+    "path": "/absolute/private/Client supplied article.docx",
+    "sha256": "<64 lowercase hex characters: actual DOCX SHA-256>"
+  },
+  "featured": {
+    "path": "/absolute/private/Cover photo.png",
+    "sha256": "<64 lowercase hex characters: actual image SHA-256>"
+  },
+  "cta": {
+    "authority": "approved-client-cta-reference",
+    "lines": [
+      "CTA opskrif: ...",
+      "CTA teks: ...",
+      "CTA bestemming: https://example.com/approved",
+      "CTA knoppie: ...",
+      "CTA slot: ...",
+      "CTA beeld: featured"
+    ]
+  },
+  "editorial": {
+    "language": "af",
+    "sourceSha256": "<same actual DOCX SHA-256>",
+    "proposal": {
+      "version": 1,
+      "kind": "proposal",
+      "diagnostics": [],
+      "blocks": [
+        {
+          "role": "headline",
+          "text": "Exact source-backed headline",
+          "refs": [{ "paragraph": 0, "run": 0, "start": 0, "end": 27 }]
+        }
+      ]
+    }
+  }
+}
+```
+
+The `proposal.blocks` example is **illustrative, not a valid complete proposal**. The
+actual operator proposal must cover *every* source paragraph and run in original order,
+with exact UTF-16 offsets and supported roles (`headline`, `summary`, `heading`,
+`body`). Produce and inspect the offsets from the offline DOCX extraction; never
+guess them. The editorial validator rejects omissions, unsupported edits, fabricated
+claims, changed protected wording, unsupported formatting and incorrect structure.
+`sourceSha256` ties the proposal to the exact original document bytes; a separate
+operator must verify that the CTA authority really comes from the client.
+
+After obtaining explicit **separate owner execution authorization for this exact fresh
+job and input**, and completing the unchanged read-only isolation/credential preflight,
+use a real TTY with Node 24:
+
+```sh
+npm run e2e:external -- --execute /absolute/approved/targets.json \
+  /absolute/new/private/state --input /absolute/private/input-manifest.json
+```
+
+The CLI checks source SHA-256, image signature, strict editorial spans, CTA and canonical
+candidate entirely locally before contacting Graph/WordPress/Teams. The terminal then
+requires `EXECUTE <jobId>` and `APPROVE <candidateHash>`. Original filenames, bytes,
+proposal, CTA and language are bound to the private D1 run; changing any on replay fails
+closed. Existing `--execute` without `--input` retains the original synthetic
+fixture behavior, including the separate `--interrupt-after-move` test mode.
+
+The supervised operator must verify one WordPress **draft**, attachment and ACF CTA,
+one Teams card, archive folder/manifest/hash/READY evidence, and the same IDs on replay.
+The order remains **draft/media/ACF → Teams → archive**. No publication or scheduling
+is performed. Do not reuse the preserved historic recovery D1 directory. Gate B stays CLOSED.

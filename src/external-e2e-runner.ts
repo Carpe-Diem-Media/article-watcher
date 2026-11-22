@@ -11,6 +11,7 @@ import {
   writePromotionViaNovamira, type ClientConfig, type Env,
 } from './index';
 import { LocalArticleJourney } from './local-article-journey';
+import { approvedStagingProposal, loadStagingInput } from './external-e2e-input';
 import { body, ctaLines, rawDocument, rawImage } from './synthetic-e2e-fixture';
 
 const unavailable = async (): Promise<never> => { throw new Error('Capability disabled for the synthetic run'); };
@@ -22,14 +23,18 @@ async function guarded<T>(operation: string, call: () => Promise<T>) {
 
 export async function runExternalE2E(args: string[]) {
   if (args.length === 1 && args[0] === '--help') {
-    console.log('npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move]');
+    console.log('npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move | --input <absolute-input.json>]');
     return;
   }
-  const [mode, configFile, directory, fault] = args;
-  if (!['--preflight', '--execute'].includes(mode) || !configFile || args.length > 4 ||
-      (fault !== undefined && (mode !== '--execute' || fault !== '--interrupt-after-move')) ||
-      (mode === '--execute' && (!directory || !isAbsolute(directory))) || (mode === '--preflight' && directory))
-    throw new Error('Usage: npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move]');
+  const [mode, configFile, directory, option, inputFile] = args;
+  const fault = option === '--interrupt-after-move' ? option : undefined;
+  if (!['--preflight', '--execute'].includes(mode) || !configFile || args.length > 5 ||
+      (option !== undefined && option !== '--interrupt-after-move' && option !== '--input') ||
+      (fault && inputFile !== undefined) ||
+      (option === '--input' && (!inputFile || !isAbsolute(inputFile))) ||
+      (mode === '--execute' && (!directory || !isAbsolute(directory))) ||
+      (mode === '--preflight' && (directory !== undefined || option !== undefined)))
+    throw new Error('Usage: npm run e2e:external -- --preflight <target.json> | --execute <target.json> <absolute-private-state-dir> [--interrupt-after-move | --input <absolute-input.json>]');
   const targets = JSON.parse(await readFile(configFile, 'utf8'));
   const { jobId, staging, teams, entra, verification } = targets;
   if (targets.site !== sharePoint.site || targets.drive !== sharePoint.drive || targets.root !== sharePoint.root ||
@@ -39,6 +44,9 @@ export async function runExternalE2E(args: string[]) {
   if (!/^e2e-[a-f0-9]{32}$/.test(jobId) || teams?.teamId !== teamsChannel.teamId ||
       teams?.channelId !== teamsChannel.channelId || typeof teams?.webhookSha256 !== 'string')
     throw new Error('Exact synthetic job and Teams team/channel/webhook binding required');
+
+  // Source+proposal validation is entirely local and happens BEFORE Graph, WP or Teams calls.
+  const supplied = inputFile ? await loadStagingInput(inputFile, jobId) : undefined;
 
   const need = (key: string) => {
     const value = process.env[key];
@@ -119,9 +127,12 @@ export async function runExternalE2E(args: string[]) {
             await verifyStagingDraft(client, job, new TextDecoder().decode(bytes), manifest.featured.sha256);
           },
           authorize: async () => null, schedule: unavailable, observe: unavailable, verifyPublished: unavailable,
-        }, { cta: { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
+        }, { cta: supplied?.cta ?? { authority: 'synthetic-e2e-fixture', lines: ctaLines } });
 
-        const binding = sha256(JSON.stringify({ jobId, sharePoint, staging, teams, entra, fingerprints }));
+        // Existing fixture-only binding bytes remain unchanged.
+        // Operator submissions bind exact source, CTA, language and proposal to D1 on replay.
+        const binding = sha256(JSON.stringify({ jobId, sharePoint, staging, teams, entra, fingerprints,
+          ...(supplied && { inputDigest: supplied.digest }) }));
         const prior = await db.prepare('SELECT binding, ready_id, message_url FROM external_run WHERE id = 1')
           .first<{ binding: string; ready_id: string | null; message_url: string | null }>();
         if (prior && prior.binding !== binding) throw new Error('Local D1 belongs to a different job or destination');
@@ -132,10 +143,11 @@ export async function runExternalE2E(args: string[]) {
           await db.prepare('INSERT INTO external_run (id, binding) VALUES (1, ?)').bind(binding).run();
         }
 
-        const sources = [
-          { name: 'Synthetic advertiser submission.docx', bytes: rawDocument },
-          { name: 'Synthetic featured source.png', bytes: rawImage },
-        ];
+        const sources = supplied
+          ? [{ name: supplied.article.name, bytes: supplied.article.bytes },
+            { name: supplied.image.name, bytes: supplied.image.bytes }]
+          : [{ name: 'Synthetic advertiser submission.docx', bytes: rawDocument },
+            { name: 'Synthetic featured source.png', bytes: rawImage }];
         const savedOriginals = await db.prepare('SELECT folder_id, files FROM external_originals WHERE job_key = ?')
           .bind(journey.key).first<{ folder_id: string; files: string }>();
         if (!savedOriginals) {
@@ -169,15 +181,20 @@ export async function runExternalE2E(args: string[]) {
         const approval = await journey.prepare({
           companyId: 'synthetic', jobId, article, media: [image], featured: { sourceId: image.id },
         }, { [article.id]: article.etag, [image.id]: image.etag }, {
-          profiles: { synthetic: 'en' }, authorize: decision => decision.actor === 'supervised-editor',
-          propose: async request => JSON.stringify({
-            version: 1, kind: 'proposal', diagnostics: [],
-            blocks: body.map((text, paragraph) => ({
-              role: ['headline', 'summary', 'heading', 'body', 'body'][paragraph], text,
-              refs: [{ paragraph, run: 0, start: 0, end: request.paragraphs[paragraph].runs[0].length }],
-            })),
-          }),
+          profiles: { synthetic: supplied?.language ?? 'en' },
+          authorize: decision => decision.actor === 'supervised-editor',
+          propose: async request => supplied
+            ? approvedStagingProposal(request, supplied, jobId)
+            : JSON.stringify({
+              version: 1, kind: 'proposal', diagnostics: [],
+              blocks: body.map((text, paragraph) => ({
+                role: ['headline', 'summary', 'heading', 'body', 'body'][paragraph], text,
+                refs: [{ paragraph, run: 0, start: 0, end: request.paragraphs[paragraph].runs[0].length }],
+              })),
+            }),
         }, async (candidate, text) => {
+          if (supplied && candidate.candidateHash !== supplied.candidateHash)
+            throw new Error('Prepared candidate differs from validated operator proposal');
           console.log(text);
           const answer = await terminal.question('Type APPROVE ' + candidate.candidateHash + ' to approve those exact bytes: ');
           return { binding: candidate, actor: 'supervised-editor', reason: 'Supervised synthetic E2E review',
