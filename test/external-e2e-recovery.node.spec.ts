@@ -61,7 +61,9 @@ const verifiedOriginals = () => [
 ];
 
 it('keeps the preserved canonical intake digest separate from the editorial revision', () => {
-  const intake = canonicalIntakeSnapshot(checkpoint.original.files,
+  // The manifest preserves the canonical {id, name, sha256, etag} property order.
+  // JSON hashing must not inherit the different key order of the readback fixture.
+  const intake = canonicalIntakeSnapshot(manifest.originals,
     { sourceId: checkpoint.original.files[1].id }, undefined, manifest.contractDigest);
   const intakeDigest = createHash('sha256').update(JSON.stringify(intake)).digest('hex');
   expect(intakeDigest).toBe('b372ebbaedb9c8da72afea193336872cb1e251c487a8cae0e41fcf3815988ff1');
