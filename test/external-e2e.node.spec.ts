@@ -120,3 +120,99 @@ it('refuses to overwrite an existing file containing different bytes', async () 
   await expect(store.put(folder, name, new Uint8Array([1]))).resolves.toBeUndefined();
   await expect(store.put(folder, name, new Uint8Array([2]))).rejects.toThrow('hash mismatch');
 });
+
+const rawFolder = '00-raw-unedited/synthetic/e2e-123';
+const uploadName = 'Synthetic advertiser submission.docx';
+const uploadBytes = new Uint8Array([1, 2, 3]);
+
+function uploadFixture({ sessionStatus = 200, completionStatus = 201, loseReceipt = false, changeReadback = false } = {}) {
+  const rawLane = sharePoint.lanes['00-raw-unedited'];
+  const graphItems = 'https://graph.microsoft.com/v1.0/drives/' + encodeURIComponent(sharePoint.drive) + '/items/';
+  const filePath = 'job:/' + encodeURIComponent(uploadName);
+  const uploadUrl = 'https://fixture.sharepoint.com/upload';
+  const downloadUrl = 'https://fixture.sharepoint.com/download';
+  const entry = (name: string, id: string, parent: string) => ({
+    name, id, eTag: '"original"', parentReference: { id: parent, driveId: sharePoint.drive },
+  });
+  const file = { ...entry(uploadName, 'original', 'job'), file: {}, size: uploadBytes.length };
+  let committed = false;
+  const writes: string[] = [];
+
+  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    expect(init?.redirect).toBe('error');
+    if (url.startsWith(graphItems)) {
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer fixture-token');
+      const path = url.slice(graphItems.length);
+      if (method === 'GET') {
+        if (path === rawLane + ':/synthetic')
+          return Response.json({ ...entry('synthetic', 'company', rawLane), folder: {} });
+        if (path === 'company:/e2e-123')
+          return Response.json({ ...entry('e2e-123', 'job', 'company'), folder: {} });
+        if (path === filePath) return committed ? Response.json(file) : new Response(null, { status: 404 });
+        if (path === 'original') return Response.json({ ...file, '@microsoft.graph.downloadUrl': downloadUrl });
+      }
+      if (method === 'POST' && path === filePath + ':/createUploadSession') {
+        writes.push('session');
+        expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json');
+        expect(JSON.parse(String(init?.body))).toEqual({ item: { '@microsoft.graph.conflictBehavior': 'fail' } });
+        return sessionStatus === 200 ? Response.json({ uploadUrl }) : Response.json(
+          { error: { code: sessionStatus === 400 ? 'invalidRequest' : 'nameAlreadyExists' } }, { status: sessionStatus },
+        );
+      }
+    }
+    if (url === uploadUrl && method === 'PUT') {
+      writes.push('transfer');
+      expect(new Headers(init?.headers).get('Authorization')).toBeNull();
+      expect(new Headers(init?.headers).get('Content-Range')).toBe('bytes 0-2/3');
+      expect(init?.body).toEqual(uploadBytes);
+      if (completionStatus === 200 || completionStatus === 201) committed = true;
+      if (loseReceipt) throw new TypeError('response lost after commit');
+      return Response.json(committed ? file : { error: { code: 'nameAlreadyExists' } }, { status: completionStatus });
+    }
+    if (url === downloadUrl && method === 'GET' && committed) {
+      expect(init?.headers).toBeUndefined();
+      return new Response(changeReadback ? new Uint8Array([4, 5, 6]) : uploadBytes);
+    }
+    throw new Error('Unexpected upload fixture request');
+  });
+  return { store: new GraphPackageStore('e2e-123', 'fixture-token', request), writes };
+}
+
+it.each([200, 201])('creates an original through a create-only session with HTTP %i completion', async status => {
+  const { store, writes } = uploadFixture({ completionStatus: status });
+  await store.stageOriginal(rawFolder, uploadName, uploadBytes);
+  expect(await store.readOriginal(rawFolder, uploadName)).toEqual({
+    id: 'original', etag: '"original"', name: uploadName, bytes: uploadBytes,
+  });
+  expect(writes).toEqual(['session', 'transfer']);
+});
+
+it.each([400, 409])('stops after upload-session HTTP %i without a transfer or replacement', async status => {
+  const { store, writes } = uploadFixture({ sessionStatus: status });
+  await expect(store.stageOriginal(rawFolder, uploadName, uploadBytes))
+    .rejects.toThrow('Graph upload session failed with HTTP ' + status);
+  expect(writes).toEqual(['session']);
+});
+
+it.each([409, 202])('rejects upload completion HTTP %i without a replacement attempt', async status => {
+  const { store, writes } = uploadFixture({ completionStatus: status });
+  await expect(store.stageOriginal(rawFolder, uploadName, uploadBytes))
+    .rejects.toThrow('Graph upload did not confirm new file: HTTP ' + status);
+  expect(writes).toEqual(['session', 'transfer']);
+});
+
+it('fails after a successful completion response if the original bytes differ on readback', async () => {
+  const { store, writes } = uploadFixture({ changeReadback: true });
+  await expect(store.stageOriginal(rawFolder, uploadName, uploadBytes)).rejects.toThrow('read-back hash mismatch');
+  expect(writes).toEqual(['session', 'transfer']);
+});
+
+it('verifies already committed bytes on recovery after a lost upload response without duplicate writes', async () => {
+  const { store, writes } = uploadFixture({ loseReceipt: true });
+  await expect(store.stageOriginal(rawFolder, uploadName, uploadBytes)).rejects.toThrow('response lost after commit');
+  await store.stageOriginal(rawFolder, uploadName, uploadBytes);
+  expect(await store.readOriginal(rawFolder, uploadName)).toMatchObject({ id: 'original', etag: '"original"' });
+  expect(writes).toEqual(['session', 'transfer']);
+});

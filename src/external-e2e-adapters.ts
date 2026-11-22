@@ -168,7 +168,8 @@ export class GraphPackageStore implements LocalPackageStore {
     if (!existing) {
       const response = await this.send(itemPath(folder.id) + ':/' + segment(name) + ':/createUploadSession', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item: { name, '@microsoft.graph.conflictBehavior': 'fail' } }),
+        // The URL supplies the filename. SharePoint rejects a redundant item.name for this request.
+        body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
       });
       if (!response.ok) throw new Error('Graph upload session failed with HTTP ' + response.status);
       const uploadUrl = this.transferUrl((await response.json<{ uploadUrl: string }>()).uploadUrl, true);
@@ -176,7 +177,8 @@ export class GraphPackageStore implements LocalPackageStore {
         method: 'PUT', redirect: 'error', headers: { 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length },
         body: Uint8Array.from(bytes),
       });
-      if (uploaded.status !== 201) throw new Error('Graph upload did not confirm new file: HTTP ' + uploaded.status);
+      if (uploaded.status !== 200 && uploaded.status !== 201)
+        throw new Error('Graph upload did not confirm new file: HTTP ' + uploaded.status);
       this.check(await uploaded.json(), name, folder.id, 'file');
     }
     const saved = await this.read(path, name);
