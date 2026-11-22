@@ -29,6 +29,9 @@ try {
   if (mode === '--reconcile-existing') {
     const { runExistingRecovery } = await import('../src/external-e2e-recovery.ts');
     await runExistingRecovery(args);
+  } else if (mode === '--verify-notification-recovery' || mode === '--recover-verified-notification') {
+    const { runNotificationRecovery } = await import('../src/notification-recovery.ts');
+    await runNotificationRecovery(args, mode === '--recover-verified-notification');
   } else await runExternalE2E(process.argv.slice(2));
 } catch (error) {
   // Parser and transport errors can contain credentials or signed URLs.

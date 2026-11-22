@@ -141,3 +141,34 @@ failed post-commit read-back leaves the committed evidence in place and blocks
 certification. Repeat with the same receipt only after resolving the read-back
 failure. Each replay revalidates the external evidence and confirms the existing
 event. This command has no cleanup mode.
+
+## VAW-28 existing Teams notification recovery
+
+This procedure is restricted to job `e2e-96e750ddb5834ae2b0cc05d2ff13da51`. The first staging run left the importer in `notification_unknown` and the editorial journey in `ready`. The new recovery verifies the already delivered Teams card and the existing unpublished WordPress draft, then moves the same READY folder to the archive. Use the original job targets, original approved input manifest and source files, and the existing D1 directory. Preserve the previous failed job and use the historical reconciliation command only for its own separately approved incident.
+
+1. Fetch and fast-forward local `main`. Independently verify the merged SHA and successful post-merge GitHub CI. Confirm the previous runner is stopped. Keep the job directory and its `d1` directory owner-only (`0700`), and private JSON files at `0600`. Leave the original `targets.json` and its consumed execution authorization intact.
+2. Under the job directory, prepare `notification-safeguards.json` with exactly `jobId`, `operator` (`JC Schoeman`), `checkedAt` (ISO UTC timestamp of a check within 30 minutes), and evidence references `scannerDisabled`, `scannerExclusion`, `stagingIsolation`, `sharePointGrant`, and `teamsBinding`. Use private evidence IDs consisting of letters, numbers, dots, underscores or hyphens. Independently check that the scanner flag is off and excludes nested staging packages, the loopback staging instance is isolated and cron is disabled, Entra has the existing site-specific grant, and the Teams channel binding is current. The runner tests the available destinations and fingerprints directly. The supplied references document the manual checks, including the Entra grant scope and deployed scanner configuration.
+3. Use Node 24 and the staging environment file. Inject a fresh delegated Teams Graph read token from the approved tenant into the process environment as described in AGENTS.md. Recovery uses no webhook. Keep all evidence and both commands' output private. Run the verifier first:
+
+   ```sh
+   umask 077
+   aw_job="$HOME/.local/state/article-watcher/e2e-96e750ddb5834ae2b0cc05d2ff13da51"
+   aw_input="$aw_job/candidate/input.json" # Set to the original approved input.json inside this job.
+   node --env-file="$HOME/.config/article-watcher/staging.env" scripts/external-e2e.mjs \
+     --verify-notification-recovery "$aw_input" "$aw_job/notification-safeguards.json" \
+     > "$aw_job/notification-verification.json"
+   ```
+
+   Check for `read_only_verified`, phase `held`, and the exact job, message, merged commit, original input and RAW hashes, READY manifest, staging draft and attachment IDs, D1 checksum and full checkpoint. The verifier opens a disposable clone of the private database and WAL. It requires the existing archive company folder, the preserved RAW and READY identities and exact locked eTags, the staged WordPress draft/media/CTA, and complete readback of the approved Teams channel. Preserve any failure evidence and stop on a discrepancy.
+
+4. Obtain a **new** Plane owner decision binding the entire `verification` object and its `evidenceDigest`, including the allowed effects of the two D1 transactions and the same-folder READY move. Save `notification-approved-receipt.json` with `verification` copied unchanged from the verifier output, plus `approval` containing `decision` (the new Plane UUID) and `evidenceDigest` (the verifier's digest). Never put the new decision in `targets.json`. The operator must verify the Plane decision independently. The runner binds the supplied decision to the evidence and terminal confirmation.
+5. Only with that approval, refresh the safeguard checks and token. In JC Schoeman's interactive terminal, record the session to a new owner-only file, and run:
+
+   ```sh
+   node --env-file="$HOME/.config/article-watcher/staging.env" scripts/external-e2e.mjs \
+     --recover-verified-notification "$aw_input" "$aw_job/notification-safeguards.json" \
+     "$aw_job/notification-approved-receipt.json"
+   ```
+
+   Review the displayed IDs and hashes, then enter the exact `RECOVER` line shown by the runner. It checks source and safeguards again, obtains the existing runner lock, and safeguards a checksum-verified copy in `notification-recovery-backup` before opening the existing D1 database for writes. Keep that backup untouched. The first batch records the notification and decision, inserts the existing draft's processed record, and enters `archive_pending`. It then verifies and moves the existing READY folder. An archive readback with identical ID, manifest, marker and originals gates a second batch to `archived/moved` and `awaiting_editor`. Save the final JSON including pre/backup/post checksums and final rows and event history. The draft remains unpublished.
+6. On an uncertain PATCH result the runner reads back the location before proceeding. If the evidence remains inconclusive it stops. For a confirmed interruption before movement or after movement before the final batch, reverify first. A separately supervised replay under the **same** receipt may finish from the committed `pending` or `complete` phase. Revalidate the same evidence references before refreshing `checkedAt`. The same receipt and exact committed evidence are required on replay. Check that READY is absent, archive has the same folder ID, the exact Teams card and WP IDs remain, no second move or audit event occurred, and final D1 is `archived` / `awaiting_editor`. If a lock remains after interruption, confirm its recorded process is gone before removing it. Preserve the receipt, backup and journal and stop if any authority, identity, checksum or external evidence diverges.
