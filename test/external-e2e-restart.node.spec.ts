@@ -259,14 +259,19 @@ it('archives independent copy and transmits its exact draft and CTA values', () 
     await writeFile(join(directory, article.name), document);
     await writeFile(join(directory, image.name), picture);
     const targets = JSON.parse(await readFile(configFile, 'utf8'));
+    const copiedTeamsLink = 'https://teams.cloud.microsoft/l/message/' + targets.teams.channelId +
+      '/12345?tenantId=' + targets.entra.tenantId + '&groupId=' + targets.teams.teamId +
+      '&parentMessageId=12345&teamName=Editorial%20Team&channelName=automated-workflow&createdTime=12345';
     await writeFile(configFile, JSON.stringify({
-      ...targets, jobId, captureWpWrites: true, verification: { ...verification, inputSha256: sha256(input) },
+      ...targets, jobId, captureWpWrites: true, copiedTeamsLink, verification: { ...verification, inputSha256: sha256(input) },
     }));
 
     const initial = run('2026-11-22T06:00:00Z', '--input', inputFile);
     expect(initial.status, initial.stderr).toBe(0);
     const receipt = JSON.parse(initial.stdout.trimEnd().split('\n').at(-1)!);
-    expect(receipt).toMatchObject({ jobId, status: 'archived', inputSha256: sha256(input), postId: 21, attachmentId: 31 });
+    expect(receipt).toMatchObject({
+      jobId, status: 'archived', inputSha256: sha256(input), postId: 21, attachmentId: 31, messageUrl: copiedTeamsLink,
+    });
     const state = await readState();
     const items = Object.values(state.items);
     const rawFolder = state.items[receipt.rawFolderId];
@@ -382,3 +387,22 @@ it.each(['stable', 'settles', 'unstable', 'bytes', 'identity', 'parent'])(
     expect(checkpoints).toEqual([[0, 0, 0]]);
   }), 45_000,
 );
+
+it('holds an already-sent card when its copied link targets the wrong tenant', () =>
+  withRunner(async ({ configFile, readState, run }) => {
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const targets = JSON.parse(await readFile(configFile, 'utf8'));
+    const copiedTeamsLink = 'https://teams.cloud.microsoft/l/message/' + targets.teams.channelId +
+      '/12345?groupId=' + targets.teams.teamId + '&tenantId=' + targets.entra.clientId;
+    await writeFile(configFile, JSON.stringify({ ...targets, copiedTeamsLink }));
+    const first = run('2026-11-22T06:00:00Z');
+    expect(first.status).toBe(1);
+    expect(first.stderr).toContain('Ingest stopped at notification_unknown');
+    const stopped = await readState();
+    expect(stopped.writes.filter(action => ['draft', 'attachment', 'acf', 'teams', 'move'].includes(action)))
+      .toEqual(['draft', 'attachment', 'acf', 'teams']);
+    const replay = run('2026-11-22T06:06:00Z');
+    expect(replay.status).toBe(1);
+    expect(replay.stderr).toContain('Ingest stopped at notification_unknown');
+    expect(await readState()).toEqual(stopped);
+  }), 45_000);
