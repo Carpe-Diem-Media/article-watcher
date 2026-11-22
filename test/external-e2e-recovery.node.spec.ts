@@ -1,0 +1,146 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { sharePoint, teamsChannel } from '../src/external-e2e-adapters';
+import { openLocalDatabase } from '../src/external-e2e-database';
+import { reconcileExistingJob, verifyRecoverySources, verifyRecoveryTeams } from '../src/external-e2e-recovery';
+import { rawDocument, rawImage } from '../src/synthetic-e2e-fixture';
+import checkpoint from './fixtures/e2e/reconciliation-checkpoint.json';
+
+const jobId = 'e2e-b3660c8db12c4aa9a4afa60d64fb00b8';
+const key = checkpoint.original.job_key;
+const digest = checkpoint.journey.manifest_digest;
+const manifest = JSON.parse(checkpoint.journey.manifest);
+const receipt = {
+  jobId, drive: sharePoint.drive, rawFolder: checkpoint.original.folder_id,
+  ownerDecision: 'b8e80114-5159-49b6-bdaf-83aaac8272b6',
+  designReview: '881e2041-d408-40f7-8415-4201ed192dde',
+  executionDecision: '00000000-0000-4000-8000-000000000001', reviewer: 'fixture reviewer',
+  original: { id: checkpoint.original.files[1].id, name: checkpoint.original.files[1].name,
+    sha256: checkpoint.original.files[1].sha256, etag: checkpoint.original.files[1].etag },
+  observedTag: '"{F48CD525-BDFC-4B9F-9490-683C1DAD8038},3"', manifestDigest: digest,
+};
+
+let directory: string;
+let db: D1Database;
+let close: () => Promise<void>;
+
+async function insert(table: string, row: Record<string, unknown>) {
+  const fields = Object.keys(row);
+  await db.prepare(`INSERT INTO ${table} (${fields.join(',')}) VALUES (${fields.map(() => '?').join(',')})`)
+    .bind(...Object.values(row)).run();
+}
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'article-watcher-reconcile-'));
+  ({ db, close } = await openLocalDatabase(directory));
+  await insert('article_jobs', { ...checkpoint.job, client_slug: 'synthetic', source_name: jobId + '.txt',
+    ready_folder_id: '01-ready-for-wp/synthetic/' + jobId, archive_folder_id: '02-drafts-created/synthetic/' + jobId, source_created_at: '2026-11-22', created_at: '2026-11-22', updated_at: '2026-11-22' });
+  await insert('local_article_journeys', { ...checkpoint.journey, job_key: key, intake_digest: manifest.revision, evidence: '{}' });
+  await insert('external_run', checkpoint.run);
+  await insert('external_originals', { ...checkpoint.original, files: JSON.stringify(checkpoint.original.files) });
+  await insert('processed_files', { file_id: key, etag: digest, status: 'draft_created', wp_post_id: 116544 });
+});
+
+afterEach(async () => {
+  await close();
+  await rm(directory, { recursive: true, force: true });
+});
+
+const state = () => db.prepare('SELECT status, source_etag, source_move_status, image_move_status FROM article_jobs').first();
+const recoveryTable = () => db.prepare("SELECT name FROM sqlite_master WHERE name = 'external_reconciliations'").first();
+
+it('commits one immutable event and preserves intake, manifest and prior evidence across restart', async () => {
+  const verify = vi.fn(async () => {});
+  const oldEvents = await db.prepare('SELECT * FROM local_article_events').all();
+  await reconcileExistingJob(db, receipt, verify);
+  expect(verify).toHaveBeenCalledTimes(2);
+  await close();
+  ({ db, close } = await openLocalDatabase(directory, true));
+  await reconcileExistingJob(db, receipt, verify);
+  expect(verify).toHaveBeenCalledTimes(3);
+  expect(await state()).toEqual({ status: 'archived', source_etag: digest, source_move_status: 'moved', image_move_status: 'moved' });
+  expect(await db.prepare('SELECT * FROM local_article_journeys').first()).toMatchObject({
+    state: 'awaiting_editor', manifest: checkpoint.journey.manifest, manifest_digest: digest, intake_digest: manifest.revision,
+  });
+  expect((await db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all()).results.slice(0, 1)).toEqual(oldEvents.results);
+  expect(JSON.parse((await db.prepare('SELECT evidence FROM external_reconciliations').first<{ evidence: string }>())!.evidence))
+    .toMatchObject({ historicalProvenance: 'unverified', observedTag: receipt.observedTag, original: receipt.original });
+  expect(await db.prepare('SELECT count(*) AS n FROM external_reconciliations').first()).toEqual({ n: 1 });
+  await expect(db.prepare('DELETE FROM external_reconciliations').run()).rejects.toThrow();
+});
+
+it('rejects missing authorization before read-back or SQL writes', async () => {
+  const verify = vi.fn();
+  await expect(reconcileExistingJob(db, { ...receipt, ownerDecision: undefined }, verify)).rejects.toThrow('Approval');
+  await expect(reconcileExistingJob(db, { ...receipt, executionDecision: receipt.ownerDecision }, verify)).rejects.toThrow('Separate owner');
+  expect(verify).not.toHaveBeenCalled();
+  expect(await recoveryTable()).toBeNull();
+});
+
+it.each(['article_jobs', 'local_article_journeys'])('rolls back when the %s compare-and-swap updates zero rows', async table => {
+  await db.prepare(`CREATE TRIGGER force_zero BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(IGNORE); END`).run();
+  await expect(reconcileExistingJob(db, receipt, async () => {})).rejects.toThrow('NOT NULL');
+  expect(await state()).toMatchObject({ status: 'archive_pending', source_move_status: 'pending' });
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first()).toEqual({ state: 'ready' });
+  expect(await recoveryTable()).toBeNull();
+  await db.prepare('DROP TRIGGER force_zero').run();
+  await reconcileExistingJob(db, receipt, async () => {});
+  expect(await state()).toMatchObject({ status: 'archived' });
+});
+
+it('rejects concurrent checkpoint changes and does not certify post-commit read-back failures', async () => {
+  await expect(reconcileExistingJob(db, receipt, async () => {
+    await db.prepare("UPDATE external_run SET binding = 'different'").run();
+  })).rejects.toThrow('NOT NULL');
+  expect(await recoveryTable()).toBeNull();
+  await db.prepare('UPDATE external_run SET binding = ?').bind(checkpoint.run.binding).run();
+  const verify = vi.fn(async () => {}).mockRejectedValueOnce(undefined);
+  await expect(reconcileExistingJob(db, receipt, verify)).rejects.toBeUndefined();
+  expect(await recoveryTable()).toBeNull();
+  verify.mockResolvedValueOnce().mockRejectedValueOnce(new Error('post-commit drift'));
+  await expect(reconcileExistingJob(db, receipt, verify)).rejects.toThrow('post-commit drift');
+  expect(await state()).toMatchObject({ status: 'archived' });
+  await reconcileExistingJob(db, receipt, async () => {});
+});
+
+it('rejects a modified approved manifest before any external read', async () => {
+  await db.prepare("UPDATE local_article_journeys SET manifest = '{}'").run();
+  const verify = vi.fn();
+  await expect(reconcileExistingJob(db, receipt, verify)).rejects.toThrow('checkpoint');
+  expect(verify).not.toHaveBeenCalled();
+});
+
+it.each(['bytes', 'id', 'parent', 'tag', 'archive'])('rejects changed %s from the source read-back', async fault => {
+  const journey = { raw: 'raw', archive: 'archive', ready: 'ready' };
+  const store = {
+    async packageId(path: string) {
+      return path === 'raw' ? fault === 'parent' ? 'wrong' : receipt.rawFolder :
+        path === 'archive' ? checkpoint.run.ready_id : null;
+    },
+    async fileNames() {
+      return [manifest.article.name, manifest.featured.name, 'preparation.json', 'manifest.json',
+        fault === 'archive' ? 'wrong' : 'READY'];
+    },
+    async readOriginal(_: string, name: string) {
+      const isPng = name === receipt.original.name;
+      const saved = checkpoint.original.files[isPng ? 1 : 0];
+      return { name, id: isPng && fault === 'id' ? 'wrong' : saved.id,
+        etag: isPng ? fault === 'tag' ? 'wrong' : receipt.observedTag : saved.etag,
+        bytes: isPng ? fault === 'bytes' ? new Uint8Array([1]) : rawImage : rawDocument };
+    },
+  };
+  await expect(reconcileExistingJob(db, receipt, () => verifyRecoverySources(store, journey))).rejects.toThrow();
+  expect(await recoveryTable()).toBeNull();
+});
+
+it('checks the entire Teams read-back and rejects a second card', async () => {
+  const card = { id: '1795337270197', channelIdentity: teamsChannel,
+    attachments: [{ content: jobId + ' #116544 http://localhost:10059/wp-admin/post.php?post=116544&action=edit' }] };
+  const read = (cards: unknown[]) => vi.fn(async () => Response.json({ value: cards }));
+  const one = read([card]);
+  await verifyRecoveryTeams('fixture', one);
+  expect(one.mock.calls).toHaveLength(1);
+  await expect(verifyRecoveryTeams('fixture', read([card, { ...card, id: 'duplicate' }]))).rejects.toThrow('Teams card');
+});

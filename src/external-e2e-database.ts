@@ -2,7 +2,7 @@ import { URL } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
-export async function openLocalDatabase(directory: string) {
+export async function openLocalDatabase(directory: string, existingOnly = false) {
   const runtime = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -14,6 +14,7 @@ export async function openLocalDatabase(directory: string) {
     const db = await runtime.getD1Database('watcher_state') as unknown as D1Database;
     const initialized = await db.prepare("SELECT name FROM sqlite_master WHERE name = 'external_run' AND type = 'table'").first();
     if (!initialized) {
+      if (existingOnly) throw new Error('Existing private D1 checkpoint required');
       const paths = ['../migrations/0001_article_claims.sql', '../migrations/0002_article_pipeline.sql',
         '../migrations/0003_article_promotion.sql', '../test/fixtures/e2e/local-schema.sql'];
       const migrations = await Promise.all(paths.map(path => readFile(new URL(path, import.meta.url), 'utf8')));
@@ -26,7 +27,7 @@ export async function openLocalDatabase(directory: string) {
         db.prepare('CREATE TABLE external_created_company_folders (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)'),
       ]);
     }
-    await db.prepare(`CREATE TABLE IF NOT EXISTS external_originals (
+    if (!existingOnly) await db.prepare(`CREATE TABLE IF NOT EXISTS external_originals (
       job_key TEXT PRIMARY KEY, folder_id TEXT NOT NULL, files TEXT NOT NULL
     )`).run();
     return { db, close: () => runtime.dispose() };
