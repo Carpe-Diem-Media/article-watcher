@@ -20,6 +20,18 @@ export interface LocalPackageStore {
 }
 
 type Original = { id: string; name: string; sha256: string; etag: string };
+
+/**
+ * Canonical identity recorded when the raw package is first prepared.
+ * Keep the original ordering and undefined requested-date semantics: this
+ * digest is deliberately DIFFERENT from the editorial approval revision.
+ */
+export function canonicalIntakeSnapshot(
+  originals: readonly Original[], selected: Submission['featured'],
+  requested: Submission['plannedPublishAt'], contractDigest: string,
+) {
+  return { originals, selected, requested, contractDigest };
+}
 type Artifact = { name: string; sha256: string };
 interface Manifest {
   version: 1;
@@ -115,7 +127,7 @@ export class LocalArticleJourney {
         throw new Error('Invalid original file reference');
       return { id: file.id, name: file.name, sha256: hash(file.bytes), etag };
     });
-    const intake = { originals, selected: source.featured, requested: source.plannedPublishAt, contractDigest: this.contractDigest };
+    const intake = canonicalIntakeSnapshot(originals, source.featured, source.plannedPublishAt, this.contractDigest);
     const revision = hash(JSON.stringify(intake));
     const claim = await this.db.prepare(
       "INSERT OR IGNORE INTO local_article_journeys VALUES (?, ?, 'received', NULL, NULL, ?)",

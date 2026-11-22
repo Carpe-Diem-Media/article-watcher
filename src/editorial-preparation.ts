@@ -98,6 +98,17 @@ class InputIssue extends Error {
 const sha256 = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 const fileIdentity = ({ id, name, bytes }: SourceFile) => [id, name, sha256(bytes)];
 
+/** Editorial source revision; intentionally independent of the durable intake digest. */
+export function canonicalEditorialRevision(source: Submission): string {
+  const media = source.media.map(file => JSON.stringify(fileIdentity(file))).sort();
+  const choice = source.featured;
+  return sha256(JSON.stringify([
+    source.jobId, source.companyId, fileIdentity(source.article), media,
+    choice && ('sourceId' in choice ? ['source', choice.sourceId] : ['waiver', choice.waiver]),
+    source.plannedPublishAt,
+  ]));
+}
+
 function snapshot(source: Submission): Snapshot {
   const copyFile = (file: SourceFile): SourceFile => ({
     id: file.id, name: file.name, bytes: Uint8Array.from(file.bytes),
@@ -108,13 +119,7 @@ function snapshot(source: Submission): Snapshot {
     media: source.media.map(copyFile),
     featured: source.featured && { ...source.featured },
   };
-  const media = original.media.map(file => JSON.stringify(fileIdentity(file))).sort();
-  const choice = original.featured;
-  const revision = sha256(JSON.stringify([
-    original.jobId, original.companyId, fileIdentity(original.article), media,
-    choice && ('sourceId' in choice ? ['source', choice.sourceId] : ['waiver', choice.waiver]),
-    original.plannedPublishAt,
-  ]));
+  const revision = canonicalEditorialRevision(original);
   return { original, revision, history: [{ state: 'raw_received', revision }] };
 }
 
