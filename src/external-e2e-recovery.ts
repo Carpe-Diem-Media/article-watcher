@@ -1,5 +1,8 @@
 import { lstat, open, readFile, unlink } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import { stdin, stdout } from 'node:process';
+import { createInterface } from 'node:readline';
+import { isatty } from 'node:tty';
 import type { ArticleJob } from './article-pipeline';
 import { GraphPackageStore, sha256, sharePoint, stagingEndpoint, stagingOrigin, teamsChannel } from './external-e2e-adapters';
 import { openLocalDatabase } from './external-e2e-database';
@@ -182,8 +185,20 @@ export async function runExistingRecovery(args: string[]) {
   const [configFile, directory, receiptFile] = args;
   requireEvidence(args.length === 3 && isAbsolute(directory),
     'Usage: --reconcile-existing <targets.json> <absolute-private-state-dir> <approved-execution-receipt.json>');
+  requireEvidence(isatty(stdin.fd) && isatty(stdout.fd), 'Recovery requires an interactive TTY on stdin and stdout');
   const receipt = JSON.parse(await readFile(receiptFile, 'utf8'));
   decisionEvidence(receipt);
+
+  const confirmation = `CONFIRM ${jobId} ${originals[1].etag} -> ${observedTag} ${receipt.executionDecision}`;
+  const terminal = createInterface({ input: stdin, output: stdout });
+  const answer = await new Promise<string | undefined>(resolve => {
+    terminal.once('close', () => resolve(undefined));
+    terminal.once('SIGINT', () => terminal.close());
+    terminal.question('Verify the separate owner execution decision in Plane. Then type this exact line:\n' +
+      confirmation + '\n> ', resolve);
+  }).finally(() => terminal.close());
+  requireEvidence(answer === confirmation, 'Recovery confirmation cancelled or did not match');
+
   const targets = JSON.parse(await readFile(configFile, 'utf8'));
   requireEvidence(targets.jobId === jobId && targets.drive === sharePoint.drive && targets.site === sharePoint.site &&
     targets.root === sharePoint.root && Object.entries(sharePoint.lanes).every(([name, id]) => targets.lanes?.[name] === id) &&

@@ -144,3 +144,53 @@ it('checks the entire Teams read-back and rejects a second card', async () => {
   expect(one.mock.calls).toHaveLength(1);
   await expect(verifyRecoveryTeams('fixture', read([card, { ...card, id: 'duplicate' }]))).rejects.toThrow('Teams card');
 });
+
+it('rejects headless recovery even when stdin contains the exact confirmation', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { writeFile } = await import('node:fs/promises');
+  const receiptFile = join(directory, 'receipt.json');
+  await writeFile(receiptFile, JSON.stringify(receipt));
+  const result = spawnSync(process.execPath, ['scripts/external-e2e.mjs', '--reconcile-existing',
+    join(directory, 'unread-targets.json'), directory, receiptFile], {
+    encoding: 'utf8', timeout: 5000,
+    input: `CONFIRM ${jobId} ${receipt.original.etag} -> ${receipt.observedTag} ${receipt.executionDecision}\n`,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Recovery requires an interactive TTY');
+  expect(await state()).toMatchObject({ status: 'archive_pending' });
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first()).toEqual({ state: 'ready' });
+  expect(await recoveryTable()).toBeNull();
+});
+
+it.each([['empty', '\n'], ['mismatched', 'CONFIRM wrong-job\n'], ['cancelled', '\x03'], ['end of input', '\x04']])(
+  'rejects %s confirmation in a pseudo-terminal before checkpoint writes', async (_, answer) => {
+    const { spawn } = await import('node:child_process');
+    const { writeFile } = await import('node:fs/promises');
+    const receiptFile = join(directory, 'receipt.json');
+    await writeFile(receiptFile, JSON.stringify(receipt));
+    const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
+    const command = [process.execPath, 'scripts/external-e2e.mjs', '--reconcile-existing',
+      join(directory, 'unread-targets.json'), directory, receiptFile].map(quote).join(' ');
+    const child = spawn('script', ['-q', '-e', '-c', command, '/dev/null'], { timeout: 5000 });
+    let output = '';
+    let answered = false;
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        output += chunk;
+        if (!answered && output.includes('\n> ')) {
+          answered = true;
+          child.stdin.write(answer);
+        }
+      });
+      child.stderr.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect(code, output).toBe(1);
+    expect(output).toContain(`CONFIRM ${jobId} ${receipt.original.etag} -> ${receipt.observedTag} ${receipt.executionDecision}`);
+    expect(output).toContain('Recovery confirmation cancelled or did not match');
+    expect(await state()).toMatchObject({ status: 'archive_pending' });
+    expect(await db.prepare('SELECT state FROM local_article_journeys').first()).toEqual({ state: 'ready' });
+    expect(await recoveryTable()).toBeNull();
+  }, 8000);

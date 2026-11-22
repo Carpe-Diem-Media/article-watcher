@@ -70,9 +70,10 @@ authorizes source implementation only. Execution requires a separate owner
 decision after independent review and source integration.
 
 The supervised operator must verify that separate decision in Plane before
-preparing the local receipt. The runner validates its binding locally and has
-no Plane authentication or revocation check. Keep the receipt outside the
-working tree with the run evidence. It must contain:
+preparing the local receipt. The receipt and terminal confirmation are
+human-governance controls. The runner checks their binding locally and does not
+independently authenticate Plane approval or check revocation. Keep the receipt
+outside the working tree with the run evidence. It must contain:
 
 - `ownerDecision` and `designReview` with the exact Plane comment IDs
   `b8e80114-5159-49b6-bdaf-83aaac8272b6` and `881e2041-d408-40f7-8415-4201ed192dde`.
@@ -89,6 +90,18 @@ delegated Graph access to read the approved channel. The webhook is unused.
 ```sh
 npm run e2e:external -- --reconcile-existing /absolute/path/targets.json /absolute/private/d1 /absolute/path/approved-receipt.json
 ```
+
+Run the command with both stdin and stdout attached to an interactive
+terminal. When prompted, type the displayed line exactly, including the quoted
+eTags and the separately verified Plane comment UUID:
+
+```text
+CONFIRM e2e-b3660c8db12c4aa9a4afa60d64fb00b8 "{F48CD525-BDFC-4B9F-9490-683C1DAD8038},2" -> "{F48CD525-BDFC-4B9F-9490-683C1DAD8038},3" <executionDecision>
+```
+
+Replace `<executionDecision>` with the UUID read back in Plane. Press Enter
+to confirm. Ctrl-C, end of input, a blank line or any mismatch aborts before
+the recovery database opens. Repeat the same supervision steps on replay.
 
 The command verifies the originals, archive, existing staging draft and media,
 ACF content, and Teams channel before advancing the local checkpoints. D1
