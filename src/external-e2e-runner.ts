@@ -14,6 +14,7 @@ import {
 } from './index';
 import { LocalArticleJourney } from './local-article-journey';
 import { body, ctaLines, rawDocument, rawImage } from './synthetic-e2e-fixture';
+import { isApprovedTeamsMessageLink } from './teams-message-link';
 
 const unavailable = async (): Promise<never> => { throw new Error('Capability disabled for the synthetic run'); };
 
@@ -113,12 +114,9 @@ export async function runExternalE2E(args: string[]) {
           async notify(...values) {
             await guarded('Existing Teams webhook', () => sendTeamsAdaptiveCard(...values));
             const answer = await terminal.question('Verify the one card for this job and post in the approved channel, then paste its Teams message link: ');
-            const message = new URL(answer);
-            if (message.origin !== 'https://teams.microsoft.com' || message.username || message.password ||
-                message.searchParams.get('groupId') !== teams.teamId ||
-                !message.pathname.startsWith('/l/message/' + encodeURIComponent(teams.channelId) + '/'))
+            if (!isApprovedTeamsMessageLink(answer, { ...teamsChannel, tenantId }))
               throw new Error('Teams delivery was not verified in the approved channel');
-            await db.prepare('UPDATE external_run SET message_url = ? WHERE id = 1').bind(message.href).run();
+            await db.prepare('UPDATE external_run SET message_url = ? WHERE id = 1').bind(answer).run();
           },
         };
         const journey = new LocalArticleJourney(env, client, jobId, store, importer, {

@@ -37,8 +37,8 @@ readline.createInterface = () => ({
       return confirmation[1];
     }
     if (prompt.startsWith('Verify the one card') && state.writes.includes('teams'))
-      return 'https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
-        '/12345?groupId=' + targets.teams.teamId;
+      return targets.copiedTeamsLink ?? ('https://teams.microsoft.com/l/message/' + encodeURIComponent(targets.teams.channelId) +
+        '/12345?groupId=' + targets.teams.teamId);
     throw new Error('Unexpected fixture prompt');
   },
 });
