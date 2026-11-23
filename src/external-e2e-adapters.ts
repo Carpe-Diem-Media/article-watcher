@@ -58,19 +58,29 @@ const segment = (name: string) => encodeURIComponent(name);
 
 export class GraphPackageStore implements LocalPackageStore {
   private readonly base = graph + '/drives/' + segment(sharePoint.drive);
+  private readonly companySlug: 'synthetic' | 'company-1' | 'company-2';
 
   constructor(private readonly jobId: string, private readonly token: string, private readonly request = fetch,
     private readonly options: {
       interruptAfterMove?: boolean;
       companyFolderCreated?: (id: string, parentId: string) => Promise<void>;
+      companySlug?: 'company-1' | 'company-2';
     } = {}) {
     if (!/^e2e-[a-z0-9-]{3,60}$/.test(jobId)) throw new Error('Invalid synthetic job name');
+    if ((jobId === 'e2e-20261123-company-1' || jobId === 'e2e-20261123-company-2') &&
+        options.companySlug === undefined) throw new Error('Reserved pilot job requires an explicit company binding');
+    if (options.companySlug !== undefined) {
+      const expectedJob = options.companySlug === 'company-1' ? 'e2e-20261123-company-1' :
+        options.companySlug === 'company-2' ? 'e2e-20261123-company-2' : undefined;
+      if (!expectedJob || jobId !== expectedJob) throw new Error('Invalid company and synthetic job binding');
+      this.companySlug = options.companySlug;
+    } else this.companySlug = 'synthetic';
   }
 
   private lane(path: string): Lane {
     const [lane, company, job, extra] = path.split('/');
-    if (!Object.hasOwn(sharePoint.lanes, lane) || company !== 'synthetic' || job !== this.jobId || extra !== undefined)
-      throw new Error('Path is outside the synthetic package');
+    if (!Object.hasOwn(sharePoint.lanes, lane) || company !== this.companySlug || job !== this.jobId || extra !== undefined)
+      throw new Error('Path is outside the bound package');
     return lane as Lane;
   }
 
@@ -118,15 +128,15 @@ export class GraphPackageStore implements LocalPackageStore {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }),
     });
-    if (response.status === 409 && name === 'synthetic') return this.child(parent, name, 'folder');
+    if (response.status === 409 && name === this.companySlug) return this.child(parent, name, 'folder');
     const created = this.check(await this.metadata(response, 'folder creation'), name, parent, 'folder');
-    if (name === 'synthetic') await this.options.companyFolderCreated?.(created.id, parent);
+    if (name === this.companySlug) await this.options.companyFolderCreated?.(created.id, parent);
     return created;
   }
 
   private async package(path: string, create = false) {
     const lane = this.lane(path);
-    const company = await this.folder(sharePoint.lanes[lane], 'synthetic', create);
+    const company = await this.folder(sharePoint.lanes[lane], this.companySlug, create);
     return company && this.folder(company.id, this.jobId, create);
   }
 
@@ -274,7 +284,7 @@ export class GraphPackageStore implements LocalPackageStore {
   }
 
   async existingArchiveParentId() {
-    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], 'synthetic', false);
+    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], this.companySlug, false);
     if (!parent) throw new Error('Approved archive company folder is missing');
     return parent.id;
   }
@@ -295,7 +305,7 @@ export class GraphPackageStore implements LocalPackageStore {
     if (!source) throw new Error('Prepared folder disappeared before move');
     if (expected && (source.id !== expected.id || source.eTag !== expected.eTag))
       throw new Error('Prepared folder identity changed before move');
-    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], 'synthetic', !expected);
+    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], this.companySlug, !expected);
     if (!parent || expected && parent.id !== expected.parentId || await this.child(parent.id, this.jobId, 'folder')) throw new Error('Archive destination collision');
     const response = await this.send(itemPath(source.id), {
       method: 'PATCH', headers: { 'Content-Type': 'application/json', 'If-Match': source.eTag },

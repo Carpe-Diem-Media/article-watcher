@@ -1,0 +1,17 @@
+1 - Opskrif
+Company 1 synthetic workshop
+
+2 - Samevatting van artikel
+This invented workshop exists only to test Company 1 staging integration.
+
+3 - Subopskrif 1
+Company 1 test activity
+The fictional team arranges 3 coloured paper shapes on a table. This is synthetic test content and makes no real company claim.
+
+4 - Oproep tot aksie
+CTA Opskrif: Company 1 test details
+CTA Teks: Read the fictional workshop details.
+CTA Bestemming: https://example.com/company-1
+CTA Knoppie: View test details
+CTA Slot: Synthetic staging test only.
+CTA Beeld: featured

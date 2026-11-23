@@ -1,0 +1,34 @@
+[
+  {
+    "company": "company-1",
+    "job": "e2e-20261123-company-1",
+    "files": [
+      {
+        "name": "article-1.txt",
+        "sha256": "1bfab2def464fba21d36ac3e55cfef25b4b41b079f9a4cc031ce8bbe29f097e6",
+        "size": 555
+      },
+      {
+        "name": "image-1.jpg",
+        "sha256": "e01ffd3abf4019c75631774458b2e96436ff3a63631ee75aab8766baafafd86d",
+        "size": 584
+      }
+    ]
+  },
+  {
+    "company": "company-2",
+    "job": "e2e-20261123-company-2",
+    "files": [
+      {
+        "name": "article-2.txt",
+        "sha256": "86656514bd2bde2b5c7e3fdd496fddb9c5d7599d6f852ec03572b5cbe6ab3dbf",
+        "size": 555
+      },
+      {
+        "name": "image-2.jpg",
+        "sha256": "4dc1d81130c6cf3812a777f544350489bc8a6385355c7f021ede6133754d2c61",
+        "size": 584
+      }
+    ]
+  }
+]
