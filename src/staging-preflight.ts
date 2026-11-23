@@ -13,6 +13,9 @@ import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 const graphOrigin = 'https://graph.microsoft.com';
 const maxPages = 20;
 const maxFileBytes = 4 * 1024 * 1024;
+const maxLoopbackObservationAgeMs = 30_000;
+const wallClock = Date.now;
+const loopbackPort = Number(new URL(stagingOrigin).port);
 const sha = /^[a-f0-9]{64}$/;
 const lanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
 type Lane = typeof lanes[number];
@@ -39,13 +42,13 @@ type LoopbackApproval = {
 type Authority = { operator: string; decision: string; digest: string; loopback?: LoopbackApproval };
 type LoopbackEvidence = {
   origin: string; endpoint: string; evidenceDigest: string; observedAt: number; expiresAt: number;
-  listener: Listener; operatorNamespace: string; addresses: string[]; resolvedAddresses: string[];
+  sockets: (Listener & { address: string; port: number })[];
+  operatorNamespace: string; resolvedAddresses: string[];
   externallyAccessible: boolean; stagingOnly: boolean; database: string; uploads: string;
 };
 type LoopbackDependencies = {
   /** Attest the executing checkout independently of the approval. */
   sourceSha: string;
-  now?: () => number;
   /** Authenticate the complete exception and its exact bytes binding, including the owner and operator. */
   authenticate(bytes: string, authority: Authority): Promise<boolean>;
   /** Verify the approved evidence record and independently observe the current local socket and backend. No WP credentials. */
@@ -99,9 +102,8 @@ async function admitLoopback(bytes: string, authority: Authority, deps: Loopback
   const approval = authority.loopback;
   check(approval && deps, 'OWNER_WP_HTTPS_BINDING_DECISION_REQUIRED');
   const { listener } = approval;
-  const now = deps.now ?? Date.now;
-  const active = () => Number.isFinite(approval.validFrom) && Number.isFinite(approval.expiresAt) &&
-    approval.validFrom <= now() && now() < approval.expiresAt;
+  const active = (at = wallClock()) => Number.isFinite(approval.validFrom) && Number.isFinite(approval.expiresAt) &&
+    approval.validFrom <= at && at < approval.expiresAt;
   check(approval.origin === stagingOrigin && approval.endpoint === stagingEndpoint &&
     /^[a-f0-9]{40}$/.test(approval.sourceSha) && approval.sourceSha === deps.sourceSha &&
     sha.test(approval.evidenceDigest) && listener && Number.isSafeInteger(listener.processId) &&
@@ -110,29 +112,34 @@ async function admitLoopback(bytes: string, authority: Authority, deps: Loopback
   'WP_LOOPBACK_AUTHORITY_REQUIRED');
 
   const evidence = structuredClone(await deps.verifyIsolation(structuredClone(approval)));
-  const fresh = () => evidence && evidence.evidenceDigest === approval.evidenceDigest &&
-    evidence.origin === stagingOrigin && evidence.endpoint === stagingEndpoint &&
-    Number.isFinite(evidence.observedAt) && Number.isFinite(evidence.expiresAt) &&
-    approval.validFrom <= evidence.observedAt && evidence.observedAt <= now() &&
-    now() < evidence.expiresAt && active();
+  const fresh = () => {
+    const at = wallClock();
+    return evidence && evidence.evidenceDigest === approval.evidenceDigest &&
+      evidence.origin === stagingOrigin && evidence.endpoint === stagingEndpoint &&
+      Number.isFinite(evidence.observedAt) && Number.isFinite(evidence.expiresAt) &&
+      approval.validFrom <= evidence.observedAt && evidence.observedAt <= at &&
+      at - evidence.observedAt < maxLoopbackObservationAgeMs && at < evidence.expiresAt && active(at);
+  };
   check(fresh() && evidence, 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
-  check(isDeepStrictEqual(evidence.listener, listener) && evidence.operatorNamespace === listener.namespace,
-    'WP_LOOPBACK_LISTENER_MISMATCH');
-
-  const isLoopback = (addresses: unknown): addresses is string[] =>
-    Array.isArray(addresses) && addresses.length > 0 &&
-    addresses.every(address => address === '127.0.0.1' || address === '::1');
-  check(isLoopback(evidence.addresses) && isLoopback(evidence.resolvedAddresses) &&
-    evidence.resolvedAddresses.every(address => evidence.addresses.includes(address)) &&
+  check(Array.isArray(evidence.resolvedAddresses), 'WP_LOOPBACK_EXPOSURE_UNSAFE');
+  const resolutions = new Set(evidence.resolvedAddresses);
+  check(resolutions.size > 0 &&
+    [...resolutions].every(address => address === '127.0.0.1' || address === '::1') &&
+    Array.isArray(evidence.sockets) && evidence.sockets.length === resolutions.size &&
+    Array.from(evidence.sockets).every(socket => socket && resolutions.has(socket.address)) &&
+    new Set(evidence.sockets.map(socket => socket.address)).size === resolutions.size &&
     evidence.externallyAccessible === false, 'WP_LOOPBACK_EXPOSURE_UNSAFE');
+  check(evidence.operatorNamespace === listener.namespace && evidence.sockets.every(({ address, port, ...identity }) =>
+    port === loopbackPort && isDeepStrictEqual(identity, listener)), 'WP_LOOPBACK_LISTENER_MISMATCH');
 
   check(evidence.stagingOnly === true && targets.every(target =>
     evidence.database === target.databaseFingerprint && evidence.uploads === target.uploadsFingerprint),
   'WP_LOOPBACK_BACKEND_MISMATCH');
 
   return async (target: ReadySetup['destination'], key: string, digest: string) => {
+    const credentialTarget = structuredClone(target);
     check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
-    const client = await deps.client(structuredClone(target));
+    const client = await deps.client(credentialTarget);
     check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
     check(client.wp_site_url === target.wpOrigin && client.novamira_mcp_url === target.wpEndpoint &&
       client.default_category_id === target.category && client.wp_auth_header,

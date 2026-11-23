@@ -820,18 +820,19 @@ it.each([
 
 async function loopbackFixture() {
   const f = await preflightFixture(true);
-  const now = 1_800_000_000_000;
+  const now = Date.now();
   const sourceSha = 'a'.repeat(40);
   const binding = { processId: 123, processStart: 'fixture-start', owner: 'staging-owner', namespace: 'staging-net' };
   const exception = {
     origin: stagingOrigin, endpoint: stagingEndpoint, sourceSha, evidenceDigest: sha256('fixture isolation record'),
-    validFrom: now - 1000, expiresAt: now + 1000, listener: binding,
+    validFrom: now - 3_600_000, expiresAt: now + 60_000, listener: binding,
   };
   const authority = { ...f.authority, loopback: exception };
   const evidence = {
     evidenceDigest: exception.evidenceDigest, origin: stagingOrigin, endpoint: stagingEndpoint,
-    observedAt: now - 50, expiresAt: now + 1000, listener: { ...binding }, operatorNamespace: binding.namespace,
-    addresses: ['127.0.0.1', '::1'], resolvedAddresses: ['127.0.0.1', '::1'],
+    observedAt: now - 50, expiresAt: now + 60_000, operatorNamespace: binding.namespace,
+    sockets: ['127.0.0.1', '::1'].map(address => ({ address, port: 10059, ...binding })),
+    resolvedAddresses: ['127.0.0.1', '::1'],
     externallyAccessible: false, stagingOnly: true,
     database: sha256('pilot-db'), uploads: sha256('pilot-uploads'),
   };
@@ -843,7 +844,7 @@ async function loopbackFixture() {
   const authenticate = vi.fn(async (bytes: string, input: Parameters<typeof preflightStagingPair>[1]) =>
     bytes === f.approval && isDeepStrictEqual(input, signedAuthority));
   const verifyIsolation = vi.fn(async (): Promise<typeof evidence | null> => evidence);
-  const deps = { ...f.deps, loopback: { sourceSha, now: () => now, authenticate, verifyIsolation, client } };
+  const deps = { ...f.deps, loopback: { sourceSha, authenticate, verifyIsolation, client } };
   const response = { state: true, database: evidence.database, uploads: evidence.uploads };
   const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
     expect(url).toBe(stagingEndpoint);
@@ -857,7 +858,7 @@ async function loopbackFixture() {
       return_value: php.includes('get_posts(') ? { matches: [] } : response,
     } } } });
   });
-  return { ...f, authority, deps, evidence, response, fetch, client,
+  return { ...f, authority, deps, evidence, response, fetch, client, now,
     run: () => preflightStagingPair(f.approval, authority, deps, f.download) };
 }
 
@@ -870,6 +871,7 @@ it('admits only the authenticated and independently attested loopback pair', asy
     expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
     expect(await events()).toEqual(before);
     expect(f.deps.loopback.authenticate).toHaveBeenCalledWith(f.approval, f.authority);
+    expect(f.deps.loopback.verifyIsolation).toHaveBeenCalledTimes(1);
     expect(f.client).toHaveBeenCalledTimes(2);
     expect(f.fetch).toHaveBeenCalledTimes(8);
     expect(await f.db.prepare('SELECT count(*) AS count FROM article_jobs').first('count')).toBe(0);
@@ -891,14 +893,14 @@ it.each([
   if (fault === 'owner') f.deps.loopback.authenticate.mockResolvedValue(false);
   if (fault === 'signature') f.authority.operator = 'other-operator';
   if (fault === 'source') f.deps.loopback.sourceSha = 'b'.repeat(40);
-  if (fault === 'expired owner') f.authority.loopback.expiresAt = f.deps.loopback.now();
+  if (fault === 'expired owner') f.authority.loopback.expiresAt = f.now;
   if (fault === 'absent') f.deps.loopback.verifyIsolation.mockResolvedValue(null);
-  if (fault === 'stale') f.evidence.expiresAt = f.deps.loopback.now();
+  if (fault === 'stale') f.evidence.expiresAt = f.now;
   if (fault === 'digest') f.evidence.evidenceDigest = sha256('different record');
-  if (fault === 'process') f.evidence.listener.processId++;
-  if (fault === 'owner-change') f.evidence.listener.owner = 'other-owner';
+  if (fault === 'process') f.evidence.sockets[0].processId++;
+  if (fault === 'owner-change') f.evidence.sockets[0].owner = 'other-owner';
   if (fault === 'namespace') f.evidence.operatorNamespace = 'other-namespace';
-  if (fault === 'wildcard') f.evidence.addresses = ['0.0.0.0'];
+  if (fault === 'wildcard') f.evidence.sockets[0].address = '0.0.0.0';
   if (fault === 'dns') f.evidence.resolvedAddresses = ['127.0.0.1', '192.0.2.1'];
   if (fault === 'external') f.evidence.externallyAccessible = true;
   if (fault === 'production') f.evidence.stagingOnly = false;
@@ -995,4 +997,26 @@ it('keeps the dispatch HTTPS guard for the exact loopback preflight endpoint', a
   for (const provider of f.providers) {
     for (const operation of [...Object.values(provider.writes), provider.move]) expect(operation).not.toHaveBeenCalled();
   }
+});
+
+
+it.each([
+  ['split IPv4/IPv6 processes', 'WP_LOOPBACK_LISTENER_MISMATCH'],
+  ['wrong IPv6 socket port', 'WP_LOOPBACK_LISTENER_MISMATCH'],
+  ['missing IPv6 socket evidence', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['duplicate socket evidence', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['old observation under active approval', 'WP_LOOPBACK_ISOLATION_UNVERIFIED'],
+] as const)('rejects %s before requesting credentials', async (fault, code) => {
+  const f = await loopbackFixture();
+  if (fault === 'split IPv4/IPv6 processes') f.evidence.sockets[1].processId++;
+  if (fault === 'wrong IPv6 socket port') f.evidence.sockets[1].port++;
+  if (fault === 'missing IPv6 socket evidence') f.evidence.sockets.pop();
+  if (fault === 'duplicate socket evidence') f.evidence.sockets.push(f.evidence.sockets[0]);
+  if (fault === 'old observation under active approval') f.evidence.observedAt = f.now - 60_000;
+  vi.stubGlobal('fetch', f.fetch);
+  try {
+    expect(await f.run()).toMatchObject({ status: 'BLOCKED', issues: [{ code }] });
+    expect(f.client).not.toHaveBeenCalled();
+    expect(f.fetch).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
 });
