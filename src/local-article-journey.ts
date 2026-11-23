@@ -64,7 +64,7 @@ interface LocalWordPress {
   verifyPublished(postId: number, url: string, manifest: Manifest): Promise<void>;
 }
 
-interface ReviewDecision {
+export interface ReviewDecision {
   binding: Binding;
   actor: string;
   reason: string;
@@ -112,7 +112,10 @@ export class LocalArticleJourney {
   }
 
   async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
-    review: (binding: Binding, candidate: string) => Promise<ReviewDecision>, now: number) {
+    review: (binding: Binding, candidate: string, report: string) => Promise<ReviewDecision>, now: number,
+    trustedPreparation?: {
+      beforeReady(checkpoint: { intakeDigest: string; manifest: string; decision: ReviewDecision }): Promise<void>;
+    }) {
     if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
@@ -144,14 +147,32 @@ export class LocalArticleJourney {
       const preparation = new EditorialPreparation([source.companyId], options);
       preparation.receive(source);
       const proposal = await preparation.transform(source.jobId, now, this.inputs);
-      const candidate = proposal.editorial?.review;
+      // The trusted producer also reviews lossless deterministic candidates.
+      const deterministic = trustedPreparation && proposal.status === 'ready' ? proposal : undefined;
+      const candidate = deterministic ? {
+        ...deterministic,
+        transformation: undefined,
+        binding: {
+          companyId: source.companyId, jobId: source.jobId, revision: deterministic.revision,
+          attempt: 1, candidateHash: hash(deterministic.canonical.text),
+          reportHash: hash(JSON.stringify({ preparation: deterministic.report })),
+        },
+      } : trustedPreparation ? undefined : proposal.editorial?.review;
       if (!candidate) throw new Error(
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
       );
       await this.transition('received', 'awaiting_review', { binding: candidate.binding, history: proposal.history });
-      const decision = await review(structuredClone(candidate.binding), candidate.canonical.text);
+      const reportText = JSON.stringify({
+        preparation: candidate.report, transformation: candidate.transformation, history: proposal.history,
+      });
+      const decision = await review(structuredClone(candidate.binding), candidate.canonical.text, reportText);
+      if (deterministic && (Object.keys(decision.binding).length !== Object.keys(candidate.binding).length ||
+          !Object.entries(candidate.binding).every(([key, value]) => decision.binding[key as keyof Binding] === value) ||
+          !decision.actor.trim() || !decision.reason.trim() ||
+          !options.authorize({ ...candidate.binding, actor: decision.actor, action: decision.action })))
+        throw new Error('Deterministic preparation requires exact authorized review');
       if (decision.action === 'reject') {
-        const rejected = preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
+        const rejected = deterministic ?? preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
         await this.transition('awaiting_review', 'rejected', { decision, history: rejected.history });
         return 'rejected';
       }
@@ -173,10 +194,8 @@ export class LocalArticleJourney {
       } else {
         throw new Error('Featured media or explicit waiver required');
       }
-      const report = await write('preparation.json', encode(JSON.stringify({
-        preparation: candidate.report, transformation: candidate.transformation, history: proposal.history,
-      })));
-      const result = preparation.approveTransform(decision.binding, decision.actor, decision.reason);
+      const report = await write('preparation.json', encode(reportText));
+      const result = deterministic ?? preparation.approveTransform(decision.binding, decision.actor, decision.reason);
       if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
       const manifest: Manifest = {
         version: 1, revision: decision.binding.revision, contractDigest: this.contractDigest,
@@ -185,6 +204,7 @@ export class LocalArticleJourney {
         publication: { requested: result.publication.plannedPublishAt ?? null, exception: result.publication.exception },
       };
       const serialized = JSON.stringify(manifest);
+      await trustedPreparation?.beforeReady({ intakeDigest: revision, manifest: serialized, decision: structuredClone(decision) });
       const saved = await this.db.prepare(`UPDATE local_article_journeys
         SET state = 'ready', manifest = ?, manifest_digest = ?, evidence = ?
         WHERE job_key = ? AND state = 'awaiting_review'`)

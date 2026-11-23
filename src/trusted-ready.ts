@@ -1,0 +1,294 @@
+/** Injected-provider entry point for supervised preparation only. */
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { preparedArticleKey } from './article-pipeline';
+import { canonicalEditorialRevision, type Submission } from './editorial-preparation';
+import type { Binding, TransformInputs } from './editorial-transform';
+import { LocalArticleJourney, type LocalPackageStore, type ReviewDecision } from './local-article-journey';
+import type { Env } from './index';
+
+const hash = (input: string | Uint8Array) => createHash('sha256').update(input).digest('hex');
+const jsonDigest = (input: unknown) => hash(JSON.stringify(input));
+const unavailable = async (): Promise<never> => { throw new Error('Capability unavailable during READY preparation'); };
+
+interface FolderIdentity { id: string; parent: string }
+interface OriginalMetadata extends FolderIdentity { name: string; etag: string; size: number }
+interface Original extends OriginalMetadata { sha256: string }
+
+export interface ReadySetup {
+  decision: string;
+  sourceSha: string;
+  operator: string;
+  databaseId: string;
+  company: string;
+  job: string;
+  raw: FolderIdentity;
+  ready: FolderIdentity;
+  /** Ordered article first, followed by original media. */
+  originals: Original[];
+  featured: NonNullable<Submission['featured']>;
+  plannedPublishAt?: string;
+  editorialRevision: string;
+  evaluatedAt: number;
+  editor: string;
+  language: 'af' | 'en';
+  inputs: TransformInputs;
+  destination: {
+    tenant: string; site: string; drive: string; archiveParent: string;
+    wpOrigin: string; wpEndpoint: string; category: number;
+    databaseFingerprint: string; uploadsFingerprint: string;
+    team: string; channel: string; mode: 'workflows-webhook';
+  };
+}
+
+export interface ProducerCheckpoint {
+  key: string;
+  setupDigest: string;
+  intakeDigest: string;
+  manifest: string;
+  decision: ReviewDecision;
+}
+
+/** All operations take the approved binding. The only write is conditional create in the existing READY folder. */
+interface PreparationStorage {
+  folder(setup: ReadySetup, id: string): Promise<FolderIdentity>;
+  originals(setup: ReadySetup): Promise<readonly OriginalMetadata[]>;
+  readOriginal(setup: ReadySetup, id: string, maxBytes: number): Promise<Uint8Array>;
+  readyNames(setup: ReadySetup): Promise<readonly string[]>;
+  readReady(setup: ReadySetup, name: string): Promise<Uint8Array | null>;
+  createReadyFile(setup: ReadySetup, name: string, bytes: Uint8Array): Promise<void>;
+}
+
+interface ProducerSession {
+  assertOwner(): Promise<void>;
+  read(): Promise<ProducerCheckpoint | null>;
+  /** Persist once, independently of D1, with a current ownership check. */
+  record(checkpoint: ProducerCheckpoint): Promise<void>;
+}
+
+interface ProducerDependencies {
+  db: D1Database;
+  databaseId: string;
+  /** Authenticate setup, exact allowlist, permissions and editor against operator-owned authority. Throw on mismatch. */
+  verifySetup(setup: ReadySetup): Promise<void>;
+  review(candidate: { binding: Binding; article: string; report: string; featured: ReadySetup['featured'] }): Promise<ReviewDecision>;
+  storage: PreparationStorage;
+  /** A durable scoped lock and journal. No expiry takeover while an earlier owner can still write. */
+  exclusive<T>(key: string, work: (session: ProducerSession) => Promise<T>): Promise<T>;
+}
+
+class BoundPreparationStore implements LocalPackageStore {
+  constructor(private readonly setup: ReadySetup, private readonly storage: PreparationStorage,
+    private readonly session: ProducerSession,
+    private readonly approvedCheckpoint: () => Promise<ProducerCheckpoint>) {}
+
+  private async folder(expected: FolderIdentity) {
+    const current = await this.storage.folder(this.setup, expected.id);
+    if (current.id !== expected.id || current.parent !== expected.parent) throw new Error('Approved folder identity changed');
+  }
+
+  private async verifyOriginals() {
+    await this.folder(this.setup.raw);
+    const live = await this.storage.originals(this.setup);
+    if (live.length !== this.setup.originals.length || this.setup.originals.some(expected =>
+      live.filter(item => item.id === expected.id && item.name === expected.name &&
+        item.parent === expected.parent && item.etag === expected.etag && item.size === expected.size).length !== 1))
+      throw new Error('RAW inventory or metadata changed');
+  }
+
+  async snapshot() {
+    await this.verifyOriginals();
+    const files = [];
+    for (const original of this.setup.originals) {
+      const bytes = Uint8Array.from(await this.storage.readOriginal(this.setup, original.id, original.size));
+      if (bytes.length !== original.size || hash(bytes) !== original.sha256) throw new Error('RAW bytes changed');
+      files.push({ id: original.id, name: original.name, bytes });
+    }
+    await this.verifyOriginals();
+    return files;
+  }
+
+  private get suffix() { return `${this.setup.company}/${this.setup.job}`; }
+
+  async put(folder: string, name: string, bytes: Uint8Array) {
+    if (folder === '00-raw-unedited/' + this.suffix) {
+      if (hash(await this.read(folder, name)) !== hash(bytes)) throw new Error('RAW put does not match approved original');
+      return;
+    }
+    await this.putInExistingFolder(folder, name, bytes);
+  }
+
+  async putInExistingFolder(folder: string, name: string, bytes: Uint8Array) {
+    if (folder !== '01-ready-for-wp/' + this.suffix || !name || /[/\\]/.test(name))
+      throw new Error('Write outside the approved READY package');
+    await this.folder(this.setup.ready);
+    if (name === 'manifest.json' && hash((await this.approvedCheckpoint()).manifest) !== hash(bytes))
+      throw new Error('Manifest does not match trusted approval');
+    if (name === 'READY') {
+      await this.snapshot();
+      const checkpoint = await this.approvedCheckpoint();
+      if (hash(checkpoint.manifest) !== new TextDecoder().decode(bytes))
+        throw new Error('Missing trusted marker approval');
+      await this.verifyInventory(checkpoint, false);
+    }
+    const matches = async () => {
+      const existing = await this.storage.readReady(this.setup, name);
+      if (existing === null) return false;
+      if (hash(existing) !== hash(bytes)) throw new Error('Existing READY artifact conflicts');
+      return true;
+    };
+    if (await matches()) return;
+    await this.session.assertOwner();
+    try {
+      await this.storage.createReadyFile(this.setup, name, bytes);
+    } catch (error) {
+      await this.folder(this.setup.ready);
+      if (!await matches()) throw error;
+    }
+    await this.folder(this.setup.ready);
+    if (!await matches()) throw new Error('READY artifact write could not be verified');
+  }
+
+  async read(folder: string, name: string) {
+    if (folder === '00-raw-unedited/' + this.suffix) {
+      const file = (await this.snapshot()).find(item => item.name === name);
+      if (!file) throw new Error('Unknown RAW original');
+      return file.bytes;
+    }
+    if (folder !== '01-ready-for-wp/' + this.suffix) throw new Error('Read outside approved package');
+    await this.folder(this.setup.ready);
+    const bytes = await this.storage.readReady(this.setup, name);
+    if (bytes === null) throw new Error('Missing READY artifact');
+    return Uint8Array.from(bytes);
+  }
+
+  async verifyInventory(checkpoint: ProducerCheckpoint, markerRequired: boolean) {
+    await this.folder(this.setup.ready);
+    const manifest = JSON.parse(checkpoint.manifest) as {
+      article: { name: string }; report: { name: string }; featured: { name?: string };
+    };
+    const names = [...await this.storage.readyNames(this.setup)];
+    const expected = [manifest.article.name, manifest.report.name, 'manifest.json'];
+    if (manifest.featured.name) expected.push(manifest.featured.name);
+    if (markerRequired || names.includes('READY')) expected.push('READY');
+    if (JSON.stringify(names.sort()) !== JSON.stringify(expected.sort())) throw new Error('Unexpected READY inventory');
+  }
+
+  async location(ready: string, archive: string): Promise<'ready'> {
+    if (ready !== '01-ready-for-wp/' + this.suffix || archive !== '02-drafts-created/' + this.suffix)
+      throw new Error('Package path mismatch');
+    await this.folder(this.setup.ready);
+    return 'ready';
+  }
+
+  move = unavailable;
+}
+
+export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: ProducerDependencies) {
+  const setup = structuredClone(approvedSetup);
+  const key = preparedArticleKey(setup.company, setup.job);
+  const { raw, ready, destination } = setup;
+  if (setup.databaseId !== deps.databaseId || !setup.databaseId || !setup.decision || !setup.operator ||
+      !setup.editor || !/^[a-f0-9]{40}$/.test(setup.sourceSha) || !Number.isFinite(setup.evaluatedAt) ||
+      new Set([raw.id, raw.parent, ready.id, ready.parent, destination.archiveParent]).size !== 5 ||
+      [raw.id, raw.parent, ready.id, ready.parent, destination.archiveParent].some(id => !id))
+    throw new Error('Invalid setup binding');
+  if (!setup.originals.length || setup.originals.length > 16 ||
+      new Set(setup.originals.map(file => file.id)).size !== setup.originals.length ||
+      new Set(setup.originals.map(file => file.name.toLowerCase())).size !== setup.originals.length ||
+      setup.originals.some(file => !file.id || !file.name || !file.etag || file.parent !== raw.id ||
+        !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > 4 * 1024 * 1024 ||
+        !/^[a-f0-9]{64}$/.test(file.sha256)))
+    throw new Error('Invalid approved RAW inventory');
+  await deps.verifySetup(structuredClone(setup));
+  const setupDigest = jsonDigest(setup);
+
+  return deps.exclusive(key, async session => {
+    const readRow = () => deps.db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?').bind(key)
+      .first<{ job_key: string; intake_digest: string; state: string; manifest: string; manifest_digest: string; evidence: string }>();
+    const verifyRow = (row: Awaited<ReturnType<typeof readRow>>, checkpoint: ProducerCheckpoint | null) => {
+      if (!row || !checkpoint || checkpoint.key !== key || checkpoint.setupDigest !== setupDigest ||
+          row.job_key !== key || row.state !== 'ready' || row.intake_digest !== checkpoint.intakeDigest ||
+          row.manifest !== checkpoint.manifest || row.manifest_digest !== hash(checkpoint.manifest) ||
+          row.evidence !== JSON.stringify({ decision: checkpoint.decision, manifestDigest: row.manifest_digest }))
+        throw new Error('No matching trusted Ready checkpoint');
+      return row;
+    };
+
+    const approvedCheckpoint = async () => {
+      const checkpoint = await session.read();
+      verifyRow(await readRow(), checkpoint);
+      if (!checkpoint) throw new Error('Missing producer evidence');
+      return checkpoint;
+    };
+    const store = new BoundPreparationStore(setup, deps.storage, session, approvedCheckpoint);
+    const [article, ...media] = await store.snapshot();
+    const source = { companyId: setup.company, jobId: setup.job, article, media,
+      featured: setup.featured, plannedPublishAt: setup.plannedPublishAt };
+    if (canonicalEditorialRevision(source) !== setup.editorialRevision) throw new Error('Editorial source revision changed');
+
+    const existing = await readRow();
+    const recorded = await session.read();
+    if (existing || recorded) verifyRow(existing, recorded);
+    else {
+      await store.location(`01-ready-for-wp/${setup.company}/${setup.job}`, `02-drafts-created/${setup.company}/${setup.job}`);
+      if ((await deps.storage.readyNames(setup)).length) throw new Error('New READY folder must be empty');
+    }
+
+    // The journey needs only D1 during prepare. Every import callback is disabled.
+    const journey = new LocalArticleJourney({ watcher_state: deps.db } as Env, {
+      company_slug: setup.company, company_name: setup.company, wp_site_url: destination.wpOrigin,
+      novamira_mcp_url: destination.wpEndpoint, default_category_id: destination.category,
+      wp_auth_header: '', style_notes: null,
+    }, setup.job, store, {
+      graphToken: unavailable, extract: unavailable, format: unavailable, createDraft: unavailable,
+      attachImage: unavailable, writePromotion: unavailable, notify: unavailable,
+    }, {
+      findDraft: unavailable, verifyDraft: unavailable, authorize: unavailable, schedule: unavailable,
+      observe: unavailable, verifyPublished: unavailable,
+    }, setup.inputs);
+
+    // An existing marker is a completed release assertion. Verify it before any repair.
+    if (recorded && await deps.storage.readReady(setup, 'READY') !== null) {
+      await journey.verifyReleasedPackage('ready', verifyRow(existing, recorded));
+      await store.verifyInventory(recorded, true);
+    }
+
+    let approved: ReviewDecision | undefined;
+    await session.assertOwner();
+    const state = await journey.prepare(source, Object.fromEntries(setup.originals.map(file => [file.id, file.etag])), {
+      profiles: { [setup.company]: setup.language }, propose: unavailable,
+      authorize: ({ actor, action, ...binding }) => approved?.actor === actor && approved.action === action &&
+        isDeepStrictEqual(approved.binding, binding),
+    }, async (binding, article, report) => {
+      const decision = structuredClone(await deps.review({ binding: structuredClone(binding), article, report,
+        featured: structuredClone(setup.featured) }));
+      if ((decision.action !== 'approve' && decision.action !== 'reject') ||
+          decision.actor !== setup.editor || !decision.reason.trim() ||
+          !isDeepStrictEqual(decision.binding, binding) || binding.revision !== setup.editorialRevision)
+        throw new Error('Editor decision conflicts with the reviewed package');
+      await store.snapshot();
+      await session.assertOwner();
+      approved = decision;
+      return decision;
+    }, setup.evaluatedAt, {
+      async beforeReady(checkpoint) {
+        await store.snapshot();
+        await session.assertOwner();
+        await session.record({ ...checkpoint, key, setupDigest });
+        await session.assertOwner();
+      },
+    });
+    if (state !== 'ready') throw new Error('Preparation held in state ' + state);
+    const checkpoint = await session.read();
+    const row = verifyRow(await readRow(), checkpoint);
+    if (!checkpoint) throw new Error('Missing producer evidence');
+    await journey.verifyReleasedPackage('ready', row);
+    await store.verifyInventory(checkpoint, true);
+    return {
+      ...checkpoint, setupDecision: setup.decision, sourceSha: setup.sourceSha, operator: setup.operator,
+      databaseId: setup.databaseId, rowDigest: jsonDigest(row), manifestDigest: row.manifest_digest,
+      originals: setup.originals, readyFolderId: ready.id,
+    };
+  });
+}
