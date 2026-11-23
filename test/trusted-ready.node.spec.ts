@@ -254,3 +254,47 @@ it('does not repair missing artifacts behind an existing completion marker', asy
   await expect(f.run()).rejects.toThrow('Missing READY artifact');
   expect(f.write).toHaveBeenCalledTimes(5);
 });
+
+it('records rejection without a Ready transition in the editorial evidence', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  f.deps.review = async candidate => ({ ...await f.review(candidate), action: 'reject' });
+  await expect(f.run()).rejects.toThrow('Preparation held in state rejected');
+  const events = await db.prepare('SELECT stage, evidence FROM local_article_events ORDER BY sequence')
+    .all<{ stage: string; evidence: string }>();
+  expect(events.results.map(event => event.stage)).toEqual(['received', 'awaiting_review', 'rejected']);
+  for (const event of events.results.slice(1)) {
+    expect(JSON.parse(event.evidence).history.map((entry: { state: string }) => entry.state)).not.toContain('ready');
+  }
+  expect(f.write).not.toHaveBeenCalled();
+});
+
+it('binds approval to the exact reviewed and persisted report bytes', async () => {
+  const f = fixture('company-a', await database());
+  let reviewedReport = '';
+  f.deps.review = async candidate => {
+    reviewedReport = candidate.report;
+    return f.review(candidate);
+  };
+  const result = await f.run();
+  const report = f.files.get('preparation.json')!;
+  expect(new TextDecoder().decode(report)).toBe(reviewedReport);
+  const digest = createHash('sha256').update(report).digest('hex');
+  expect(result.decision.binding.reportHash).toBe(digest);
+  expect(JSON.parse(result.manifest).report.sha256).toBe(digest);
+  f.files.set('preparation.json', new TextEncoder().encode(reviewedReport + '\n'));
+  await expect(f.run()).rejects.toThrow('Package artifact changed: preparation.json');
+});
+
+it('rejects approval for altered report bytes before staging', async () => {
+  const f = fixture('company-a', await database());
+  f.deps.review = async candidate => ({
+    ...await f.review(candidate),
+    binding: {
+      ...candidate.binding,
+      reportHash: createHash('sha256').update(candidate.report + '\n').digest('hex'),
+    },
+  });
+  await expect(f.run()).rejects.toThrow('Editor decision conflicts');
+  expect(f.write).not.toHaveBeenCalled();
+});

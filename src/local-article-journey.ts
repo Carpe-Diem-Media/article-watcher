@@ -149,31 +149,31 @@ export class LocalArticleJourney {
       const proposal = await preparation.transform(source.jobId, now, this.inputs);
       // The trusted producer also reviews lossless deterministic candidates.
       const deterministic = trustedPreparation && proposal.status === 'ready' ? proposal : undefined;
-      const candidate = deterministic ? {
-        ...deterministic,
-        transformation: undefined,
-        binding: {
-          companyId: source.companyId, jobId: source.jobId, revision: deterministic.revision,
-          attempt: 1, candidateHash: hash(deterministic.canonical.text),
-          reportHash: hash(JSON.stringify({ preparation: deterministic.report })),
-        },
-      } : trustedPreparation ? undefined : proposal.editorial?.review;
+      const transformed = trustedPreparation ? undefined : proposal.editorial?.review;
+      const candidate = deterministic ?? transformed;
       if (!candidate) throw new Error(
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
       );
-      await this.transition('received', 'awaiting_review', { binding: candidate.binding, history: proposal.history });
+      // Offline readiness validates the candidate. The journey reaches Ready only after review.
+      const history = deterministic ? proposal.history.filter(event => event.state !== 'ready') : proposal.history;
       const reportText = JSON.stringify({
-        preparation: candidate.report, transformation: candidate.transformation, history: proposal.history,
+        preparation: candidate.report, transformation: transformed?.transformation, history,
       });
-      const decision = await review(structuredClone(candidate.binding), candidate.canonical.text, reportText);
-      if (deterministic && (Object.keys(decision.binding).length !== Object.keys(candidate.binding).length ||
-          !Object.entries(candidate.binding).every(([key, value]) => decision.binding[key as keyof Binding] === value) ||
+      const binding: Binding = transformed?.binding ?? {
+        companyId: source.companyId, jobId: source.jobId, revision: proposal.revision,
+        attempt: 1, candidateHash: hash(candidate.canonical.text), reportHash: hash(reportText),
+      };
+      await this.transition('received', 'awaiting_review', { binding, history });
+      const decision = await review(structuredClone(binding), candidate.canonical.text, reportText);
+      if (deterministic && (Object.keys(decision.binding).length !== Object.keys(binding).length ||
+          !Object.entries(binding).every(([key, value]) => decision.binding[key as keyof Binding] === value) ||
           !decision.actor.trim() || !decision.reason.trim() ||
-          !options.authorize({ ...candidate.binding, actor: decision.actor, action: decision.action })))
+          !options.authorize({ ...binding, actor: decision.actor, action: decision.action })))
         throw new Error('Deterministic preparation requires exact authorized review');
       if (decision.action === 'reject') {
-        const rejected = deterministic ?? preparation.rejectTransform(decision.binding, decision.actor, decision.reason);
-        await this.transition('awaiting_review', 'rejected', { decision, history: rejected.history });
+        const rejectedHistory = deterministic ? history
+          : preparation.rejectTransform(decision.binding, decision.actor, decision.reason).history;
+        await this.transition('awaiting_review', 'rejected', { decision, history: rejectedHistory });
         return 'rejected';
       }
 
