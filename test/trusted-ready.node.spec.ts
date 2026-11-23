@@ -1,3 +1,6 @@
+import { spawnSync } from 'node:child_process';
+import { preflightStagingPair, readStagingReadyRow } from '../src/staging-preflight';
+import { sharePoint, sha256, stagingOrigin, stagingEndpoint } from '../src/external-e2e-adapters';
 import { parseAdvertorial } from '../src/article-content';
 import { dispatchReadyPair } from '../src/ready-dispatch';
 import { createHash } from 'node:crypto';
@@ -597,4 +600,217 @@ it('blocks both companies when an image waiver conflicts with a featured-image C
   for (const provider of f.providers) {
     for (const write of [...Object.values(provider.writes), provider.move]) expect(write).not.toHaveBeenCalled();
   }
+});
+
+async function preflightFixture(loopback = false) {
+  const db = await database();
+  const companies = [fixture('company-a', db), fixture('company-b', db)];
+  type Dependencies = Parameters<typeof preflightStagingPair>[2];
+  const items = new Map<string, { id: string; name: string; eTag: string; parentReference: { id: string; driveId: string };
+    folder?: object; file?: object; size?: number }>();
+  const payloads = new Map<string, Uint8Array>();
+  const paths: string[] = [];
+  const folder = (id: string, name: string, parent: string) => {
+    items.set(id, { id, name, eTag: 'folder-v1', parentReference: { id: parent, driveId: sharePoint.drive }, folder: {} });
+  };
+  const file = (id: string, name: string, parent: string, eTag: string, bytes: Uint8Array) => {
+    payloads.set(id, bytes);
+    items.set(id, { id, name, size: bytes.length, eTag, parentReference: { id: parent, driveId: sharePoint.drive }, file: {} });
+    return { id, name, etag: eTag, size: bytes.length, sha256: sha256(bytes) };
+  };
+  folder(sharePoint.root, 'promosie-artikels', 'workflow');
+  for (const [lane, id] of Object.entries(sharePoint.lanes)) folder(id, lane, sharePoint.root);
+  const entries = await Promise.all(companies.map(async ({ setup, run, files, deps }, i) => {
+    Object.assign(setup.destination, {
+      site: sharePoint.site, drive: sharePoint.drive, channel: '19:' + setup.company + '@thread.tacv2',
+      databaseFingerprint: sha256(setup.company + '-db'),
+      uploadsFingerprint: sha256(setup.company + '-uploads'), category: 42 + i,
+      ...(loopback ? { wpOrigin: stagingOrigin, wpEndpoint: stagingEndpoint } : {}),
+    });
+    const journal = await run();
+    const parents = {
+      '00-raw-unedited': setup.raw.parent, '01-ready-for-wp': setup.ready.parent,
+      '02-drafts-created': setup.destination.archiveParent,
+    };
+    for (const lane of Object.keys(parents) as (keyof typeof parents)[])
+      folder(parents[lane], setup.company, sharePoint.lanes[lane]);
+    folder(setup.raw.id, setup.job, setup.raw.parent);
+    folder(setup.ready.id, setup.job, setup.ready.parent);
+    for (const original of setup.originals)
+      file(original.id, original.name, setup.raw.id, original.etag, await deps.storage.readOriginal(setup, original.id, original.size));
+    const artifacts = [...files].map(([name, bytes]) => file(setup.company + '-' + name, name, setup.ready.id, 'v1', bytes));
+    return { setup, journal, target: { setup, companyFolders: parents, artifacts,
+      manifestDigest: journal.manifestDigest, rowDigest: journal.rowDigest,
+      ctaDigest: sha256(JSON.stringify(['Shop', 'See the range.', 'https://example.com/range', 'Browse', 'featured', 'Visit the shop.'])),
+      downloadOrigins: ['https://approved-download.test'] } };
+  }));
+  const teamsPagination = { next: null as ((path: string) => string) | null };
+  const faults = { page: false, download: false, redirect: false, teams: false, denied: false, messages: false };
+  const request: typeof fetch = vi.fn(async (input, init) => {
+    expect(init?.method).toBe('GET');
+    const url = new URL(String(input));
+    expect(url.origin).toBe('https://graph.microsoft.com');
+    paths.push(url.pathname + url.search);
+    if (faults.denied) return new Response(null, { status: 403 });
+    const parts = url.pathname.split('/').map(decodeURIComponent);
+    if (parts[2] === 'sites') return Response.json({ id: sharePoint.drive });
+    if (parts[2] === 'teams' && parts.at(-1) === 'messages' && teamsPagination.next) {
+      const message = { id: url.search ? 'second-card' : 'first-card',
+        channelIdentity: { teamId: parts[3], channelId: parts[5] } };
+      return Response.json(url.search ? { value: [message] } : { value: [message],
+        '@odata.nextLink': teamsPagination.next(url.pathname) });
+    }
+    if (parts[2] === 'teams')
+      return Response.json(parts.at(-1) === 'messages'
+        ? { value: faults.messages ? [{ id: 'card', channelIdentity: { teamId: 'other-team', channelId: parts[5] } }] : [] }
+        : { id: faults.teams ? 'wrong' : parts[5] });
+    if (parts[4] === 'root:') return Response.json(items.get(sharePoint.root));
+    const id = parts[5];
+    if (parts[6] === 'children') {
+      const value = [...items.values()].filter(item => item.parentReference.id === id);
+      if (value.length > 1 && !url.search) return Response.json({ value: value.slice(0, 1),
+        '@odata.nextLink': (faults.page ? 'https://unapproved.test' : url.origin) + url.pathname + '?\$skiptoken=fixture' });
+      return Response.json({ value: url.search ? value.slice(1) : value });
+    }
+    if (parts[6] === 'content') return faults.download || faults.redirect
+      ? new Response(null, { status: 302, headers: { location: faults.download ? 'https://unapproved.test/private'
+          : 'https://approved-download.test/' + encodeURIComponent(id) + '?signature=fixture' } })
+      : new Response(payloads.get(id));
+    return items.has(id) ? Response.json(items.get(id)) : new Response(null, { status: 404 });
+  });
+  const approval = JSON.stringify(entries.map(entry => entry.target));
+  const authority = { operator: 'operator', decision: 'owner-fixture', digest: sha256(approval) };
+  const deps: Dependencies = {
+    databaseId: 'isolated-test',
+    verifyAuthority: async (bytes, decision) => bytes === approval && decision.decision === authority.decision,
+    graph: async () => ({ tenant: 'tenant', request }),
+    wordpress: async d => ({
+      origin: d.wpOrigin, endpoint: d.wpEndpoint, category: d.category, database: d.databaseFingerprint,
+      uploads: d.uploadsFingerprint, draftOnly: true, acf: true, permitted: true, draft: null,
+    }),
+    readyRow: key => readStagingReadyRow(db, key),
+    producer: async key => entries.find(entry => entry.journal.key === key)?.journal ?? null,
+  };
+  const download = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input));
+    expect(url.origin).toBe('https://approved-download.test');
+    expect(init).toMatchObject({ method: 'GET', redirect: 'error' });
+    expect(init?.headers).toBeUndefined();
+    return new Response(payloads.get(decodeURIComponent(url.pathname.slice(1))));
+  });
+  const run = () => preflightStagingPair(approval, authority, deps, download);
+  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination };
+}
+
+it('preflights two company lanes with identical names, complete pagination and zero writes', async () => {
+  const f = await preflightFixture();
+  const snapshot = () => f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all();
+  const before = (await snapshot()).results;
+  expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED', companies: [
+    { key: 'package:company-a:same-job', issues: [], folders: [{ id: 'company-a-raw' }, { id: 'company-a-ready' }] },
+    { key: 'package:company-b:same-job', issues: [], folders: [{ id: 'company-b-raw' }, { id: 'company-b-ready' }] },
+  ] });
+  expect(f.paths.some(path => path.includes('skiptoken'))).toBe(true);
+  expect((await snapshot()).results).toEqual(before);
+  expect(await f.db.prepare('SELECT count(*) AS count FROM article_jobs').first('count')).toBe(0);
+  expect(f.download).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['page', 'GRAPH_PAGINATION_INCOMPLETE'], ['download', 'GRAPH_DOWNLOAD_ORIGIN_UNAPPROVED'],
+  ['teams', 'TEAMS_CHANNEL_MISMATCH'], ['denied', 'GRAPH_READ_PERMISSION_MISSING'], ['messages', 'TEAMS_MESSAGE_SCOPE_MISMATCH'],
+] as const)('blocks %s evidence and redacts provider details', async (fault, code) => {
+  const f = await preflightFixture();
+  f.faults[fault] = true;
+  const result = await f.run();
+  expect(result).toMatchObject({ status: 'BLOCKED', writes: 'WRITES_DISABLED' });
+  expect(result.companies.flatMap(company => company.issues)).toEqual(expect.arrayContaining([expect.objectContaining({ code })]));
+  expect(JSON.stringify(result)).not.toContain('unapproved.test');
+  expect(f.download).not.toHaveBeenCalled();
+});
+
+it.each(['category', 'database', 'acf'] as const)('blocks mismatched WordPress %s evidence', async field => {
+  const f = await preflightFixture();
+  const verify = f.deps.wordpress;
+  f.deps.wordpress = async (...args) => ({ ...await verify(...args), [field]: false });
+  expect(await f.run()).toMatchObject({ status: 'BLOCKED' });
+});
+
+it.each([
+  ['missing', 'GRAPH_FOLDER_MISSING_OR_COLLISION'], ['swapped', 'GRAPH_FOLDER_MISSING_OR_COLLISION'],
+  ['stale', 'GRAPH_FILE_IDENTITY_STALE'], ['hash', 'GRAPH_FILE_DIGEST_MISMATCH'],
+  ['archive', 'GRAPH_FOLDER_MISSING_OR_COLLISION'], ['unprepared', 'NOT_PREPARED'], ['forged', 'READY_PROVENANCE_MISMATCH'],
+] as const)('blocks %s package evidence', async (fault, code) => {
+  const f = await preflightFixture();
+  if (fault === 'missing') f.items.delete('company-a-ready');
+  if (fault === 'swapped') f.items.get('company-a-ready')!.parentReference.id = 'company-b-ready-parent';
+  if (fault === 'stale') f.items.get('company-a-article')!.eTag = 'changed';
+  if (fault === 'hash') f.payloads.get('company-a-article')![0] ^= 1;
+  if (fault === 'archive') f.items.set('archive-collision', { ...f.items.get('company-a-ready')!,
+    id: 'archive-collision', parentReference: { id: 'company-a-archive', driveId: sharePoint.drive } });
+  if (fault === 'unprepared') f.deps.readyRow = async () => null;
+  if (fault === 'forged') await f.db.prepare("UPDATE local_article_journeys SET evidence = 'forged'").run();
+  const result = await f.run();
+  expect(result.status).toBe('BLOCKED');
+  expect(result.companies[0].issues).toEqual(expect.arrayContaining([expect.objectContaining({ code })]));
+});
+
+it('requires owner authority before any provider reads and blocks the exact loopback mismatch', async () => {
+  const f = await preflightFixture(true);
+  expect((await f.run()).companies[0].issues).toContainEqual({
+    guard: 'WORDPRESS', code: 'OWNER_WP_HTTPS_BINDING_DECISION_REQUIRED',
+  });
+  f.request.mockClear();
+  f.authority.digest = '0'.repeat(64);
+  expect(await f.run()).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'APPROVAL_DIGEST_MISMATCH' }] });
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it('downloads approved signed content without forwarding Graph credentials', async () => {
+  const f = await preflightFixture();
+  f.faults.redirect = true;
+  const result = await f.run();
+  expect(result.status).toBe('PASS');
+  expect(f.download).toHaveBeenCalledTimes(14);
+  expect(JSON.stringify(result)).not.toContain('signature=fixture');
+});
+
+it('returns a machine-readable CLI block without implicit staging configuration', () => {
+  const cli = spawnSync(process.execPath, ['scripts/external-e2e.mjs', '--preflight-two-company'], { encoding: 'utf8' });
+  expect(cli.status).toBe(1);
+  expect(cli.stderr).toBe('');
+  expect(JSON.parse(cli.stdout)).toMatchObject({ status: 'BLOCKED', writes: 'WRITES_DISABLED',
+    issues: [{ code: 'OPERATOR_APPROVAL_OR_READ_ADAPTER_UNAVAILABLE' }] });
+});
+
+
+const teamsContinuationToken = '?$skiptoken=%5b%22page%2b2%22%5d';
+
+it('accepts Graph Teams continuation links with the literal channel ID and preserves the token', async () => {
+  const f = await preflightFixture();
+  f.teamsPagination.next = path => 'https://graph.microsoft.com' + decodeURIComponent(path) + teamsContinuationToken;
+  expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+  expect(f.paths.filter(path => path.endsWith('/messages' + teamsContinuationToken)).sort()).toEqual([
+    '/v1.0/teams/team/channels/19:company-a@thread.tacv2/messages' + teamsContinuationToken,
+    '/v1.0/teams/team/channels/19:company-b@thread.tacv2/messages' + teamsContinuationToken,
+  ]);
+});
+
+it.each([
+  ['cross-channel', (path: string) => path.replace(/19:[^/]+/, '19:other@thread.tacv2')],
+  ['encoded separator', (path: string) => path.replace('/messages', '%2f/messages')],
+  ['encoded backslash', (path: string) => path.replace('/messages', '%5c/messages')],
+  ['encoded traversal', (path: string) => path.replace('/messages', '/other/%2e%2e/messages')],
+  ['wrong origin', (path: string) => 'https://wrong.test' + path],
+])('rejects a Teams continuation with %s before requesting it', async (_, rewrite) => {
+  const f = await preflightFixture();
+  f.teamsPagination.next = path => {
+    const next = rewrite(decodeURIComponent(path));
+    return (next.startsWith('https://') ? next : 'https://graph.microsoft.com' + next) + teamsContinuationToken;
+  };
+  const result = await f.run();
+  expect(result.status).toBe('BLOCKED');
+  for (const company of result.companies)
+    expect(company.issues).toContainEqual(expect.objectContaining({ guard: 'TEAMS', code: 'GRAPH_PAGINATION_INCOMPLETE' }));
+  expect(f.paths.some(path => path.endsWith(teamsContinuationToken))).toBe(false);
 });
