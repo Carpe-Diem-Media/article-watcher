@@ -3,9 +3,11 @@ import { preflightStagingPair, readStagingReadyRow } from '../src/staging-prefli
 import { sharePoint, sha256, stagingOrigin, stagingEndpoint } from '../src/external-e2e-adapters';
 import { parseAdvertorial } from '../src/article-content';
 import { dispatchReadyPair } from '../src/ready-dispatch';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { createStagingReadAdapter, observeLoopback } from '../scripts/staging-read-adapter.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -701,7 +703,7 @@ async function preflightFixture(loopback = false) {
     return new Response(payloads.get(decodeURIComponent(url.pathname.slice(1))));
   });
   const run = () => preflightStagingPair(approval, authority, deps, download);
-  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination, approval };
+  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination, approval, entries };
 }
 
 it('preflights two company lanes with identical names, complete pagination and zero writes', async () => {
@@ -864,7 +866,7 @@ async function loopbackFixture() {
 
 it('admits only the authenticated and independently attested loopback pair', async () => {
   const f = await loopbackFixture();
-  const events = () => f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all();
+  const events = async () => (await f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all()).results;
   const before = await events();
   vi.stubGlobal('fetch', f.fetch);
   try {
@@ -1019,4 +1021,189 @@ it.each([
     expect(f.client).not.toHaveBeenCalled();
     expect(f.fetch).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
+});
+
+async function readAdapterFixture() {
+  const f = await loopbackFixture();
+  const dir = await mkdtemp(join(tmpdir(), 'vaw35-adapter-'));
+  cleanup.push(() => rm(dir, { recursive: true, force: true }));
+  const now = Date.now();
+  const window = { validFrom: now - 60_000, expiresAt: now + 60_000 };
+  const [ownerKey, reviewerKey, producerKey] = Array.from({ length: 3 }, () => generateKeyPairSync('ed25519'));
+  const pem = (pair: typeof ownerKey) => pair.publicKey.export({ type: 'spki', format: 'pem' });
+  const put = async (name: string, data: string) => {
+    const path = join(dir, name);
+    await writeFile(path, data, { mode: 0o600 });
+    return path;
+  };
+  const signed = (value: object, pair: typeof ownerKey) => {
+    const payload = JSON.stringify(value);
+    return JSON.stringify({ payload, signature: sign(null, Buffer.from(payload), pair.privateKey).toString('base64') });
+  };
+  const fileGrant = { ...window, subject: f.authority.operator, tenant: 'tenant', audience: 'https://graph.microsoft.com',
+    clientId: 'fixture-reader', mode: 'delegated', scopes: ['Files.Read'], digest: sha256('file-token') };
+  const teamsGrant = { ...fileGrant, scopes: ['ChannelMessage.Read.All', 'Channel.ReadBasic.All'], digest: sha256('teams-token') };
+  const policy = { origin: stagingOrigin, endpoint: stagingEndpoint, listener: f.authority.loopback.listener,
+    database: f.evidence.database, uploads: f.evidence.uploads };
+  f.authority.loopback.evidenceDigest = sha256(JSON.stringify(policy));
+  const databaseId = f.deps.databaseId;
+  // The physical snapshot is synthetic test setup. The adapter only opens it read-only.
+  const snapshot = join(dir, 'pilot.sqlite');
+  const fixtureDb = new DatabaseSync(snapshot);
+  try {
+    fixtureDb.exec('CREATE TABLE local_article_journeys (job_key PRIMARY KEY, intake_digest, state, manifest, manifest_digest, evidence)');
+    for (const { journal } of f.entries) {
+      const row = await f.deps.readyRow(journal.key);
+      fixtureDb.prepare('INSERT INTO local_article_journeys VALUES (?, ?, ?, ?, ?, ?)')
+        .run(row!.job_key, row!.intake_digest, row!.state, row!.manifest, row!.manifest_digest, row!.evidence);
+    }
+  } finally { fixtureDb.close(); }
+  await chmod(snapshot, 0o600);
+  const owner = { kind: 'article-watcher-read-only-v1', ...window, authority: f.authority,
+    sourceSha: f.authority.loopback.sourceSha, databaseId, snapshotDigest: sha256(await readFile(snapshot)) };
+  const review = { kind: 'article-watcher-review-v1', ...window, ownerDigest: sha256(JSON.stringify(owner)),
+    operator: f.authority.operator, tenant: 'tenant', scannerExcluded: true, pilotIsolated: true,
+    editorGrantsVerified: true, operatorGrantVerified: true, graph: { files: fileGrant, teams: teamsGrant },
+    wordpress: { ...window, ...policy, operator: f.authority.operator, digest: sha256('fixture-only') } };
+  const isolation = { kind: 'article-watcher-isolation-v1', ...window, ownerDigest: review.ownerDigest,
+    policy, observedAt: now - 50, stagingOnly: true, externallyAccessible: false };
+  const journals = Object.fromEntries(await Promise.all(f.entries.map(async ({ journal, setup }) => [
+    journal.key, await put(journal.key + '.json', signed({ kind: 'article-watcher-producer-v1', databaseId,
+      sourceSha: setup.sourceSha, rowDigest: journal.rowDigest, checkpoint: journal }, producerKey)),
+  ])));
+  const config = {
+    sourceSha: owner.sourceSha, databaseId, snapshot, journals,
+    ownerKey: pem(ownerKey), reviewerKey: pem(reviewerKey), producerKey: pem(producerKey),
+    ownerReceipt: await put('owner.json', signed(owner, ownerKey)),
+    reviewReceipt: await put('review.json', signed(review, reviewerKey)),
+    isolationReceipt: await put('isolation.json', signed(isolation, reviewerKey)),
+    graphCredentials: { files: await put('files.credential', 'file-token'), teams: await put('teams.credential', 'teams-token') },
+    wordpressCredential: await put('wordpress.credential', 'fixture-only'),
+  };
+  const observation = { ...f.evidence, observedAt: now - 50 };
+  const observeLoopback = vi.fn(async () => observation);
+  const request = vi.fn<typeof fetch>(async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    expect(init?.method).toBe('GET');
+    if (url.origin === 'https://approved-download.test') {
+      expect([...headers]).toEqual([]);
+      return f.download(input, init);
+    }
+    expect(url.origin).toBe('https://graph.microsoft.com');
+    expect(headers.get('authorization')).toBe(url.pathname.includes('/teams/') ? 'Bearer teams-token' : 'Bearer file-token');
+    return f.request(input, init);
+  });
+  const make = (io = {}) => createStagingReadAdapter(config, { request, observeLoopback, ...io });
+  const run = async (adapter = make(), authority = f.authority) => {
+    vi.stubGlobal('fetch', f.fetch);
+    try { return await preflightStagingPair(f.approval, authority, adapter.dependencies, adapter.download); }
+    finally { vi.unstubAllGlobals(); }
+  };
+  return { ...f, dir, config, owner, review, isolation, signed, reviewerKey, producerKey, request,
+    observation, observeLoopback, make, run, now };
+}
+
+it('VAW-35 reads a signed pair through scoped transports and a read-only pilot snapshot', async () => {
+  const f = await readAdapterFixture();
+  f.faults.redirect = true;
+  const before = await readFile(f.config.snapshot);
+  const files = await readdir(f.dir);
+  expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+  expect(f.observeLoopback).toHaveBeenCalledTimes(1);
+  expect(f.fetch).toHaveBeenCalledTimes(8);
+  expect(f.download).toHaveBeenCalledTimes(14);
+  expect(f.paths.some(path => path.includes('skiptoken'))).toBe(true);
+  expect(await readFile(f.config.snapshot)).toEqual(before);
+  expect(await readdir(f.dir)).toEqual(files);
+});
+
+it.each(['missing authority', 'wrong tenant', 'expired file grant', 'wrong Teams scope',
+  'stale isolation', 'split listener', 'wrong port', 'wrong namespace', 'forged isolation',
+  'missing READY', 'forged journal', 'partial pagination', 'category', 'uploads', 'database'] as const)(
+  'VAW-35 blocks %s using fixture providers only', async fault => {
+    const f = await readAdapterFixture();
+    if (fault === 'missing authority') await rm(f.config.ownerReceipt);
+    if (fault === 'wrong tenant') f.review.graph.files.tenant = 'other-tenant';
+    if (fault === 'expired file grant') f.review.graph.files.expiresAt = f.now;
+    if (fault === 'wrong Teams scope') f.review.graph.teams.scopes = ['ChannelMessage.Send'];
+    if (fault === 'stale isolation') f.observation.observedAt = f.now - 31_000;
+    if (fault === 'split listener') f.observation.sockets[1].processId++;
+    if (fault === 'wrong port') f.observation.sockets[1].port++;
+    if (fault === 'wrong namespace') f.observation.operatorNamespace = 'unapproved-net';
+    if (fault === 'forged isolation') await writeFile(f.config.isolationReceipt, f.signed(f.isolation, f.producerKey));
+    if (fault === 'forged journal') {
+      const path = Object.values(f.config.journals)[0];
+      const envelope = JSON.parse(await readFile(path, 'utf8'));
+      envelope.payload = JSON.stringify({ ...JSON.parse(envelope.payload), rowDigest: '0'.repeat(64) });
+      await writeFile(path, JSON.stringify(envelope));
+    }
+    if (fault === 'partial pagination') f.faults.page = true;
+    if (fault === 'category') f.response.state = false;
+    if (fault === 'uploads') f.response.uploads = sha256('wrong uploads');
+    if (fault === 'database') f.response.database = sha256('wrong database');
+    await writeFile(f.config.reviewReceipt, f.signed(f.review, f.reviewerKey));
+    const result = await f.run(fault === 'missing READY' ? f.make({ readReady: async () => null }) : f.make());
+    expect(result.status).toBe('BLOCKED');
+    expect(JSON.stringify(result)).not.toMatch(/fixture-only|files\.credential|teams-token|signature=fixture/);
+    if (fault === 'missing authority') expect(f.request).not.toHaveBeenCalled();
+    if (['missing authority', 'stale isolation', 'split listener', 'wrong port', 'wrong namespace', 'forged isolation'].includes(fault))
+      expect(f.fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('VAW-35 denies cross-company, cross-collection and mutating request attempts', async () => {
+  const f = await readAdapterFixture();
+  const adapter = f.make();
+  const [a, b] = f.entries.map(entry => entry.setup.destination);
+  expect(await adapter.dependencies.verifyAuthority(f.approval, f.authority)).toBe(true);
+  await expect(adapter.dependencies.graph({ ...a, tenant: 'other' }, 'files')).rejects.toThrow('READ_TARGET_UNAPPROVED');
+  await expect(adapter.dependencies.loopback.client(a)).rejects.toThrow('ISOLATION_STALE');
+  const files = await adapter.dependencies.graph(a, 'files');
+  const teams = await adapter.dependencies.graph(a, 'teams');
+  const drive = 'https://graph.microsoft.com/v1.0/drives/' + encodeURIComponent(a.drive);
+  const otherItem = drive + '/items/' + encodeURIComponent(f.entries[1].setup.raw.id);
+  await expect(files.request(otherItem, { method: 'GET' })).rejects.toThrow('GRAPH_REQUEST_UNAPPROVED');
+  await expect(files.request(drive + '/items/' + encodeURIComponent(f.entries[0].setup.raw.id), { method: 'DELETE' }))
+    .rejects.toThrow('GRAPH_REQUEST_UNAPPROVED');
+  await expect(teams.request('https://graph.microsoft.com/v1.0/teams/' + encodeURIComponent(b.team) +
+    '/channels/' + encodeURIComponent(b.channel) + '/messages', { method: 'GET' })).rejects.toThrow('GRAPH_REQUEST_UNAPPROVED');
+  await expect(adapter.download('https://wrong.test/signed', { method: 'GET' })).rejects.toThrow('DOWNLOAD_ORIGIN_UNAPPROVED');
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+
+it('VAW-35 checks both Linux loopback socket inodes against the approved process', async () => {
+  const listener = { processId: 42, processStart: 'boot-fixture:12345', owner: '1000', namespace: 'net:[100]' };
+  const tcpLine = (address: string, inode: string) => '0: ' + address +
+    ':274B 00000000:0000 0A 0:0 0:0 0 1000 0 ' + inode + '\n';
+  const proc = new Map([
+    ['/proc/sys/kernel/random/boot_id', 'boot-fixture\n'],
+    ['/proc/42/stat', '42 (fixture listener) ' + [...Array(19).fill('0'), '12345'].join(' ')],
+    ['/proc/42/status', 'Uid:\t1000\t1000\t1000\t1000\n'],
+    ['/proc/net/tcp', 'header\n' + tcpLine('0100007F', '111')],
+    ['/proc/net/tcp6', 'header\n' + tcpLine('00000000000000000000000001000000', '222')],
+  ]);
+  const host = {
+    readFile: async (path: string) => proc.get(path),
+    readlink: async (path: string) => path.endsWith('/1') ? 'socket:[111]'
+      : path.endsWith('/2') ? 'socket:[222]' : listener.namespace,
+    readdir: async () => ['1', '2'],
+    lookup: async () => [{ address: '127.0.0.1' }, { address: '::1' }],
+  };
+  expect(await observeLoopback(listener, host)).toMatchObject({ sockets: [
+    { ...listener, address: '::1', port: 10059 }, { ...listener, address: '127.0.0.1', port: 10059 },
+  ] });
+  proc.set('/proc/net/tcp6', 'header\n' + tcpLine('00000000000000000000000001000000', '333'));
+  await expect(observeLoopback(listener, host)).rejects.toThrow('LOOPBACK_SOCKET_UNVERIFIED');
+  proc.set('/proc/net/tcp6', 'header\n' + tcpLine('00000000000000000000000000000000', '222'));
+  await expect(observeLoopback(listener, host)).rejects.toThrow('LOOPBACK_SOCKET_UNVERIFIED');
+});
+
+it('VAW-35 rejects a stale signed exposure attestation even with current socket evidence', async () => {
+  const f = await readAdapterFixture();
+  f.isolation.observedAt = f.now - 31_000;
+  await writeFile(f.config.isolationReceipt, f.signed(f.isolation, f.reviewerKey));
+  expect(await f.run()).toMatchObject({ status: 'BLOCKED' });
+  expect(f.fetch).not.toHaveBeenCalled();
 });
