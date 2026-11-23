@@ -31,7 +31,28 @@ type Target = {
   ctaDigest: string;
 };
 type ReadyRow = { job_key: string; state: string; intake_digest: string; manifest: string; manifest_digest: string; evidence: string };
-type Authority = { operator: string; decision: string; digest: string };
+type Listener = { processId: number; processStart: string; owner: string; namespace: string };
+type LoopbackApproval = {
+  origin: string; endpoint: string; sourceSha: string; evidenceDigest: string;
+  validFrom: number; expiresAt: number; listener: Listener;
+};
+type Authority = { operator: string; decision: string; digest: string; loopback?: LoopbackApproval };
+type LoopbackEvidence = {
+  origin: string; endpoint: string; evidenceDigest: string; observedAt: number; expiresAt: number;
+  listener: Listener; operatorNamespace: string; addresses: string[]; resolvedAddresses: string[];
+  externallyAccessible: boolean; stagingOnly: boolean; database: string; uploads: string;
+};
+type LoopbackDependencies = {
+  /** Attest the executing checkout independently of the approval. */
+  sourceSha: string;
+  now?: () => number;
+  /** Authenticate the complete exception and its exact bytes binding, including the owner and operator. */
+  authenticate(bytes: string, authority: Authority): Promise<boolean>;
+  /** Verify the approved evidence record and independently observe the current local socket and backend. No WP credentials. */
+  verifyIsolation(approval: LoopbackApproval): Promise<LoopbackEvidence | null>;
+  /** Supply the approved staging credential only after both admission checks. */
+  client(target: ReadySetup['destination']): Promise<ClientConfig>;
+};
 type Dependencies = {
   /** Independently authenticate the exact approval, editor/operator grants, scanner exclusion and D1 allocation. */
   verifyAuthority(bytes: string, authority: Authority): Promise<boolean>;
@@ -45,6 +66,7 @@ type Dependencies = {
     origin: string; endpoint: string; category: number; database: string; uploads: string;
     draftOnly: boolean; acf: boolean; permitted: boolean; draft: number | null;
   }>;
+  loopback?: LoopbackDependencies;
   databaseId: string;
   readyRow(key: string): Promise<ReadyRow | null>;
   producer(key: string): Promise<ProducerCheckpoint | null>;
@@ -60,14 +82,69 @@ const unavailable = async (): Promise<never> => { throw new Block('WRITES_DISABL
 const segment = encodeURIComponent;
 
 /** The existing local WordPress attestation is confined to its exact, approved loopback endpoint. */
-export async function readLoopbackWordPress(client: ClientConfig, key: string, digest: string) {
+export async function readLoopbackWordPress(client: ClientConfig, key: string, digest: string,
+  verifyBackend?: (evidence: { database: string; uploads: string }) => void) {
   check(client.wp_site_url === stagingOrigin && client.novamira_mcp_url === stagingEndpoint &&
     Number.isSafeInteger(client.default_category_id) && client.default_category_id > 1, 'WP_LOOPBACK_TARGET_MISMATCH');
   client = { ...client, request_redirect: 'error' };
   const evidence = await preflightWordPress(client);
+  verifyBackend?.(evidence);
   return { ...evidence, origin: client.wp_site_url, endpoint: client.novamira_mcp_url,
     category: client.default_category_id, draftOnly: true, acf: true, permitted: true,
     draft: await findStagingDraft(client, key, digest) };
+}
+
+async function admitLoopback(bytes: string, authority: Authority, deps: LoopbackDependencies | undefined,
+  targets: readonly ReadySetup['destination'][]) {
+  const approval = authority.loopback;
+  check(approval && deps, 'OWNER_WP_HTTPS_BINDING_DECISION_REQUIRED');
+  const { listener } = approval;
+  const now = deps.now ?? Date.now;
+  const active = () => Number.isFinite(approval.validFrom) && Number.isFinite(approval.expiresAt) &&
+    approval.validFrom <= now() && now() < approval.expiresAt;
+  check(approval.origin === stagingOrigin && approval.endpoint === stagingEndpoint &&
+    /^[a-f0-9]{40}$/.test(approval.sourceSha) && approval.sourceSha === deps.sourceSha &&
+    sha.test(approval.evidenceDigest) && listener && Number.isSafeInteger(listener.processId) &&
+    listener.processId > 0 && listener.processStart && listener.owner && listener.namespace && active() &&
+    await deps.authenticate(bytes, structuredClone(authority)) === true && active(),
+  'WP_LOOPBACK_AUTHORITY_REQUIRED');
+
+  const evidence = structuredClone(await deps.verifyIsolation(structuredClone(approval)));
+  const fresh = () => evidence && evidence.evidenceDigest === approval.evidenceDigest &&
+    evidence.origin === stagingOrigin && evidence.endpoint === stagingEndpoint &&
+    Number.isFinite(evidence.observedAt) && Number.isFinite(evidence.expiresAt) &&
+    approval.validFrom <= evidence.observedAt && evidence.observedAt <= now() &&
+    now() < evidence.expiresAt && active();
+  check(fresh() && evidence, 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
+  check(isDeepStrictEqual(evidence.listener, listener) && evidence.operatorNamespace === listener.namespace,
+    'WP_LOOPBACK_LISTENER_MISMATCH');
+
+  const isLoopback = (addresses: unknown): addresses is string[] =>
+    Array.isArray(addresses) && addresses.length > 0 &&
+    addresses.every(address => address === '127.0.0.1' || address === '::1');
+  check(isLoopback(evidence.addresses) && isLoopback(evidence.resolvedAddresses) &&
+    evidence.resolvedAddresses.every(address => evidence.addresses.includes(address)) &&
+    evidence.externallyAccessible === false, 'WP_LOOPBACK_EXPOSURE_UNSAFE');
+
+  check(evidence.stagingOnly === true && targets.every(target =>
+    evidence.database === target.databaseFingerprint && evidence.uploads === target.uploadsFingerprint),
+  'WP_LOOPBACK_BACKEND_MISMATCH');
+
+  return async (target: ReadySetup['destination'], key: string, digest: string) => {
+    check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
+    const client = await deps.client(structuredClone(target));
+    check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
+    check(client.wp_site_url === target.wpOrigin && client.novamira_mcp_url === target.wpEndpoint &&
+      client.default_category_id === target.category && client.wp_auth_header,
+    'WP_LOOPBACK_TARGET_MISMATCH');
+    const verified = await readLoopbackWordPress(client, key, digest, wordpress => {
+      check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
+      check(wordpress.database === target.databaseFingerprint && wordpress.uploads === target.uploadsFingerprint,
+        'WP_DESTINATION_MISMATCH');
+    });
+    check(fresh(), 'WP_LOOPBACK_ISOLATION_UNVERIFIED');
+    return verified;
+  };
 }
 
 function canonicalGraphPath(path: string): string | undefined {
@@ -363,6 +440,11 @@ export async function preflightStagingPair(bytes: string, input: Authority, deps
     return entries;
   });
   if (!targets) return result;
+  const localDestinations = targets.map(({ setup }) => setup.destination).filter(target => target.wpOrigin === stagingOrigin);
+  // Share the admission decision across both jobs so conflicting local targets cannot admit one credential.
+  const loopbackRead = localDestinations.length
+    ? inspect(result.issues, 'WORDPRESS', () => admitLoopback(bytes, authority, deps.loopback, localDestinations))
+    : undefined;
   result.companies = await Promise.all(targets.map(async target => {
     const { setup, manifestDigest } = target;
     const key = preparedArticleKey(setup.company, setup.job);
@@ -372,8 +454,9 @@ export async function preflightStagingPair(bytes: string, input: Authority, deps
       inspect(issues, 'GRAPH', () => verifyGraph(target, deps, download)),
       inspect(issues, 'READY', () => approvedReady(target, key, deps)),
       inspect(issues, 'WORDPRESS', async () => {
-        if (d.wpOrigin === stagingOrigin) issues.push({ guard: 'WORDPRESS', code: 'OWNER_WP_HTTPS_BINDING_DECISION_REQUIRED' });
-        const wp = await deps.wordpress(structuredClone(d), key, manifestDigest);
+        const read = d.wpOrigin === stagingOrigin ? await loopbackRead : deps.wordpress;
+        if (!read) return;
+        const wp = await read(structuredClone(d), key, manifestDigest);
         check(wp.origin === d.wpOrigin && wp.endpoint === d.wpEndpoint && wp.category === d.category &&
           wp.database === d.databaseFingerprint && wp.uploads === d.uploadsFingerprint, 'WP_DESTINATION_MISMATCH');
         check(wp.permitted === true, 'WP_READ_PERMISSION_MISSING');
@@ -397,6 +480,6 @@ export async function preflightStagingPair(bytes: string, input: Authority, deps
     if (!snapshot) issues.push({ guard: 'READY', code: 'READY_GRAPH_PREREQUISITE_UNVERIFIED' });
     return { key, producerSourceSha: setup.sourceSha, folders: snapshot?.folders ?? [], issues: issues.sort((a, b) => a.guard.localeCompare(b.guard) || a.code.localeCompare(b.code)) };
   }));
-  if (result.companies.every(company => !company.issues.length)) result.status = 'PASS';
+  if (!result.issues.length && result.companies.every(company => !company.issues.length)) result.status = 'PASS';
   return result;
 }
