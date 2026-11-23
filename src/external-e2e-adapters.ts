@@ -36,6 +36,12 @@ type Item = {
   parentReference?: { id: string; driveId: string };
 };
 
+export interface ExistingArchiveMove {
+  id: string;
+  eTag: string;
+  parentId: string;
+}
+
 export interface StagedOriginal {
   id: string;
   name: string;
@@ -267,12 +273,30 @@ export class GraphPackageStore implements LocalPackageStore {
     return source ? 'ready' as const : 'archived' as const;
   }
 
-  async move(ready: string, archive: string) {
-    if (await this.location(ready, archive) === 'archived') return;
+  async existingArchiveParentId() {
+    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], 'synthetic', false);
+    if (!parent) throw new Error('Approved archive company folder is missing');
+    return parent.id;
+  }
+
+  async guardExistingArchiveMove(ready: string, archive: string, id: string): Promise<ExistingArchiveMove> {
+    if (await this.location(ready, archive) !== 'ready') throw new Error('Prepared folder is no longer in READY');
+    const source = await this.package(ready);
+    if (source?.id !== id) throw new Error('Existing prepared folder did not verify');
+    return { id, eTag: source.eTag, parentId: await this.existingArchiveParentId() };
+  }
+
+  async move(ready: string, archive: string, expected?: ExistingArchiveMove) {
+    if (await this.location(ready, archive) === 'archived') {
+      if (expected && await this.packageId(archive) !== expected.id) throw new Error('Unexpected archived folder identity');
+      return;
+    }
     const source = await this.package(ready);
     if (!source) throw new Error('Prepared folder disappeared before move');
-    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], 'synthetic', true);
-    if (!parent || await this.child(parent.id, this.jobId, 'folder')) throw new Error('Archive destination collision');
+    if (expected && (source.id !== expected.id || source.eTag !== expected.eTag))
+      throw new Error('Prepared folder identity changed before move');
+    const parent = await this.folder(sharePoint.lanes['02-drafts-created'], 'synthetic', !expected);
+    if (!parent || expected && parent.id !== expected.parentId || await this.child(parent.id, this.jobId, 'folder')) throw new Error('Archive destination collision');
     const response = await this.send(itemPath(source.id), {
       method: 'PATCH', headers: { 'Content-Type': 'application/json', 'If-Match': source.eTag },
       body: JSON.stringify({ parentReference: { id: parent.id } }),

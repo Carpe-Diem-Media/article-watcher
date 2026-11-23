@@ -47,11 +47,11 @@ interface Manifest {
   publication: { requested: string | null; exception: string | null };
 }
 
-interface Journey {
+type ApprovedCheckpoint = { manifest: string | null; manifest_digest: string | null };
+
+interface Journey extends ApprovedCheckpoint {
   state: string;
   intake_digest: string;
-  manifest: string | null;
-  manifest_digest: string | null;
   evidence: string;
 }
 
@@ -215,7 +215,7 @@ export class LocalArticleJourney {
     }
   }
 
-  private approvedManifest(row: Journey): Manifest {
+  private approvedManifest(row: ApprovedCheckpoint): Manifest {
     if (!row.manifest || hash(row.manifest) !== row.manifest_digest) throw new Error('Unapproved manifest');
     const manifest: Manifest = JSON.parse(row.manifest);
     if (manifest.version !== 1 || manifest.company !== this.client.company_slug || manifest.job !== this.jobId ||
@@ -227,7 +227,7 @@ export class LocalArticleJourney {
     return manifest;
   }
 
-  private async readPackage(folder: string, row: Journey) {
+  private async readPackage(folder: string, row: ApprovedCheckpoint) {
     const manifest = this.approvedManifest(row);
     const serialized = decode(await this.store.read(folder, 'manifest.json'));
     if (serialized !== row.manifest) throw new Error('Unapproved manifest');
@@ -253,18 +253,22 @@ export class LocalArticleJourney {
     return { manifest, article, image };
   }
 
-  private async readReleasedPackage(folder: string, row: Journey) {
+  private async readReleasedPackage(folder: string, row: ApprovedCheckpoint) {
     const approved = await this.readPackage(folder, row);
     if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new Error('Missing approved Ready marker');
     return approved;
   }
 
-  async verifyArchivedPackage() {
-    const row = await this.row();
-    if (await this.store.location(this.ready, this.archive) !== 'archived')
-      throw new Error('Prepared package archive not confirmed');
-    const approved = await this.readReleasedPackage(this.archive, row);
+  async verifyReleasedPackage(expected: 'ready' | 'archived', checkpoint?: ApprovedCheckpoint) {
+    const row = checkpoint ?? await this.row();
+    if (await this.store.location(this.ready, this.archive) !== expected)
+      throw new Error(expected === 'archived' ? 'Prepared package archive not confirmed' : 'Prepared package READY location not confirmed');
+    const approved = await this.readReleasedPackage(expected === 'ready' ? this.ready : this.archive, row);
     return { ...approved, digest: row.manifest_digest! };
+  }
+
+  async verifyArchivedPackage() {
+    return this.verifyReleasedPackage('archived');
   }
 
   async ingest() {
