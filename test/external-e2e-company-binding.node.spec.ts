@@ -39,6 +39,13 @@ it('keeps the synthetic package path as the default', async () => {
     `/v1.0/drives/${encodeURIComponent(sharePoint.drive)}/items/${sharePoint.lanes['01-ready-for-wp']}:/synthetic`);
 });
 
+it.each(['e2e-20261123-company-1', 'e2e-20261123-company-2'])(
+  'rejects reserved job %s without an explicit company before I/O', jobId => {
+    const request = vi.fn();
+    expect(() => new GraphPackageStore(jobId, 'fixture-token', request)).toThrow();
+    expect(request).not.toHaveBeenCalled();
+  });
+
 it.each([
   ['company-1', 'e2e-20261123-company-2'],
   ['company-2', 'e2e-20261123-company-1'],

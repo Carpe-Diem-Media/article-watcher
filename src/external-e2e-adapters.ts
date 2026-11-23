@@ -67,6 +67,8 @@ export class GraphPackageStore implements LocalPackageStore {
       companySlug?: 'company-1' | 'company-2';
     } = {}) {
     if (!/^e2e-[a-z0-9-]{3,60}$/.test(jobId)) throw new Error('Invalid synthetic job name');
+    if ((jobId === 'e2e-20261123-company-1' || jobId === 'e2e-20261123-company-2') &&
+        options.companySlug === undefined) throw new Error('Reserved pilot job requires an explicit company binding');
     if (options.companySlug !== undefined) {
       const expectedJob = options.companySlug === 'company-1' ? 'e2e-20261123-company-1' :
         options.companySlug === 'company-2' ? 'e2e-20261123-company-2' : undefined;
