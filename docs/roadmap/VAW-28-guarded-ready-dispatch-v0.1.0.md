@@ -1,0 +1,9 @@
+# Guarded READY dispatch
+
+`dispatchReadyPair` is an injected, source-only entry point. The authority checker authenticates the exact nonsecret approval bytes, attempt, operator and editor grants, scanner exclusion, permissions and current destination fingerprints. A bound provider must authenticate the approved targets and provide complete listings, conditional folder moves and exact WordPress and Teams read-back. The test providers implement these contracts with fixture identities. Live adapters and a supervised attempt require separate approval.
+
+Both companies pass read-only checks before either enters the importer. The checks tie the trusted producer journal to the original D1 approval, exact package, original files, editorial decision and current destination. Each provider write checks the package and attempt again. The importer omits a requested date that has passed since the editor approved the package.
+
+The atomic `dispatch:claimed` event admits one attempt per scoped job in the isolated pilot D1. The event records the immutable approval digest and attempt. A duplicate or expired worker lease never changes the claim. The importer continues to record draft, media, promotion, notification and archive checkpoints in the existing tables. Terminal replay verifies the archived folder, draft and Teams card and returns the existing result.
+
+Any interruption after admission holds the claim, including an interruption before the importer inserts its first row. Draft, media and archive calls with uncertain outcomes are held. The importer records uncertain Teams delivery as `notification_unknown` whenever it can checkpoint the failure. An interrupted `sending` checkpoint is also a hold. The dispatcher has no automatic replay or takeover path for these cases. Recovery needs independent evidence for the exact prior attempt and separately approved reconciliation. Gate B stays closed.
