@@ -4,6 +4,7 @@ import { sharePoint, sha256, stagingOrigin, stagingEndpoint } from '../src/exter
 import { parseAdvertorial } from '../src/article-content';
 import { dispatchReadyPair } from '../src/ready-dispatch';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -625,7 +626,8 @@ async function preflightFixture(loopback = false) {
       site: sharePoint.site, drive: sharePoint.drive, channel: '19:' + setup.company + '@thread.tacv2',
       databaseFingerprint: sha256(setup.company + '-db'),
       uploadsFingerprint: sha256(setup.company + '-uploads'), category: 42 + i,
-      ...(loopback ? { wpOrigin: stagingOrigin, wpEndpoint: stagingEndpoint } : {}),
+      ...(loopback ? { wpOrigin: stagingOrigin, wpEndpoint: stagingEndpoint,
+        databaseFingerprint: sha256('pilot-db'), uploadsFingerprint: sha256('pilot-uploads') } : {}),
     });
     const journal = await run();
     const parents = {
@@ -699,7 +701,7 @@ async function preflightFixture(loopback = false) {
     return new Response(payloads.get(decodeURIComponent(url.pathname.slice(1))));
   });
   const run = () => preflightStagingPair(approval, authority, deps, download);
-  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination };
+  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination, approval };
 }
 
 it('preflights two company lanes with identical names, complete pagination and zero writes', async () => {
@@ -757,7 +759,7 @@ it.each([
 
 it('requires owner authority before any provider reads and blocks the exact loopback mismatch', async () => {
   const f = await preflightFixture(true);
-  expect((await f.run()).companies[0].issues).toContainEqual({
+  expect((await f.run()).issues).toContainEqual({
     guard: 'WORDPRESS', code: 'OWNER_WP_HTTPS_BINDING_DECISION_REQUIRED',
   });
   f.request.mockClear();
@@ -813,4 +815,208 @@ it.each([
   for (const company of result.companies)
     expect(company.issues).toContainEqual(expect.objectContaining({ guard: 'TEAMS', code: 'GRAPH_PAGINATION_INCOMPLETE' }));
   expect(f.paths.some(path => path.endsWith(teamsContinuationToken))).toBe(false);
+});
+
+
+async function loopbackFixture() {
+  const f = await preflightFixture(true);
+  const now = Date.now();
+  const sourceSha = 'a'.repeat(40);
+  const binding = { processId: 123, processStart: 'fixture-start', owner: 'staging-owner', namespace: 'staging-net' };
+  const exception = {
+    origin: stagingOrigin, endpoint: stagingEndpoint, sourceSha, evidenceDigest: sha256('fixture isolation record'),
+    validFrom: now - 3_600_000, expiresAt: now + 60_000, listener: binding,
+  };
+  const authority = { ...f.authority, loopback: exception };
+  const evidence = {
+    evidenceDigest: exception.evidenceDigest, origin: stagingOrigin, endpoint: stagingEndpoint,
+    observedAt: now - 50, expiresAt: now + 60_000, operatorNamespace: binding.namespace,
+    sockets: ['127.0.0.1', '::1'].map(address => ({ address, port: 10059, ...binding })),
+    resolvedAddresses: ['127.0.0.1', '::1'],
+    externallyAccessible: false, stagingOnly: true,
+    database: sha256('pilot-db'), uploads: sha256('pilot-uploads'),
+  };
+  const client = vi.fn(async (target: ReadySetup['destination']) => ({
+    company_slug: '', company_name: '', wp_site_url: target.wpOrigin, novamira_mcp_url: target.wpEndpoint,
+    default_category_id: target.category, wp_auth_header: 'fixture-only', request_redirect: 'follow' as const,
+  }));
+  const signedAuthority = structuredClone(authority);
+  const authenticate = vi.fn(async (bytes: string, input: Parameters<typeof preflightStagingPair>[1]) =>
+    bytes === f.approval && isDeepStrictEqual(input, signedAuthority));
+  const verifyIsolation = vi.fn(async (): Promise<typeof evidence | null> => evidence);
+  const deps = { ...f.deps, loopback: { sourceSha, authenticate, verifyIsolation, client } };
+  const response = { state: true, database: evidence.database, uploads: evidence.uploads };
+  const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+    expect(url).toBe(stagingEndpoint);
+    expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+    const rpc = JSON.parse(String(init?.body));
+    if (rpc.method === 'initialize') return Response.json({});
+    const php: string = rpc.params.arguments.parameters.code;
+    expect(rpc.params.arguments.ability_name).toBe('novamira/execute-php');
+    expect(php).not.toMatch(/wp_insert_post|update_field|wp_update_post/);
+    return Response.json({ result: { structuredContent: { data: {
+      return_value: php.includes('get_posts(') ? { matches: [] } : response,
+    } } } });
+  });
+  return { ...f, authority, deps, evidence, response, fetch, client, now,
+    run: () => preflightStagingPair(f.approval, authority, deps, f.download) };
+}
+
+it('admits only the authenticated and independently attested loopback pair', async () => {
+  const f = await loopbackFixture();
+  const events = () => f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all();
+  const before = await events();
+  vi.stubGlobal('fetch', f.fetch);
+  try {
+    expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+    expect(await events()).toEqual(before);
+    expect(f.deps.loopback.authenticate).toHaveBeenCalledWith(f.approval, f.authority);
+    expect(f.deps.loopback.verifyIsolation).toHaveBeenCalledTimes(1);
+    expect(f.client).toHaveBeenCalledTimes(2);
+    expect(f.fetch).toHaveBeenCalledTimes(8);
+    expect(await f.db.prepare('SELECT count(*) AS count FROM article_jobs').first('count')).toBe(0);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it.each([
+  ['owner', 'WP_LOOPBACK_AUTHORITY_REQUIRED'], ['signature', 'WP_LOOPBACK_AUTHORITY_REQUIRED'],
+  ['source', 'WP_LOOPBACK_AUTHORITY_REQUIRED'], ['expired owner', 'WP_LOOPBACK_AUTHORITY_REQUIRED'],
+  ['absent', 'WP_LOOPBACK_ISOLATION_UNVERIFIED'],
+  ['stale', 'WP_LOOPBACK_ISOLATION_UNVERIFIED'], ['digest', 'WP_LOOPBACK_ISOLATION_UNVERIFIED'],
+  ['process', 'WP_LOOPBACK_LISTENER_MISMATCH'], ['owner-change', 'WP_LOOPBACK_LISTENER_MISMATCH'],
+  ['namespace', 'WP_LOOPBACK_LISTENER_MISMATCH'], ['wildcard', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['dns', 'WP_LOOPBACK_EXPOSURE_UNSAFE'], ['external', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['production', 'WP_LOOPBACK_BACKEND_MISMATCH'], ['database', 'WP_LOOPBACK_BACKEND_MISMATCH'],
+  ['uploads', 'WP_LOOPBACK_BACKEND_MISMATCH'],
+] as const)('blocks loopback %s before obtaining WordPress credentials', async (fault, code) => {
+  const f = await loopbackFixture();
+  if (fault === 'owner') f.deps.loopback.authenticate.mockResolvedValue(false);
+  if (fault === 'signature') f.authority.operator = 'other-operator';
+  if (fault === 'source') f.deps.loopback.sourceSha = 'b'.repeat(40);
+  if (fault === 'expired owner') f.authority.loopback.expiresAt = f.now;
+  if (fault === 'absent') f.deps.loopback.verifyIsolation.mockResolvedValue(null);
+  if (fault === 'stale') f.evidence.expiresAt = f.now;
+  if (fault === 'digest') f.evidence.evidenceDigest = sha256('different record');
+  if (fault === 'process') f.evidence.sockets[0].processId++;
+  if (fault === 'owner-change') f.evidence.sockets[0].owner = 'other-owner';
+  if (fault === 'namespace') f.evidence.operatorNamespace = 'other-namespace';
+  if (fault === 'wildcard') f.evidence.sockets[0].address = '0.0.0.0';
+  if (fault === 'dns') f.evidence.resolvedAddresses = ['127.0.0.1', '192.0.2.1'];
+  if (fault === 'external') f.evidence.externallyAccessible = true;
+  if (fault === 'production') f.evidence.stagingOnly = false;
+  if (fault === 'database') f.evidence.database = sha256('wrong database');
+  if (fault === 'uploads') f.evidence.uploads = sha256('wrong uploads');
+  const result = await f.run();
+  expect(result.status).toBe('BLOCKED');
+  expect(result.issues).toContainEqual(expect.objectContaining({ code }));
+  expect(f.client).not.toHaveBeenCalled();
+});
+
+it('rejects a WordPress redirect without following it', async () => {
+  const f = await loopbackFixture();
+  f.fetch.mockImplementation(async (url, init) => {
+    expect(url).toBe(stagingEndpoint);
+    expect(init?.redirect).toBe('error');
+    return new Response(null, { status: 302, headers: { location: 'https://production.test' } });
+  });
+  vi.stubGlobal('fetch', f.fetch);
+  try {
+    expect(await f.run()).toMatchObject({ status: 'BLOCKED' });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+
+it.each([
+  ['http://127.0.0.1:10059', '/wp-json/mcp/novamira'],
+  ['http://localhost:10060', '/wp-json/mcp/novamira'],
+  ['http://localhost:10059', '/wp-json/mcp/other'],
+  ['http://production.test', '/wp-json/mcp/novamira'],
+])('rejects unapproved HTTP WordPress binding %s%s before any provider calls', async (origin, path) => {
+  const f = await loopbackFixture();
+  const targets = JSON.parse(f.approval);
+  targets[0].setup.destination.wpOrigin = origin;
+  targets[0].setup.destination.wpEndpoint = origin + path;
+  const bytes = JSON.stringify(targets);
+  expect(await preflightStagingPair(bytes, { ...f.authority, digest: sha256(bytes) }, f.deps, f.download))
+    .toMatchObject({ status: 'BLOCKED', issues: [{ code: 'WP_HTTPS_REQUIRED' }] });
+  expect(f.client).not.toHaveBeenCalled();
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it.each(['category', 'ACF', 'database', 'uploads'] as const)(
+  'blocks loopback when fixed WordPress read-back rejects %s', async fault => {
+    const f = await loopbackFixture();
+    if (fault === 'category' || fault === 'ACF') f.response.state = false;
+    if (fault === 'database') f.response.database = sha256('unapproved database');
+    if (fault === 'uploads') f.response.uploads = sha256('unapproved uploads');
+    vi.stubGlobal('fetch', f.fetch);
+    try {
+      expect(await f.run()).toMatchObject({ status: 'BLOCKED' });
+      expect(f.fetch).toHaveBeenCalledTimes(4); // No scoped draft lookup on an unverified backend.
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+
+it('blocks both loopback credentials when the approved targets disagree on staging identity', async () => {
+  const f = await loopbackFixture();
+  const targets = JSON.parse(f.approval);
+  targets[1].setup.destination.uploadsFingerprint = sha256('other uploads');
+  const bytes = JSON.stringify(targets);
+  f.deps.verifyAuthority = async () => true;
+  f.deps.loopback.authenticate.mockResolvedValue(true);
+  expect(await preflightStagingPair(bytes, { ...f.authority, digest: sha256(bytes) }, f.deps, f.download))
+    .toMatchObject({ status: 'BLOCKED', issues: [{ code: 'WP_LOOPBACK_BACKEND_MISMATCH' }] });
+  expect(f.client).not.toHaveBeenCalled();
+});
+
+it('rejects a loopback credential configuration with the wrong category before making a request', async () => {
+  const f = await loopbackFixture();
+  f.client.mockImplementation(async target => ({
+    company_slug: '', company_name: '', wp_site_url: target.wpOrigin, novamira_mcp_url: target.wpEndpoint,
+    default_category_id: 99, wp_auth_header: 'fixture-only', request_redirect: 'follow',
+  }));
+  vi.stubGlobal('fetch', f.fetch);
+  try {
+    expect(await f.run()).toMatchObject({ status: 'BLOCKED', companies: [
+      { issues: [{ code: 'WP_LOOPBACK_TARGET_MISMATCH' }] },
+      { issues: [{ code: 'WP_LOOPBACK_TARGET_MISMATCH' }] },
+    ] });
+    expect(f.fetch).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('keeps the dispatch HTTPS guard for the exact loopback preflight endpoint', async () => {
+  const f = await dispatchFixture();
+  const entries = JSON.parse(f.approval);
+  entries[0].setup.destination.wpOrigin = stagingOrigin;
+  entries[0].setup.destination.wpEndpoint = stagingEndpoint;
+  const bytes = JSON.stringify(entries);
+  await expect(dispatchReadyPair(bytes, { ...f.authorization, approvalDigest: sha256(bytes) }, f.deps))
+    .rejects.toThrow('Incomplete or invalid destination binding');
+  for (const provider of f.providers) {
+    for (const operation of [...Object.values(provider.writes), provider.move]) expect(operation).not.toHaveBeenCalled();
+  }
+});
+
+
+it.each([
+  ['split IPv4/IPv6 processes', 'WP_LOOPBACK_LISTENER_MISMATCH'],
+  ['wrong IPv6 socket port', 'WP_LOOPBACK_LISTENER_MISMATCH'],
+  ['missing IPv6 socket evidence', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['duplicate socket evidence', 'WP_LOOPBACK_EXPOSURE_UNSAFE'],
+  ['old observation under active approval', 'WP_LOOPBACK_ISOLATION_UNVERIFIED'],
+] as const)('rejects %s before requesting credentials', async (fault, code) => {
+  const f = await loopbackFixture();
+  if (fault === 'split IPv4/IPv6 processes') f.evidence.sockets[1].processId++;
+  if (fault === 'wrong IPv6 socket port') f.evidence.sockets[1].port++;
+  if (fault === 'missing IPv6 socket evidence') f.evidence.sockets.pop();
+  if (fault === 'duplicate socket evidence') f.evidence.sockets.push(f.evidence.sockets[0]);
+  if (fault === 'old observation under active approval') f.evidence.observedAt = f.now - 60_000;
+  vi.stubGlobal('fetch', f.fetch);
+  try {
+    expect(await f.run()).toMatchObject({ status: 'BLOCKED', issues: [{ code }] });
+    expect(f.client).not.toHaveBeenCalled();
+    expect(f.fetch).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
 });
