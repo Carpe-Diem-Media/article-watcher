@@ -21,27 +21,29 @@ async function database() {
   return database.db;
 }
 
-function fixture(company: string, db: D1Database, plannedPublishAt?: string) {
+function fixture(company: string, db: D1Database, plannedPublishAt?: string, waiver?: string) {
   const job = 'same-job';
   const raw = { id: company + '-raw', parent: company + '-raw-parent' };
   const ready = { id: company + '-ready', parent: company + '-ready-parent' };
+  const promotionLines = waiver ? ctaLines.map(line => line === 'CTA beeld: featured' ? 'CTA beeld: none' : line) : ctaLines;
   const rawArticle = new TextEncoder().encode([
     '1 - Opskrif', 'Workshop news', '2 - Samevatting van artikel', 'Meet the team.',
-    '3 - Subopskrif 1', 'Details', 'Product A costs R99.', '4 - Oproep tot aksie', ...ctaLines,
+    '3 - Subopskrif 1', 'Details', 'Product A costs R99.', '4 - Oproep tot aksie', ...promotionLines,
   ].join('\n'));
   const article = { id: company + '-article', name: 'Original article.txt', bytes: rawArticle };
   const image = { id: company + '-image', name: 'Original image.png', bytes: rawImage };
-  const featured = { sourceId: image.id };
-  const originals = [article, image].map(file => ({
+  const featured = waiver ? { waiver } : { sourceId: image.id };
+  const media = waiver ? [] : [image];
+  const originals = [article, ...media].map(file => ({
     id: file.id, name: file.name, parent: raw.id, etag: 'revision-one',
     size: file.bytes.length, sha256: createHash('sha256').update(file.bytes).digest('hex'),
   }));
   const setup: ReadySetup = {
     decision: 'setup-' + company, sourceSha: 'a'.repeat(40), operator: 'operator',
     databaseId: 'isolated-test', company, job, raw, ready, originals, featured,
-    plannedPublishAt, language: 'en', inputs: { cta: { authority: 'fixture', lines: ctaLines } },
+    plannedPublishAt, language: 'en', inputs: { cta: { authority: 'fixture', lines: promotionLines } },
     editorialRevision: canonicalEditorialRevision({ companyId: company, jobId: job, article,
-      media: [image], featured, plannedPublishAt }),
+      media, featured, plannedPublishAt }),
     evaluatedAt: Date.parse('2026-11-23T00:00:00Z'), editor: 'editor',
     destination: { tenant: 'tenant', site: 'site', drive: 'drive', archiveParent: company + '-archive',
       wpOrigin: 'https://' + company + '.test', wpEndpoint: 'https://' + company + '.test/mcp',
@@ -301,11 +303,34 @@ it('rejects approval for altered report bytes before staging', async () => {
   expect(f.write).not.toHaveBeenCalled();
 });
 
-async function dispatchFixture() {
+async function dispatchFixture(waiver?: string, conflictingCta = false) {
   const db = await database();
-  const companies = [fixture('company-a', db), fixture('company-b', db, '2026-11-24T00:00:00Z')];
+  const companies = [fixture('company-a', db, undefined, waiver), fixture('company-b', db, '2026-11-24T00:00:00Z')];
   const journals = await Promise.all(companies.map(company => company.run()));
   const digest = (data: string) => createHash('sha256').update(data).digest('hex');
+  if (conflictingCta) {
+    // Keep all approval digests consistent so this fixture reaches the semantic CTA guard.
+    const { setup, files } = companies[0];
+    const journal = journals[0];
+    const articleName = setup.job + '.txt';
+    const article = new TextDecoder().decode(files.get(articleName)).replace('CTA beeld: none', 'CTA beeld: featured');
+    const manifest = JSON.parse(journal.manifest);
+    const row = await db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?').bind(journal.key).first();
+    manifest.article.sha256 = digest(article);
+    journal.decision.binding.candidateHash = manifest.article.sha256;
+    manifest.approval.binding = journal.decision.binding;
+    journal.manifest = JSON.stringify(manifest);
+    journal.manifestDigest = digest(journal.manifest);
+    const evidence = JSON.stringify({ decision: journal.decision, manifestDigest: journal.manifestDigest });
+    journal.rowDigest = digest(JSON.stringify({ ...row, manifest: journal.manifest,
+      manifest_digest: journal.manifestDigest, evidence }));
+    await db.prepare('UPDATE local_article_journeys SET manifest = ?, manifest_digest = ?, evidence = ? WHERE job_key = ?')
+      .bind(journal.manifest, journal.manifestDigest, evidence, journal.key).run();
+    const encode = new TextEncoder();
+    files.set(articleName, encode.encode(article));
+    files.set('manifest.json', encode.encode(journal.manifest));
+    files.set('READY', encode.encode(journal.manifestDigest));
+  }
   const entries = companies.map(({ setup, files }, i) => {
     const article = new TextDecoder().decode(files.get(setup.job + '.txt'));
     const promo = parseAdvertorial(article).promotion;
@@ -318,14 +343,18 @@ async function dispatchFixture() {
     };
   });
   type Deps = Parameters<typeof dispatchReadyPair>[2];
+  const acf = new Map<string, Array<{ heading: string; body: string; url: string; buttonLabel: string;
+    closingText: string; imageId: number; active: boolean; placement: string }>>();
+  const cards: Array<{ team: string; channel: string; key: string; editUrl: string; mediaMessage: string }> = [];
   const providers = companies.map(({ setup, files, deps, metadata }, i): Awaited<ReturnType<Deps['bind']>> => {
     const folder = { ...setup.ready, name: setup.job, etag: 'ready-revision' };
     const expectedPost = 100 + i;
-    const expectedImage = 200 + i;
+    const hasImage = 'sourceId' in setup.featured;
+    const expectedImage = hasImage ? 200 + i : null;
+    const postKey = setup.destination.wpOrigin + '/' + expectedPost;
+    const editUrl = setup.destination.wpOrigin + '/wp-admin/post.php?post=' + expectedPost + '&action=edit';
     let attached = false;
     let created = false;
-    let notified = false;
-    let ctaWritten = false;
     return {
       folder: async id => id === setup.raw.id ? { ...setup.raw, name: setup.job, etag: 'raw' } : { ...folder },
       folders: async parent => parent === folder.parent ? [{ ...folder }] : [],
@@ -343,7 +372,13 @@ async function dispatchFixture() {
       wordpress: {
         findDraft: async () => created ? expectedPost : null,
         verifyDraft: async job => {
-          expect(created && attached && ctaWritten).toBe(true);
+          expect(created).toBe(true);
+          expect(attached).toBe(hasImage);
+          expect(acf.get(postKey)).toEqual([{
+            heading: 'Shop', body: 'See the range.', url: 'https://example.com/range',
+            buttonLabel: 'Browse', closingText: 'Visit the shop.', imageId: expectedImage ?? 0,
+            active: true, placement: 'auto',
+          }]);
           expect(job).toMatchObject({ file_id: journals[i].key, client_slug: setup.company,
             wp_post_id: expectedPost, wp_attachment_id: expectedImage, promo_status: 'written' });
         },
@@ -363,22 +398,31 @@ async function dispatchFixture() {
           expect([client.company_slug, post, key, hash, name, bytes]).toEqual([setup.company, expectedPost,
             journals[i].key + ':featured', journals[i].manifestDigest, setup.job + '.featured.png', rawImage]);
           attached = true;
-          return expectedImage;
+          return 200 + i;
         }),
         writePromotion: vi.fn(async (client, post, key, hash, promo, image) => {
           expect([client.company_slug, post, key, hash, image]).toEqual([setup.company, expectedPost,
             journals[i].key, journals[i].manifestDigest, expectedImage]);
           expect(digest(JSON.stringify([promo.heading, promo.body, promo.url, promo.buttonLabel,
             promo.image, promo.closingText]))).toBe(entries[i].ctaDigest);
-          ctaWritten = true;
+          const rows = acf.get(client.wp_site_url + '/' + post) ?? [];
+          const { heading, body, url, buttonLabel, closingText } = promo;
+          rows.push({ heading, body, url, buttonLabel, closingText,
+            imageId: promo.image === 'featured' ? image ?? 0 : 0, active: true, placement: 'auto' });
+          acf.set(client.wp_site_url + '/' + post, rows);
         }),
-        notify: vi.fn(async (_env, client, _name, post) => {
+        notify: vi.fn(async (_env, client, _name, post, _article, mediaMessage) => {
           expect([client.company_slug, post]).toEqual([setup.company, expectedPost]);
-          notified = true;
+          cards.push({ team: setup.destination.team, channel: setup.destination.channel, key: journals[i].key,
+            editUrl: client.wp_site_url + '/wp-admin/post.php?post=' + post + '&action=edit', mediaMessage });
         }),
       },
       verifyNotification: async (key, post) => {
-        expect([key, post, notified]).toEqual([journals[i].key, expectedPost, true]);
+        expect(post).toBe(expectedPost);
+        const delivered = cards.filter(card => card.key === key || card.editUrl === editUrl);
+        expect(delivered).toEqual([expect.objectContaining({
+          key: journals[i].key, editUrl, team: setup.destination.team, channel: setup.destination.channel,
+        })]);
       },
     };
   });
@@ -397,7 +441,7 @@ async function dispatchFixture() {
     producer: async key => journals.find(journal => journal.key === key) ?? null,
     bind: async entry => providers[entries.findIndex(item => item.setup.company === entry.setup.company)],
   };
-  return { companies, deps, db, providers, approval, authorization, run: () => dispatchReadyPair(approval, authorization, deps) };
+  return { companies, deps, db, providers, approval, authorization, acf, cards, run: () => dispatchReadyPair(approval, authorization, deps) };
 }
 
 it('dispatches identical local filenames concurrently and verifies terminal replay', async () => {
@@ -406,7 +450,11 @@ it('dispatches identical local filenames concurrently and verifies terminal repl
   expect(result).toMatchObject([{ value: { outcome: 'archived' } }, { value: { outcome: 'archived' } }]);
   const rows = await f.db.prepare('SELECT state FROM local_article_journeys ORDER BY job_key').all();
   expect(rows.results).toEqual([{ state: 'awaiting_editor' }, { state: 'awaiting_editor' }]);
+  expect(f.acf.size).toBe(2);
+  expect(f.cards).toHaveLength(2);
+  const persisted = structuredClone({ acf: f.acf, cards: f.cards });
   expect(await f.run()).toEqual(result);
+  expect({ acf: f.acf, cards: f.cards }).toEqual(persisted);
   for (const provider of f.providers) {
     for (const write of [...Object.values(provider.writes), provider.move]) expect(write).toHaveBeenCalledTimes(1);
   }
@@ -522,4 +570,27 @@ it('holds a company when RAW drifts after draft creation and lets the other fini
   expect(results[1]).toMatchObject({ value: { outcome: 'archived' } });
   for (const write of [provider.writes.attachImage, provider.writes.writePromotion, provider.writes.notify, provider.move])
     expect(write).not.toHaveBeenCalled();
+});
+
+it('records the approved image waiver in the Teams handoff and persists an image-free CTA', async () => {
+  const f = await dispatchFixture('Editor approved text-only handoff');
+  const result = await f.run();
+  expect(result[0]).toMatchObject({ value: { outcome: 'archived', job: {
+    media_status: 'missing', wp_attachment_id: null,
+  } } });
+  expect(f.providers[0].writes.attachImage).not.toHaveBeenCalled();
+  expect(f.acf.get('https://company-a.test/100')).toEqual([expect.objectContaining({ imageId: 0 })]);
+  expect(f.cards.find(card => card.key === f.authorization.keys[0])?.mediaMessage)
+    .toBe('Featured image waived by editorial approval');
+  const persisted = structuredClone({ acf: f.acf, cards: f.cards });
+  expect(await f.run()).toEqual(result);
+  expect({ acf: f.acf, cards: f.cards }).toEqual(persisted);
+});
+
+it('blocks both companies when an image waiver conflicts with a featured-image CTA', async () => {
+  const f = await dispatchFixture('Editor approved text-only handoff', true);
+  await expect(f.run()).rejects.toThrow('Invalid approved CTA');
+  for (const provider of f.providers) {
+    for (const write of [...Object.values(provider.writes), provider.move]) expect(write).not.toHaveBeenCalled();
+  }
 });

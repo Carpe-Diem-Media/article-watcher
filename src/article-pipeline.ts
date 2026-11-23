@@ -224,6 +224,7 @@ export interface PreparedImport {
   digest: string;
   article: { name: string; text: string };
   image?: { name: string; bytes: Uint8Array };
+  featuredImageWaived?: boolean;
   readyFolder: string;
   archiveFolder: string;
   requestedDate: string | null;
@@ -393,7 +394,8 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
     if (!env.TEAMS_WEBHOOK_URL) throw new Error('Teams webhook is not configured');
     await checkpoint({ notification_status: 'sending', status: 'notification_sending' });
     const mediaMessage = job.media_status === 'missing'
-      ? 'Featured image missing — editor must add before publication'
+      ? (prepared?.featuredImageWaived ? 'Featured image waived by editorial approval'
+        : 'Featured image missing — editor must add before publication')
       : job.media_status === 'needs_attention'
         ? 'Featured image failed — editor intervention required; source not archived'
         : 'Featured image attached to draft';

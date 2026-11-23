@@ -302,6 +302,7 @@ export class LocalArticleJourney {
     const { manifest, article, image } = await this.readReleasedPackage(folder, row);
     const job = await importPreparedArticle(this.env, this.client, {
       key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
+      featuredImageWaived: 'waiver' in manifest.featured && Boolean(manifest.featured.waiver.trim()),
       requestedDate: manifest.publication.exception || (options &&
         evaluatePublication(manifest.publication.requested ?? undefined, options.now()).exception)
         ? null : manifest.publication.requested,
