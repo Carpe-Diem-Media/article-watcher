@@ -70,6 +70,17 @@ export async function readLoopbackWordPress(client: ClientConfig, key: string, d
     draft: await findStagingDraft(client, key, digest) };
 }
 
+function canonicalGraphPath(path: string): string | undefined {
+  try {
+    const segments = path.slice(1).split('/').map(segment => decodeURIComponent(segment));
+    if (segments.some(segment => !segment || segment === '.' || segment === '..' ||
+      /[\\/%\x00-\x20\x7f]/.test(segment))) return undefined;
+    return '/' + segments.map(encodeURIComponent).join('/');
+  } catch {
+    return undefined;
+  }
+}
+
 class GraphRead {
   constructor(private readonly request: typeof fetch) {}
 
@@ -87,15 +98,23 @@ class GraphRead {
 
   async list<T extends { id: string }>(path: string): Promise<T[]> {
     let next: string | undefined = graphOrigin + path;
+    const collection = canonicalGraphPath(path);
+    check(collection, 'GRAPH_PAGINATION_INCOMPLETE');
     const visited = new Set<string>();
     const items = new Map<string, T>();
     while (next) {
       let url: URL;
       try { url = new URL(next); } catch { throw new Block('GRAPH_PAGINATION_INCOMPLETE'); }
-      check(url.origin === graphOrigin && url.pathname === path && !url.username && !url.password &&
-        !url.hash && visited.size < maxPages && !visited.has(url.href), 'GRAPH_PAGINATION_INCOMPLETE');
-      visited.add(url.href);
-      const response = await this.get(url.href);
+      // Inspect the raw path because URL parsing removes dot segments before exposing pathname.
+      const queryIndex = next.indexOf('?');
+      const rawPath = next.slice(graphOrigin.length, queryIndex < 0 ? undefined : queryIndex);
+      const pageKey = collection + url.search;
+      check(url.origin === graphOrigin && next.startsWith(graphOrigin + '/') &&
+        !next.includes('#') && !/[\x00-\x20\x7f]/.test(next) &&
+        canonicalGraphPath(rawPath) === collection &&
+        visited.size < maxPages && !visited.has(pageKey), 'GRAPH_PAGINATION_INCOMPLETE');
+      visited.add(pageKey);
+      const response = await this.get(next);
       if (!response.ok) throw new Block('GRAPH_PAGE_UNAVAILABLE', response.status);
       const page = await response.json() as { value: T[]; '@odata.nextLink'?: string };
       check(Array.isArray(page.value) && page.value.length <= 500, 'GRAPH_PAGINATION_INCOMPLETE');

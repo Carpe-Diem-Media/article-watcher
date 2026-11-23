@@ -622,7 +622,8 @@ async function preflightFixture(loopback = false) {
   for (const [lane, id] of Object.entries(sharePoint.lanes)) folder(id, lane, sharePoint.root);
   const entries = await Promise.all(companies.map(async ({ setup, run, files, deps }, i) => {
     Object.assign(setup.destination, {
-      site: sharePoint.site, drive: sharePoint.drive, databaseFingerprint: sha256(setup.company + '-db'),
+      site: sharePoint.site, drive: sharePoint.drive, channel: '19:' + setup.company + '@thread.tacv2',
+      databaseFingerprint: sha256(setup.company + '-db'),
       uploadsFingerprint: sha256(setup.company + '-uploads'), category: 42 + i,
       ...(loopback ? { wpOrigin: stagingOrigin, wpEndpoint: stagingEndpoint } : {}),
     });
@@ -643,6 +644,7 @@ async function preflightFixture(loopback = false) {
       ctaDigest: sha256(JSON.stringify(['Shop', 'See the range.', 'https://example.com/range', 'Browse', 'featured', 'Visit the shop.'])),
       downloadOrigins: ['https://approved-download.test'] } };
   }));
+  const teamsPagination = { next: null as ((path: string) => string) | null };
   const faults = { page: false, download: false, redirect: false, teams: false, denied: false, messages: false };
   const request: typeof fetch = vi.fn(async (input, init) => {
     expect(init?.method).toBe('GET');
@@ -652,6 +654,12 @@ async function preflightFixture(loopback = false) {
     if (faults.denied) return new Response(null, { status: 403 });
     const parts = url.pathname.split('/').map(decodeURIComponent);
     if (parts[2] === 'sites') return Response.json({ id: sharePoint.drive });
+    if (parts[2] === 'teams' && parts.at(-1) === 'messages' && teamsPagination.next) {
+      const message = { id: url.search ? 'second-card' : 'first-card',
+        channelIdentity: { teamId: parts[3], channelId: parts[5] } };
+      return Response.json(url.search ? { value: [message] } : { value: [message],
+        '@odata.nextLink': teamsPagination.next(url.pathname) });
+    }
     if (parts[2] === 'teams')
       return Response.json(parts.at(-1) === 'messages'
         ? { value: faults.messages ? [{ id: 'card', channelIdentity: { teamId: 'other-team', channelId: parts[5] } }] : [] }
@@ -691,7 +699,7 @@ async function preflightFixture(loopback = false) {
     return new Response(payloads.get(decodeURIComponent(url.pathname.slice(1))));
   });
   const run = () => preflightStagingPair(approval, authority, deps, download);
-  return { db, run, items, payloads, paths, faults, request, deps, authority, download };
+  return { db, run, items, payloads, paths, faults, request, deps, authority, download, teamsPagination };
 }
 
 it('preflights two company lanes with identical names, complete pagination and zero writes', async () => {
@@ -773,4 +781,36 @@ it('returns a machine-readable CLI block without implicit staging configuration'
   expect(cli.stderr).toBe('');
   expect(JSON.parse(cli.stdout)).toMatchObject({ status: 'BLOCKED', writes: 'WRITES_DISABLED',
     issues: [{ code: 'OPERATOR_APPROVAL_OR_READ_ADAPTER_UNAVAILABLE' }] });
+});
+
+
+const teamsContinuationToken = '?$skiptoken=%5b%22page%2b2%22%5d';
+
+it('accepts Graph Teams continuation links with the literal channel ID and preserves the token', async () => {
+  const f = await preflightFixture();
+  f.teamsPagination.next = path => 'https://graph.microsoft.com' + decodeURIComponent(path) + teamsContinuationToken;
+  expect(await f.run()).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+  expect(f.paths.filter(path => path.endsWith('/messages' + teamsContinuationToken)).sort()).toEqual([
+    '/v1.0/teams/team/channels/19:company-a@thread.tacv2/messages' + teamsContinuationToken,
+    '/v1.0/teams/team/channels/19:company-b@thread.tacv2/messages' + teamsContinuationToken,
+  ]);
+});
+
+it.each([
+  ['cross-channel', (path: string) => path.replace(/19:[^/]+/, '19:other@thread.tacv2')],
+  ['encoded separator', (path: string) => path.replace('/messages', '%2f/messages')],
+  ['encoded backslash', (path: string) => path.replace('/messages', '%5c/messages')],
+  ['encoded traversal', (path: string) => path.replace('/messages', '/other/%2e%2e/messages')],
+  ['wrong origin', (path: string) => 'https://wrong.test' + path],
+])('rejects a Teams continuation with %s before requesting it', async (_, rewrite) => {
+  const f = await preflightFixture();
+  f.teamsPagination.next = path => {
+    const next = rewrite(decodeURIComponent(path));
+    return (next.startsWith('https://') ? next : 'https://graph.microsoft.com' + next) + teamsContinuationToken;
+  };
+  const result = await f.run();
+  expect(result.status).toBe('BLOCKED');
+  for (const company of result.companies)
+    expect(company.issues).toContainEqual(expect.objectContaining({ guard: 'TEAMS', code: 'GRAPH_PAGINATION_INCOMPLETE' }));
+  expect(f.paths.some(path => path.endsWith(teamsContinuationToken))).toBe(false);
 });
