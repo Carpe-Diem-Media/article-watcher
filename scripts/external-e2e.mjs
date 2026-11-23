@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { URL, fileURLToPath } from 'node:url';
+import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const sourceRoot = new URL('../src/', import.meta.url).href;
@@ -26,7 +26,25 @@ registerHooks({
 const { runExternalE2E } = await import('../src/external-e2e-runner.ts');
 try {
   const [mode, ...args] = process.argv.slice(2);
-  if (mode === '--reconcile-existing') {
+  if (mode === '--preflight-two-company') {
+    // This mode takes explicit operator-owned files. It never loads staging credentials or a database by default.
+    let result;
+    try {
+      if (args.length !== 3 || !args[2].endsWith('.mjs')) throw new Error();
+      const [approvalPath, authorityPath, adapterPath] = args;
+      const approval = readFileSync(approvalPath, 'utf8');
+      const authority = JSON.parse(readFileSync(authorityPath, 'utf8'));
+      const { preflightStagingPair } = await import('../src/staging-preflight.ts');
+      const { dependencies, download } = await import(pathToFileURL(adapterPath).href);
+      result = await preflightStagingPair(approval, authority, dependencies, download);
+    } catch {
+      result = { status: 'BLOCKED', writes: 'WRITES_DISABLED',
+        issues: [{ guard: 'CONFIGURATION', code: 'OPERATOR_APPROVAL_OR_READ_ADAPTER_UNAVAILABLE' }],
+        companies: [] };
+    }
+    console.log(JSON.stringify(result));
+    if (result.status === 'BLOCKED') process.exitCode = 1;
+  } else if (mode === '--reconcile-existing') {
     const { runExistingRecovery } = await import('../src/external-e2e-recovery.ts');
     await runExistingRecovery(args);
   } else if (mode === '--verify-notification-recovery' || mode === '--recover-verified-notification') {
