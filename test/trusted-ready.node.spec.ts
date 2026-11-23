@@ -1,3 +1,5 @@
+import { parseAdvertorial } from '../src/article-content';
+import { dispatchReadyPair } from '../src/ready-dispatch';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -297,4 +299,227 @@ it('rejects approval for altered report bytes before staging', async () => {
   });
   await expect(f.run()).rejects.toThrow('Editor decision conflicts');
   expect(f.write).not.toHaveBeenCalled();
+});
+
+async function dispatchFixture() {
+  const db = await database();
+  const companies = [fixture('company-a', db), fixture('company-b', db, '2026-11-24T00:00:00Z')];
+  const journals = await Promise.all(companies.map(company => company.run()));
+  const digest = (data: string) => createHash('sha256').update(data).digest('hex');
+  const entries = companies.map(({ setup, files }, i) => {
+    const article = new TextDecoder().decode(files.get(setup.job + '.txt'));
+    const promo = parseAdvertorial(article).promotion;
+    if (promo.kind !== 'structured') throw new Error('Fixture CTA missing');
+    const { heading, body, url, buttonLabel, image, closingText } = promo.value;
+    return {
+      setup, manifestDigest: journals[i].manifestDigest, rowDigest: journals[i].rowDigest,
+      ctaDigest: digest(JSON.stringify([heading, body, url, buttonLabel, image, closingText])),
+      teamsCredentialReference: setup.company + '-fixture-channel',
+    };
+  });
+  type Deps = Parameters<typeof dispatchReadyPair>[2];
+  const providers = companies.map(({ setup, files, deps, metadata }, i): Awaited<ReturnType<Deps['bind']>> => {
+    const folder = { ...setup.ready, name: setup.job, etag: 'ready-revision' };
+    const expectedPost = 100 + i;
+    const expectedImage = 200 + i;
+    let attached = false;
+    let created = false;
+    let notified = false;
+    let ctaWritten = false;
+    return {
+      folder: async id => id === setup.raw.id ? { ...setup.raw, name: setup.job, etag: 'raw' } : { ...folder },
+      folders: async parent => parent === folder.parent ? [{ ...folder }] : [],
+      files: async id => id === setup.raw.id
+        ? metadata.map(file => ({ ...file, kind: 'file' as const }))
+        : [...files].map(([name, bytes]) => ({
+          id: name, parent: id, name, size: bytes.length, etag: 'artifact', kind: 'file',
+        })),
+      read: async id => files.get(id) ?? await deps.storage.readOriginal(setup, id, 0),
+      move: vi.fn(async (current, parent) => {
+        expect(current).toEqual(folder);
+        expect(parent).toBe(setup.destination.archiveParent);
+        folder.parent = parent;
+      }),
+      wordpress: {
+        findDraft: async () => created ? expectedPost : null,
+        verifyDraft: async job => {
+          expect(created && attached && ctaWritten).toBe(true);
+          expect(job).toMatchObject({ file_id: journals[i].key, client_slug: setup.company,
+            wp_post_id: expectedPost, wp_attachment_id: expectedImage, promo_status: 'written' });
+        },
+      },
+      writes: {
+        createDraft: vi.fn(async (client, article, key, hash) => {
+          expect(client).toMatchObject({ company_slug: setup.company, wp_site_url: setup.destination.wpOrigin,
+            novamira_mcp_url: setup.destination.wpEndpoint, default_category_id: setup.destination.category });
+          expect(article).toMatchObject({ title: 'Workshop news', excerpt: 'Meet the team.',
+            suggested_publish_iso: 'No approved publication date' });
+          expect(article.content_html).toContain('Product A costs R99.');
+          expect([key, hash]).toEqual([journals[i].key, journals[i].manifestDigest]);
+          created = true;
+          return expectedPost;
+        }),
+        attachImage: vi.fn(async (client, post, key, hash, name, bytes) => {
+          expect([client.company_slug, post, key, hash, name, bytes]).toEqual([setup.company, expectedPost,
+            journals[i].key + ':featured', journals[i].manifestDigest, setup.job + '.featured.png', rawImage]);
+          attached = true;
+          return expectedImage;
+        }),
+        writePromotion: vi.fn(async (client, post, key, hash, promo, image) => {
+          expect([client.company_slug, post, key, hash, image]).toEqual([setup.company, expectedPost,
+            journals[i].key, journals[i].manifestDigest, expectedImage]);
+          expect(digest(JSON.stringify([promo.heading, promo.body, promo.url, promo.buttonLabel,
+            promo.image, promo.closingText]))).toBe(entries[i].ctaDigest);
+          ctaWritten = true;
+        }),
+        notify: vi.fn(async (_env, client, _name, post) => {
+          expect([client.company_slug, post]).toEqual([setup.company, expectedPost]);
+          notified = true;
+        }),
+      },
+      verifyNotification: async (key, post) => {
+        expect([key, post, notified]).toEqual([journals[i].key, expectedPost, true]);
+      },
+    };
+  });
+  const approval = JSON.stringify(entries);
+  const authorization: Parameters<typeof dispatchReadyPair>[1] = {
+    id: 'attempt', operator: 'operator', sourceSha: 'b'.repeat(40), approvalDigest: digest(approval),
+    validFrom: 0, expiresAt: Date.parse('2026-11-27T00:00:00Z'), keys: journals.map(journal => journal.key),
+    effects: ['draft', 'media', 'promotion', 'teams', 'archive'],
+  };
+  const deps: Deps = {
+    db, databaseId: companies[0].setup.databaseId, sourceSha: authorization.sourceSha,
+    now: () => Date.parse('2026-11-25T00:00:00Z'),
+    verifyAuthority: async (record, attempt) => {
+      if (record !== approval || attempt.id !== authorization.id) throw new Error('Unapproved authority');
+    },
+    producer: async key => journals.find(journal => journal.key === key) ?? null,
+    bind: async entry => providers[entries.findIndex(item => item.setup.company === entry.setup.company)],
+  };
+  return { companies, deps, db, providers, approval, authorization, run: () => dispatchReadyPair(approval, authorization, deps) };
+}
+
+it('dispatches identical local filenames concurrently and verifies terminal replay', async () => {
+  const f = await dispatchFixture();
+  const result = await f.run();
+  expect(result).toMatchObject([{ value: { outcome: 'archived' } }, { value: { outcome: 'archived' } }]);
+  const rows = await f.db.prepare('SELECT state FROM local_article_journeys ORDER BY job_key').all();
+  expect(rows.results).toEqual([{ state: 'awaiting_editor' }, { state: 'awaiting_editor' }]);
+  expect(await f.run()).toEqual(result);
+  for (const provider of f.providers) {
+    for (const write of [...Object.values(provider.writes), provider.move]) expect(write).toHaveBeenCalledTimes(1);
+  }
+});
+
+it.each(['destination', 'producer', 'source', 'extra-file', 'approval'] as const)(
+  'blocks both companies on invalid %s', async fault => {
+    const f = await dispatchFixture();
+    if (fault === 'destination') f.deps.verifyAuthority = async () => { throw new Error('Wrong destination'); };
+    if (fault === 'producer') f.deps.producer = async () => null;
+    if (fault === 'source') f.companies[1].metadata[0].etag = 'changed';
+    if (fault === 'extra-file') f.companies[1].files.set('extra', new Uint8Array([1]));
+    if (fault === 'approval') await f.db.prepare("UPDATE local_article_journeys SET evidence = 'forged' WHERE job_key = ?")
+      .bind(f.authorization.keys[1]).run();
+    await expect(f.run()).rejects.toThrow();
+    for (const provider of f.providers) {
+      for (const write of [...Object.values(provider.writes), provider.move]) expect(write).not.toHaveBeenCalled();
+    }
+    expect(await f.db.prepare('SELECT count(*) FROM article_jobs').first('count(*)')).toBe(0);
+  },
+);
+
+it('keeps the exclusive dispatch claim after the import lease expires', async () => {
+  const f = await dispatchFixture();
+  const create = f.providers[0].writes.createDraft;
+  let entered!: () => void;
+  let resume!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
+  f.providers[0].writes.createDraft = vi.fn(async (...args) => {
+    entered();
+    await blocked;
+    return create(...args);
+  });
+  const first = f.run();
+  await started;
+  await f.db.prepare("UPDATE article_jobs SET lease_until = '2000-01-01' WHERE file_id = ?")
+    .bind(f.authorization.keys[0]).run();
+  try {
+    const duplicate = await f.run();
+    expect(duplicate[0]).toMatchObject({ value: { outcome: 'held' } });
+  } finally { resume(); }
+  await first;
+  expect(create).toHaveBeenCalledTimes(1);
+});
+
+it.each(['draft', 'media', 'teams', 'archive'] as const)(
+  'holds after an ambiguous %s effect and never repeats it', async effect => {
+    const f = await dispatchFixture();
+    const provider = f.providers[0];
+    const lost = () => { throw new Error('Lost provider response'); };
+    if (effect === 'draft') {
+      const create = provider.writes.createDraft;
+      provider.writes.createDraft = vi.fn(async (...args) => { await create(...args); return lost(); });
+    } else if (effect === 'media') {
+      const attach = provider.writes.attachImage;
+      provider.writes.attachImage = vi.fn(async (...args) => { await attach(...args); return lost(); });
+    } else if (effect === 'teams') {
+      const notify = provider.writes.notify;
+      provider.writes.notify = vi.fn(async (...args) => { await notify(...args); return lost(); });
+    } else {
+      const move = provider.move;
+      provider.move = vi.fn(async (...args) => { await move(...args); return lost(); });
+    }
+    expect((await f.run())[1]).toMatchObject({ value: { outcome: 'archived' } });
+    expect((await f.run())[0]).toMatchObject({ value: { outcome: 'held' } });
+    expect(await f.db.prepare('SELECT status FROM article_jobs WHERE file_id = ?')
+      .bind(f.authorization.keys[0]).first('status')).toBe({
+      draft: 'claimed', media: 'media_complete', teams: 'notification_unknown', archive: 'archive_pending',
+    }[effect]);
+    for (const write of [provider.writes.createDraft, provider.writes.attachImage, provider.writes.notify, provider.move])
+      expect(vi.mocked(write).mock.calls.length).toBeLessThanOrEqual(1);
+  },
+);
+
+it('stops issuing provider writes when approval expires during draft creation', async () => {
+  const f = await dispatchFixture();
+  const provider = f.providers[0];
+  const create = provider.writes.createDraft;
+  provider.writes.createDraft = vi.fn(async (...args) => {
+    const post = await create(...args);
+    f.deps.now = () => f.authorization.expiresAt;
+    return post;
+  });
+  await f.run();
+  expect(provider.writes.attachImage).not.toHaveBeenCalled();
+  expect(provider.writes.writePromotion).not.toHaveBeenCalled();
+  expect(provider.writes.notify).not.toHaveBeenCalled();
+  expect(provider.move).not.toHaveBeenCalled();
+});
+
+it('persists the hold if import insertion is interrupted after dispatch admission', async () => {
+  const f = await dispatchFixture();
+  await f.db.prepare(`CREATE TRIGGER interrupt_import BEFORE INSERT ON article_jobs
+    WHEN NEW.client_slug = 'company-a' BEGIN SELECT RAISE(ABORT, 'interrupted'); END`).run();
+  expect((await f.run())[0].status).toBe('rejected');
+  await f.db.prepare('DROP TRIGGER interrupt_import').run();
+  expect((await f.run())[0]).toMatchObject({ value: { outcome: 'held', job: null } });
+  expect(f.providers[0].writes.createDraft).not.toHaveBeenCalled();
+});
+
+it('holds a company when RAW drifts after draft creation and lets the other finish', async () => {
+  const f = await dispatchFixture();
+  const provider = f.providers[0];
+  const create = provider.writes.createDraft;
+  provider.writes.createDraft = vi.fn(async (...args) => {
+    const post = await create(...args);
+    f.companies[0].metadata[0].etag = 'changed after draft';
+    return post;
+  });
+  const results = await f.run();
+  expect(results[0].status).toBe('rejected');
+  expect(results[1]).toMatchObject({ value: { outcome: 'archived' } });
+  for (const write of [provider.writes.attachImage, provider.writes.writePromotion, provider.writes.notify, provider.move])
+    expect(write).not.toHaveBeenCalled();
 });

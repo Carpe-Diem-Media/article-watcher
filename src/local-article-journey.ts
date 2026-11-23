@@ -1,7 +1,7 @@
 /** Node entry point for the isolated local journey. No Worker route imports it. */
 import { createHash } from 'node:crypto';
 import { importPreparedArticle, preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
-import { EditorialPreparation, type Submission } from './editorial-preparation';
+import { EditorialPreparation, evaluatePublication, type Submission } from './editorial-preparation';
 import { copyTransformInputs, type Binding, type TransformInputs, type TransformOptions } from './editorial-transform';
 import type { ClientConfig, Env } from './index';
 
@@ -55,7 +55,7 @@ interface Journey extends ApprovedCheckpoint {
   evidence: string;
 }
 
-interface LocalWordPress {
+export interface LocalWordPress {
   findDraft(key: string, digest: string): Promise<number | null>;
   verifyDraft(job: ArticleJob, manifest: Manifest): Promise<void>;
   authorize(session: string, company: string, postId: number): Promise<string | null>;
@@ -291,7 +291,7 @@ export class LocalArticleJourney {
     return this.verifyReleasedPackage('archived');
   }
 
-  async ingest() {
+  async ingest(options?: { now: () => number }) {
     const row = await this.row();
     if (['awaiting_editor', 'schedule_requested', 'scheduled', 'published'].includes(row.state)) {
       await this.verifyArchivedPackage();
@@ -302,7 +302,9 @@ export class LocalArticleJourney {
     const { manifest, article, image } = await this.readReleasedPackage(folder, row);
     const job = await importPreparedArticle(this.env, this.client, {
       key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
-      requestedDate: manifest.publication.exception ? null : manifest.publication.requested,
+      requestedDate: manifest.publication.exception || (options &&
+        evaluatePublication(manifest.publication.requested ?? undefined, options.now()).exception)
+        ? null : manifest.publication.requested,
       findDraft: () => this.wordpress.findDraft(this.key, row.manifest_digest!),
       verifyDraft: job => this.wordpress.verifyDraft(job, manifest),
       archive: async () => {

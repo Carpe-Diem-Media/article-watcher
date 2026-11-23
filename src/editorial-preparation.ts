@@ -278,7 +278,7 @@ function validateCanonical(text: string) {
   return article.promotion.value;
 }
 
-function publication(plannedPublishAt: string | undefined, now: number): Candidate['publication'] {
+export function evaluatePublication(plannedPublishAt: string | undefined, now: number): Candidate['publication'] {
   const local = plannedPublishAt?.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/)?.[1];
   const localTime = local ? new Date(local + 'Z') : undefined;
   const milliseconds = plannedPublishAt === undefined ? NaN : Date.parse(plannedPublishAt);
@@ -590,7 +590,7 @@ export class EditorialPreparation {
         featured: featured.report,
       },
       ingestion: { state: 'not_started' },
-      publication: publication(source.plannedPublishAt, now),
+      publication: evaluatePublication(source.plannedPublishAt, now),
     };
   }
 
