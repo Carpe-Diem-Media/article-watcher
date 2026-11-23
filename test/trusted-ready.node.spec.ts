@@ -345,7 +345,7 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
   type Deps = Parameters<typeof dispatchReadyPair>[2];
   const acf = new Map<string, Array<{ heading: string; body: string; url: string; buttonLabel: string;
     closingText: string; imageId: number; active: boolean; placement: string }>>();
-  const cards: Array<{ team: string; channel: string; key: string; editUrl: string; mediaMessage: string }> = [];
+  const cards: Array<{ id: string; team: string; channel: string; key: string; editUrl: string; mediaMessage: string }> = [];
   const providers = companies.map(({ setup, files, deps, metadata }, i): Awaited<ReturnType<Deps['bind']>> => {
     const folder = { ...setup.ready, name: setup.job, etag: 'ready-revision' };
     const expectedPost = 100 + i;
@@ -354,7 +354,7 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
     const postKey = setup.destination.wpOrigin + '/' + expectedPost;
     const editUrl = setup.destination.wpOrigin + '/wp-admin/post.php?post=' + expectedPost + '&action=edit';
     let attached = false;
-    let created = false;
+    let draft: { postId: number; category: number; origin: string; key: string; digest: string } | undefined;
     return {
       folder: async id => id === setup.raw.id ? { ...setup.raw, name: setup.job, etag: 'raw' } : { ...folder },
       folders: async parent => parent === folder.parent ? [{ ...folder }] : [],
@@ -370,9 +370,12 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
         folder.parent = parent;
       }),
       wordpress: {
-        findDraft: async () => created ? expectedPost : null,
+        findDraft: async () => draft?.postId ?? null,
         verifyDraft: async job => {
-          expect(created).toBe(true);
+          expect(draft).toEqual({
+            postId: expectedPost, category: setup.destination.category, origin: setup.destination.wpOrigin,
+            key: journals[i].key, digest: journals[i].manifestDigest,
+          });
           expect(attached).toBe(hasImage);
           expect(acf.get(postKey)).toEqual([{
             heading: 'Shop', body: 'See the range.', url: 'https://example.com/range',
@@ -391,7 +394,8 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
             suggested_publish_iso: 'No approved publication date' });
           expect(article.content_html).toContain('Product A costs R99.');
           expect([key, hash]).toEqual([journals[i].key, journals[i].manifestDigest]);
-          created = true;
+          draft = { postId: expectedPost, category: client.default_category_id, origin: client.wp_site_url,
+            key, digest: hash };
           return expectedPost;
         }),
         attachImage: vi.fn(async (client, post, key, hash, name, bytes) => {
@@ -413,7 +417,7 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
         }),
         notify: vi.fn(async (_env, client, _name, post, _article, mediaMessage) => {
           expect([client.company_slug, post]).toEqual([setup.company, expectedPost]);
-          cards.push({ team: setup.destination.team, channel: setup.destination.channel, key: journals[i].key,
+          cards.push({ id: 'card-' + (cards.length + 1), team: setup.destination.team, channel: setup.destination.channel, key: journals[i].key,
             editUrl: client.wp_site_url + '/wp-admin/post.php?post=' + post + '&action=edit', mediaMessage });
         }),
       },
@@ -421,7 +425,7 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
         expect(post).toBe(expectedPost);
         const delivered = cards.filter(card => card.key === key || card.editUrl === editUrl);
         expect(delivered).toEqual([expect.objectContaining({
-          key: journals[i].key, editUrl, team: setup.destination.team, channel: setup.destination.channel,
+          id: expect.stringMatching(/^card-\d+$/), key: journals[i].key, editUrl, team: setup.destination.team, channel: setup.destination.channel,
         })]);
       },
     };
