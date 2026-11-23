@@ -866,7 +866,7 @@ async function loopbackFixture() {
 
 it('admits only the authenticated and independently attested loopback pair', async () => {
   const f = await loopbackFixture();
-  const events = () => f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all();
+  const events = async () => (await f.db.prepare('SELECT * FROM local_article_events ORDER BY sequence').all()).results;
   const before = await events();
   vi.stubGlobal('fetch', f.fetch);
   try {
