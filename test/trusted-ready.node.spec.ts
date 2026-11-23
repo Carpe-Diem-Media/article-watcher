@@ -84,7 +84,8 @@ function fixture(company: string, db: D1Database, plannedPublishAt?: string, wai
       } finally { locked = false; }
     },
   };
-  return { setup, deps, run: () => prepareTrustedReady(setup, deps), files, write, metadata, review };
+  return { setup, deps, run: () => prepareTrustedReady(setup, deps), files, write, metadata, review,
+    checkpoint: () => checkpoint, replaceCheckpoint: (value: ProducerCheckpoint | null) => { checkpoint = value; } };
 }
 
 it('prepares two isolated companies with the same local job and filenames', async () => {
@@ -193,7 +194,7 @@ it('reconciles a lost successful write response by read-back', async () => {
   expect(f.write).toHaveBeenCalledTimes(5);
 });
 
-it('blocks marker release when the durable Ready update fails', async () => {
+it('recovers a journaled approval after the durable Ready update fails', async () => {
   const db = await database();
   const f = fixture('company-a', db);
   await db.prepare(`CREATE TRIGGER block_ready BEFORE UPDATE ON local_article_journeys
@@ -201,8 +202,68 @@ it('blocks marker release when the durable Ready update fails', async () => {
   await expect(f.run()).rejects.toThrow('Ready update failed');
   expect(f.files.has('READY')).toBe(false);
   expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('needs_attention');
-  await expect(f.run()).rejects.toThrow('No matching trusted Ready checkpoint');
+  await db.prepare('DROP TRIGGER block_ready').run();
+  await expect(f.run()).resolves.toMatchObject({ readyFolderId: f.setup.ready.id });
+  expect(f.files.has('READY')).toBe(true);
   expect(f.review).toHaveBeenCalledTimes(1);
+  expect(f.write).toHaveBeenCalledTimes(5);
+});
+
+it('rejects a changed journal checkpoint before repairing D1', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  await db.prepare(`CREATE TRIGGER block_ready BEFORE UPDATE ON local_article_journeys
+    WHEN NEW.state = 'ready' BEGIN SELECT RAISE(ABORT, 'Ready update failed'); END`).run();
+  await expect(f.run()).rejects.toThrow('Ready update failed');
+  const checkpoint = structuredClone(f.checkpoint()!);
+  checkpoint.decision.binding.candidateHash = '0'.repeat(64);
+  f.replaceCheckpoint(checkpoint);
+  await db.prepare('DROP TRIGGER block_ready').run();
+  await expect(f.run()).rejects.toThrow('Producer checkpoint does not match the approved setup');
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('needs_attention');
+  expect(f.files.has('READY')).toBe(false);
+});
+
+it('holds recovery when RAW metadata changes after approval was journaled', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  await db.prepare(`CREATE TRIGGER block_ready BEFORE UPDATE ON local_article_journeys
+    WHEN NEW.state = 'ready' BEGIN SELECT RAISE(ABORT, 'Ready update failed'); END`).run();
+  await expect(f.run()).rejects.toThrow('Ready update failed');
+  f.metadata[0].etag = 'changed-after-journal';
+  await db.prepare('DROP TRIGGER block_ready').run();
+  await expect(f.run()).rejects.toThrow('RAW inventory or metadata changed');
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('needs_attention');
+  expect(f.files.has('READY')).toBe(false);
+});
+
+it('reconciles a lost D1 ready response from the committed row and checkpoint', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  const prepare = db.prepare.bind(db);
+  let loseResponse = true;
+  f.deps.db = Object.assign(Object.create(db), {
+    prepare(sql: string) {
+      const statement = prepare(sql);
+      if (!sql.includes("SET state = 'ready'")) return statement;
+      return {
+        bind(...values: unknown[]) {
+          const bound = statement.bind(...values);
+          return { run: async () => {
+            const result = await bound.run();
+            if (loseResponse) { loseResponse = false; throw new Error('D1 response lost'); }
+            return result;
+          } };
+        },
+      };
+    },
+  }) as D1Database;
+  await expect(f.run()).rejects.toThrow('D1 response lost');
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('ready');
+  expect(f.files.has('READY')).toBe(false);
+  await expect(f.run()).resolves.toMatchObject({ readyFolderId: f.setup.ready.id });
+  expect(f.review).toHaveBeenCalledTimes(1);
+  expect(f.files.has('READY')).toBe(true);
 });
 
 it('serializes racing duplicate attempts', async () => {
@@ -1206,4 +1267,26 @@ it('VAW-35 rejects a stale signed exposure attestation even with current socket 
   await writeFile(f.config.isolationReceipt, f.signed(f.isolation, f.reviewerKey));
   expect(await f.run()).toMatchObject({ status: 'BLOCKED' });
   expect(f.fetch).not.toHaveBeenCalled();
+});
+
+it('recovers an interrupted journaled awaiting_review row without repeating review', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  await db.prepare(`CREATE TRIGGER block_ready BEFORE UPDATE ON local_article_journeys
+    WHEN NEW.state = 'ready' BEGIN SELECT RAISE(ABORT, 'Ready update failed'); END`).run();
+  await expect(f.run()).rejects.toThrow('Ready update failed');
+  await db.prepare('DROP TRIGGER block_ready').run();
+  await db.prepare("UPDATE local_article_journeys SET state = 'awaiting_review'").run();
+  await f.run();
+  expect(f.review).toHaveBeenCalledTimes(1);
+  expect(f.files.has('READY')).toBe(true);
+});
+
+it('replays a rejected terminal without review or artifact writes', async () => {
+  const f = fixture('company-a', await database());
+  f.deps.review = async candidate => ({ ...await f.review(candidate), action: 'reject' });
+  await expect(f.run()).rejects.toThrow('rejected');
+  await expect(f.run()).rejects.toThrow('rejected');
+  expect(f.review).toHaveBeenCalledTimes(1);
+  expect(f.write).not.toHaveBeenCalled();
 });

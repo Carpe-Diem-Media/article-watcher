@@ -50,7 +50,7 @@ export interface ProducerCheckpoint {
 }
 
 /** All operations take the approved binding. The only write is conditional create in the existing READY folder. */
-interface PreparationStorage {
+export interface PreparationStorage {
   folder(setup: ReadySetup, id: string): Promise<FolderIdentity>;
   originals(setup: ReadySetup): Promise<readonly OriginalMetadata[]>;
   readOriginal(setup: ReadySetup, id: string, maxBytes: number): Promise<Uint8Array>;
@@ -59,14 +59,14 @@ interface PreparationStorage {
   createReadyFile(setup: ReadySetup, name: string, bytes: Uint8Array): Promise<void>;
 }
 
-interface ProducerSession {
+export interface ProducerSession {
   assertOwner(): Promise<void>;
   read(): Promise<ProducerCheckpoint | null>;
   /** Persist once, independently of D1, with a current ownership check. */
   record(checkpoint: ProducerCheckpoint): Promise<void>;
 }
 
-interface ProducerDependencies {
+export interface ProducerDependencies {
   db: D1Database;
   databaseId: string;
   /** Authenticate setup, exact allowlist, permissions and editor against operator-owned authority. Throw on mismatch. */
@@ -184,6 +184,10 @@ class BoundPreparationStore implements LocalPackageStore {
   move = unavailable;
 }
 
+export class TrustedReadyHeldError extends Error {
+  constructor(readonly state: string) { super('Preparation held in state ' + state); }
+}
+
 export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: ProducerDependencies) {
   const setup = structuredClone(approvedSetup);
   const key = preparedArticleKey(setup.company, setup.job);
@@ -227,10 +231,12 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       featured: setup.featured, plannedPublishAt: setup.plannedPublishAt };
     if (canonicalEditorialRevision(source) !== setup.editorialRevision) throw new Error('Editorial source revision changed');
 
-    const existing = await readRow();
+    let existing = await readRow();
     const recorded = await session.read();
-    if (existing || recorded) verifyRow(existing, recorded);
-    else {
+    if (existing || recorded) {
+      if (existing && !recorded && existing.state !== 'ready') throw new TrustedReadyHeldError(existing.state);
+      if (!(['needs_attention', 'awaiting_review'].includes(existing?.state ?? '') && recorded)) verifyRow(existing, recorded);
+    } else {
       await store.location(`01-ready-for-wp/${setup.company}/${setup.job}`, `02-drafts-created/${setup.company}/${setup.job}`);
       if ((await deps.storage.readyNames(setup)).length) throw new Error('New READY folder must be empty');
     }
@@ -247,6 +253,49 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       findDraft: unavailable, verifyDraft: unavailable, authorize: unavailable, schedule: unavailable,
       observe: unavailable, verifyPublished: unavailable,
     }, setup.inputs);
+
+    // The immutable producer checkpoint precedes the D1 READY commit. If that
+    // commit failed, recover only the still-empty D1 fields from the exact
+    // checkpoint after checking every staged artifact and source byte again.
+    if (existing && ['needs_attention', 'awaiting_review'].includes(existing.state) && recorded) {
+      if (recorded.key !== key || recorded.setupDigest !== setupDigest ||
+          recorded.intakeDigest !== existing.intake_digest || existing.manifest !== null ||
+          existing.manifest_digest !== null) throw new Error('Pending trusted approval changed');
+      const manifest = JSON.parse(recorded.manifest) as {
+        company: string; job: string; revision: string; originals: Original[];
+        article: { name: string; sha256: string }; report: { name: string; sha256: string };
+        featured: { name?: string; sha256?: string; sourceId?: string; sourceETag?: string; waiver?: string };
+        approval: { actor: string; binding: ReviewDecision['binding'] };
+      };
+      const decision = recorded.decision;
+      const approvedNames = [manifest.article.name, manifest.report.name];
+      if (manifest.featured.name) approvedNames.push(manifest.featured.name);
+      const setupOriginals = setup.originals.map(({ id, name, etag, sha256 }) => ({ id, name, etag, sha256 }));
+      const validDecision = decision.action === 'approve' && decision.actor === setup.editor && !!decision.reason.trim() &&
+        isDeepStrictEqual(decision.binding, manifest.approval.binding) &&
+        decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
+        decision.binding.revision === setup.editorialRevision &&
+        decision.binding.candidateHash === manifest.article.sha256 &&
+        decision.binding.reportHash === manifest.report.sha256;
+      if (manifest.company !== setup.company || manifest.job !== setup.job ||
+          manifest.revision !== setup.editorialRevision || manifest.approval.actor !== setup.editor ||
+          !isDeepStrictEqual(manifest.originals, setupOriginals) || !validDecision ||
+          new Set(approvedNames).size !== approvedNames.length || approvedNames.some(name => !name || /[/\\]/.test(name)))
+        throw new Error('Producer checkpoint does not match the approved setup');
+      const names = [...await deps.storage.readyNames(setup)].sort();
+      if (JSON.stringify(names) !== JSON.stringify([...approvedNames].sort()))
+        throw new Error('Pending READY inventory changed');
+      for (const artifact of [manifest.article, manifest.report,
+        ...(manifest.featured.name && manifest.featured.sha256 ? [manifest.featured as { name: string; sha256: string }] : [])]) {
+        const bytes = await deps.storage.readReady(setup, artifact.name);
+        if (!bytes || hash(bytes) !== artifact.sha256) throw new Error('Pending READY artifact changed');
+      }
+      await store.snapshot();
+      await session.assertOwner();
+      await journey.recoverTrustedReady(recorded);
+      existing = await readRow();
+      verifyRow(existing, recorded);
+    }
 
     // An existing marker is a completed release assertion. Verify it before any repair.
     if (recorded && await deps.storage.readReady(setup, 'READY') !== null) {
@@ -279,7 +328,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         await session.assertOwner();
       },
     });
-    if (state !== 'ready') throw new Error('Preparation held in state ' + state);
+    if (state !== 'ready') throw new TrustedReadyHeldError(state);
     const checkpoint = await session.read();
     const row = verifyRow(await readRow(), checkpoint);
     if (!checkpoint) throw new Error('Missing producer evidence');
