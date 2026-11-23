@@ -14,7 +14,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { openLocalDatabase } from '../src/external-e2e-database';
 import { canonicalEditorialRevision } from '../src/editorial-preparation';
 import { rawImage, ctaLines } from '../src/synthetic-e2e-fixture';
-import { prepareTrustedReady, type ProducerCheckpoint, type ReadySetup } from '../src/trusted-ready';
+import { prepareTrustedReady, DefinitiveReadyCreateError, type ProducerCheckpoint, type ReadySetup } from '../src/trusted-ready';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -1289,4 +1289,15 @@ it('replays a rejected terminal without review or artifact writes', async () => 
   await expect(f.run()).rejects.toThrow('rejected');
   expect(f.review).toHaveBeenCalledTimes(1);
   expect(f.write).not.toHaveBeenCalled();
+});
+
+it('does not swallow definitive create denial when identical bytes appear during the attempt', async () => {
+  const f = fixture('company-a', await database());
+  f.deps.storage.createReadyFile = async (_, name, bytes) => {
+    f.files.set(name, bytes.slice());
+    throw new DefinitiveReadyCreateError('Confirmed conflict');
+  };
+  await expect(f.run()).rejects.toThrow('Confirmed conflict');
+  expect(f.files.has('READY')).toBe(false);
+  expect(f.checkpoint()).toBeNull();
 });

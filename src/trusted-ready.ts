@@ -142,6 +142,7 @@ class BoundPreparationStore implements LocalPackageStore {
     try {
       await this.storage.createReadyFile(this.setup, name, bytes);
     } catch (error) {
+      if (error instanceof DefinitiveReadyCreateError) throw error;
       await this.folder(this.setup.ready);
       if (!await matches()) throw error;
     }
@@ -183,6 +184,8 @@ class BoundPreparationStore implements LocalPackageStore {
 
   move = unavailable;
 }
+
+export class DefinitiveReadyCreateError extends Error {}
 
 export class TrustedReadyHeldError extends Error {
   constructor(readonly state: string) { super('Preparation held in state ' + state); }

@@ -1,7 +1,7 @@
 /** Narrow Graph storage adapter for the two synthetic VAW-45 jobs. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { PreparationStorage, ReadySetup } from './trusted-ready';
+import { DefinitiveReadyCreateError, type PreparationStorage, type ReadySetup } from './trusted-ready';
 
 const origin = 'https://graph.microsoft.com';
 const maxPages = 20;
@@ -122,7 +122,9 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
     requireThat(id === setup.raw.id || id === setup.ready.id, 'Folder is outside the approved job');
     const item = await metadata(id);
     const expected = id === setup.raw.id ? setup.raw : setup.ready;
-    requireThat(item.id === expected.id && item.folder && item.parentReference?.id === expected.parent &&
+    requireThat(item.id === expected.id && item.name === setup.job && item.folder && !item.file &&
+      typeof item.eTag === 'string' && item.eTag.trim().length > 0 && item.eTag.length <= 1024 &&
+      !/[\x00-\x1f\x7f]/.test(item.eTag) && item.parentReference?.id === expected.parent &&
       item.parentReference.driveId === setup.destination.drive, 'Approved folder identity or parent changed');
     return item;
   };
@@ -237,23 +239,44 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
       requireThat(readyNames.has(name) &&
         bytes.length > 0 && bytes.length <= maxBytes,
         'Invalid READY artifact');
-      await checkedFolder(setup.ready.id);
-      requireThat(await readReady(name) === null, 'READY artifact already exists');
-      let failure: unknown;
+      try {
+        await checkedFolder(setup.ready.id);
+        if (await readReady(name) !== null) throw new DefinitiveReadyCreateError('READY artifact already exists');
+      } catch (error) {
+        if (error instanceof DefinitiveReadyCreateError) throw error;
+        throw new DefinitiveReadyCreateError('Graph READY admission failed before upload');
+      }
+      // Session creation sends no artifact bytes. Failure at this stage cannot
+      // establish a successful content commit, even if another file appears.
+      let uploadUrl: string;
       try {
         const response = await transport.graph(itemPath(setup, setup.ready.id) + ':/' + segment(name) + ':/createUploadSession', {
           method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
         });
-        if (!response.ok) throw new Error(`Graph create-only session failed with HTTP ${response.status}`);
+        if (!response.ok) throw new Error();
         const session = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await boundedBody(response, 256 * 1024))) as { uploadUrl?: string };
-        const upload = await transport.transfer(transferUrl(session.uploadUrl, transport.transferOrigins), {
+        uploadUrl = transferUrl(session.uploadUrl, transport.transferOrigins);
+      } catch {
+        throw new DefinitiveReadyCreateError('Graph create-only session did not authorize an upload');
+      }
+      try { await checkedFolder(setup.ready.id); }
+      catch { throw new DefinitiveReadyCreateError('Graph READY folder changed before upload'); }
+      let failure: unknown;
+      try {
+        const upload = await transport.transfer(uploadUrl, {
           method: 'PUT', redirect: 'error', headers: { 'Content-Range': `bytes 0-${bytes.length - 1}/${bytes.length}` },
           body: Uint8Array.from(bytes),
         });
-        if (upload.status !== 200 && upload.status !== 201)
-          throw new Error(`Graph create-only upload failed with HTTP ${upload.status}`);
-      } catch (error) { failure = error; }
+        if (upload.status !== 200 && upload.status !== 201) {
+          const message = `Graph create-only upload failed with HTTP ${upload.status}`;
+          if (upload.status !== 408 && upload.status < 500) throw new DefinitiveReadyCreateError(message);
+          throw new Error(message);
+        }
+      } catch (error) {
+        if (error instanceof DefinitiveReadyCreateError) throw error;
+        failure = error;
+      }
       const readback = await readReady(name);
       if (readback && digest(readback) === digest(bytes)) return;
       if (failure) throw failure;

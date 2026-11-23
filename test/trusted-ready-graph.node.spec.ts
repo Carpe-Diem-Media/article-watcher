@@ -9,7 +9,7 @@ import { mkdtemp, chmod, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openLocalDatabase } from '../src/external-e2e-database';
-import type { ReadySetup } from '../src/trusted-ready';
+import { DefinitiveReadyCreateError, type ReadySetup } from '../src/trusted-ready';
 
 const hash = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -39,8 +39,8 @@ async function fixture(company = 'company-1') {
     parentReference: { id: parent, driveId: 'drive' },
   });
   const folders = new Map([
-    [setup.raw.id, item(setup.raw.id, 'raw', setup.raw.parent, new Uint8Array(), true)],
-    [setup.ready.id, item(setup.ready.id, 'ready', setup.ready.parent, new Uint8Array(), true)],
+    [setup.raw.id, item(setup.raw.id, setup.job, setup.raw.parent, new Uint8Array(), true)],
+    [setup.ready.id, item(setup.ready.id, setup.job, setup.ready.parent, new Uint8Array(), true)],
   ]);
   const originals = setup.originals.map((original, index) => ({
     ...item(original.id, original.name, setup.raw.id, source[index]), '@microsoft.graph.downloadUrl': `https://files.sharepoint.com/${original.id}`,
@@ -141,7 +141,7 @@ async function writableFixture(company = 'company-1') {
 }
 
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-it('composes signed approval, independent journal, D1 and marker-last for both real fixtures', async () => {
+it.each([false, true])('replays immutable packages after editor expiry with fresh grants, missing marker %s', async missingMarker => {
   const directory = await mkdtemp(join(tmpdir(), 'vaw45-composition-'));
   await chmod(directory, 0o700);
   const local = await openLocalDatabase(join(directory, 'd1'));
@@ -154,19 +154,21 @@ it('composes signed approval, independent journal, D1 and marker-last for both r
       return { payload: text, signature: sign(null, Buffer.from(text), key).toString('base64') };
     };
     for (const f of fixtures) {
-      const run = composeTrustedReady({ setup: f.setup, pair, db: local.db, databaseId: f.setup.databaseId,
+      let now = 1000;
+      const compose = () => composeTrustedReady({ setup: f.setup, pair, db: local.db, databaseId: f.setup.databaseId,
         directory, producerKey: producer.publicKey, signCheckpoint: async payload => signed(payload),
         transport: { graph: f.request, transfer: f.transfer, transferOrigins: ['https://files.sharepoint.com'] },
-        authority: { setup: f.setup, pairDigest: sha(pair), authorityKey: authority.publicKey, editorKey: editor.publicKey, now: () => 1000,
+        authority: { setup: f.setup, pairDigest: sha(pair), authorityKey: authority.publicKey, editorKey: editor.publicKey, now: () => now,
           grant: signed({ kind: 'ready-grant-v1', setupDigest: sha(f.setup), pairDigest: sha(pair), operator: f.setup.operator,
-            editor: f.setup.editor, human: true, issuedAt: 900, expiresAt: 1100,
+            editor: f.setup.editor, human: true, issuedAt: now - 100, expiresAt: now + 100,
             permissions: ['raw:read', 'ready:create', 'editor:decide'] }, authority.privateKey),
           requestDecision: async candidate => signed({ kind: 'ready-editor-v1', setupDigest: sha(f.setup), human: true,
             issuedAt: 950, expiresAt: 1100, decision: { binding: candidate.binding, action: 'approve',
               actor: f.setup.editor, reason: 'Human reviewed exact synthetic candidate and report' } }, editor.privateKey),
         },
       });
-      const result = await run();
+      const originalRun = compose();
+      const result = await originalRun();
       expect(result.readyFolderId).toBe(f.setup.ready.id);
       expect([...f.files.keys()].at(-1)).toBe('READY');
       expect(new TextDecoder().decode(f.files.get('READY')!.bytes)).toBe(result.manifestDigest);
@@ -175,8 +177,16 @@ it('composes signed approval, independent journal, D1 and marker-last for both r
       expect(JSON.parse(journal.payload)).toMatchObject({ kind: 'article-watcher-producer-v1',
         databaseId: f.setup.databaseId, sourceSha: f.setup.sourceSha, rowDigest: result.rowDigest,
         checkpoint: { key: result.key, manifest: result.manifest } });
-      expect(await run()).toEqual(result);
-      expect(f.writes()).toBe(5);
+      if (missingMarker) f.files.delete('READY');
+      now = 2000;
+      const requestsBeforeDenial = f.request.mock.calls.length;
+      await expect(originalRun()).rejects.toThrow('AUTHORITY_STALE');
+      expect(f.request.mock.calls.length).toBe(requestsBeforeDenial);
+      expect(await compose()()).toEqual(result);
+      expect(await readFile(join(directory, scope + '.journal'), 'utf8')).toBe(JSON.stringify(journal));
+      expect(f.writes()).toBe(missingMarker ? 6 : 5);
+      expect(await compose()()).toEqual(result);
+      expect(f.writes()).toBe(missingMarker ? 6 : 5);
     }
     expect(await local.db.prepare('SELECT COUNT(*) AS count FROM local_article_journeys').first('count')).toBe(2);
   } finally { await local.close(); await rm(directory, { recursive: true, force: true }); }
@@ -242,4 +252,67 @@ it('cancels oversized downloaded bytes before returning content', async () => {
   })));
   await expect(f.storage.readOriginal(f.setup, f.setup.originals[0].id, 555)).rejects.toThrow('byte limit');
   expect(cancel).toHaveBeenCalled();
+});
+
+it.each(['raw', 'ready'])('rejects a renamed %s folder retaining its ID and parent before content or writes', async lane => {
+  const f = await writableFixture();
+  const original = f.request.getMockImplementation()!;
+  const id = lane === 'raw' ? f.setup.raw.id : f.setup.ready.id;
+  f.request.mockImplementation(async (url, init) => {
+    const response = await original(url, init);
+    if (new URL(url).pathname.endsWith('/items/' + id)) return json({ ...await response.json(), name: 'renamed-job' });
+    return response;
+  });
+  if (lane === 'raw') await expect(f.storage.readOriginal(f.setup, f.setup.originals[0].id, 555)).rejects.toThrow();
+  else await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'))).rejects.toThrow();
+  expect(f.transfer).not.toHaveBeenCalled();
+  expect(f.request.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+  expect(f.writes()).toBe(0);
+});
+
+it.each(['', '   ', undefined, 'bad\nrevision'])('rejects invalid folder revision %j', async revision => {
+  const f = await writableFixture();
+  const original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (url, init) => {
+    const response = await original(url, init);
+    if (new URL(url).pathname.endsWith('/items/' + f.setup.ready.id)) return json({ ...await response.json(), eTag: revision });
+    return response;
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'))).rejects.toThrow();
+  expect(f.writes()).toBe(0);
+});
+
+it.each([403, 409, 412])('rejects definitive session HTTP %s even if identical bytes appear', async status => {
+  const f = await writableFixture();
+  const original = f.request.getMockImplementation()!;
+  const bytes = new TextEncoder().encode('same bytes');
+  f.request.mockImplementation(async (url, init) => {
+    if (url.endsWith('/createUploadSession')) {
+      f.files.set('READY', { id: 'ready-READY', name: 'READY', eTag: 'ready-v1', size: bytes.length,
+        file: {}, parentReference: { id: f.setup.ready.id, driveId: 'drive' }, bytes });
+      return new Response(null, { status });
+    }
+    return original(url, init);
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toThrow();
+  expect(f.writes()).toBe(0);
+});
+
+it.each([403, 409, 412])('rejects definitive upload HTTP %s even if identical bytes appear', async status => {
+  const f = await writableFixture();
+  const transfer = f.transfer.getMockImplementation()!;
+  f.transfer.mockImplementation(async (url, init) => {
+    const response = await transfer(url, init);
+    return init?.method === 'PUT' ? new Response(null, { status }) : response;
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('same bytes'))).rejects.toThrow();
+});
+
+it('reports an already present artifact as a definitive collision', async () => {
+  const f = await writableFixture();
+  const bytes = new TextEncoder().encode('same bytes');
+  await f.storage.createReadyFile(f.setup, 'READY', bytes);
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toMatchObject({ name: 'Error',
+    message: 'READY artifact already exists' });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toBeInstanceOf(DefinitiveReadyCreateError);
 });

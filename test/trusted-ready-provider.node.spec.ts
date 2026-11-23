@@ -164,3 +164,17 @@ it('requires authenticated exact stopped-writer recovery and verified uncertain 
   await recoverFileProducerOwnership(options);
   await f.make()(preparedArticleKey(f.setup.company, f.setup.job), async session => { await session.assertOwner(); });
 });
+
+it.each(['forged', 'empty window', 'future issuance'])('rejects %s historical editor evidence', async fault => {
+  const authority = keys(), editor = keys();
+  const setup = { company: 'company-1', job: 'job', editorialRevision: 'rev', editor: 'editor' } as any;
+  const verifier = createReadyAuthority({ setup, now: () => 2000, authorityKey: authority.publicKey,
+    editorKey: editor.publicKey, grant: undefined as any, requestDecision: async () => { throw Error('unused'); } });
+  const proof = receipt({ kind: 'ready-editor-v1', setupDigest: digest(setup), human: true,
+    issuedAt: fault === 'future issuance' ? 2100 : 900,
+    expiresAt: fault === 'empty window' ? 900 : fault === 'future issuance' ? 2200 : 1100,
+    decision: { actor: 'editor', action: 'approve', reason: 'Human review',
+      binding: { companyId: 'company-1', jobId: 'job', revision: 'rev' } },
+  }, fault === 'forged' ? authority.privateKey : editor.privateKey);
+  expect(() => verifier.validateHistoricalDecision(proof)).toThrow();
+});

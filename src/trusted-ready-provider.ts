@@ -56,10 +56,19 @@ export function createReadyAuthority(options: {
       fail('AUTHORITY_BINDING_INVALID');
     return value;
   };
-  const validateDecision = (receipt: SignedReceipt, expected?: Parameters<ProducerDependencies['review']>[0]) => {
-    grant();
+  const validateDecision = (receipt: SignedReceipt, expected?: Parameters<ProducerDependencies['review']>[0], historical = false) => {
+    if (!historical) grant();
     const value = checked<EditorReceipt>(receipt, options.editorKey);
-    current(value, options.now());
+    // A journal preserves a decision accepted while current. Its signed issuance
+    // time remains authentic after expiry; expiry does not grant new execution rights.
+    if (historical) {
+      const now = options.now();
+      if (!Number.isSafeInteger(now) || !Number.isSafeInteger(value.issuedAt) ||
+          !Number.isSafeInteger(value.expiresAt) || value.issuedAt > now || value.expiresAt <= value.issuedAt)
+        fail('AUTHORITY_STALE');
+    } else {
+      current(value, options.now());
+    }
     const decision = value.decision;
     if (value.kind !== 'ready-editor-v1' || value.setupDigest !== digest(setup) || value.human !== true ||
         !decision || !['approve', 'reject'].includes(decision.action) || decision.actor !== setup.editor ||
@@ -85,7 +94,8 @@ export function createReadyAuthority(options: {
       reviewReceipt = receipt;
       return decision;
     },
-    validateDecision,
+    validateDecision: (receipt: SignedReceipt) => validateDecision(receipt),
+    validateHistoricalDecision: (receipt: SignedReceipt) => validateDecision(receipt, undefined, true),
     reviewReceipt: () => reviewReceipt && structuredClone(reviewReceipt),
   };
 }
@@ -134,7 +144,7 @@ export function createFileProducerSession(options: {
   signCheckpoint(payload: ProducerRecord): Promise<SignedReceipt>;
   assertAuthorization?(): Promise<void>;
   checkpointProof?(): SignedReceipt | undefined;
-  validateCheckpoint(checkpoint: ProducerCheckpoint, proof?: SignedReceipt): void | Promise<void>;
+  validateCheckpoint(checkpoint: ProducerCheckpoint, proof: SignedReceipt | undefined, purpose: 'record' | 'read'): void | Promise<void>;
 }): ProducerDependencies['exclusive'] {
   options = { ...options };
   const setup = structuredClone(options.setup);
@@ -164,14 +174,14 @@ export function createFileProducerSession(options: {
       if (payload.kind !== 'article-watcher-producer-v1' || payload.scope !== scope || payload.checkpoint.key !== key ||
           payload.checkpoint.setupDigest !== digest(setup) || payload.databaseId !== setup.databaseId ||
           payload.sourceSha !== setup.sourceSha || payload.rowDigest !== checkpointRowDigest(payload.checkpoint)) fail('JOURNAL_BINDING_INVALID');
-      await options.validateCheckpoint(payload.checkpoint, payload.proof);
+      await options.validateCheckpoint(payload.checkpoint, payload.proof, 'read');
       return structuredClone(payload.checkpoint);
     };
     // Deliberately no finally-unlock: uncertain outcomes require explicit stopped-writer reconciliation.
     const result = await work({ assertOwner, read, async record(checkpoint) {
       await assertOwner();
       if (checkpoint.key !== key || checkpoint.setupDigest !== digest(setup)) fail('JOURNAL_BINDING_INVALID');
-      await options.validateCheckpoint(checkpoint, options.checkpointProof?.());
+      await options.validateCheckpoint(checkpoint, options.checkpointProof?.(), 'record');
       const existing = await read();
       if (existing) {
         if (!isDeepStrictEqual(existing, checkpoint)) fail('IMMUTABLE_CHECKPOINT_CONFLICT');
@@ -221,8 +231,9 @@ export function composeTrustedReady(options: {
   const exclusive = createFileProducerSession({ directory: options.directory, setup, producerKey: options.producerKey,
     assertAuthorization: () => authority.verifySetup(setup),
     checkpointProof: authority.reviewReceipt,
-    async validateCheckpoint(checkpoint, proof) {
-      if (!proof || !isDeepStrictEqual(authority.validateDecision(proof), checkpoint.decision)) fail('EDITOR_JOURNAL_CONFLICT');
+    async validateCheckpoint(checkpoint, proof, purpose) {
+      const verifyDecision = purpose === 'read' ? authority.validateHistoricalDecision : authority.validateDecision;
+      if (!proof || !isDeepStrictEqual(verifyDecision(proof), checkpoint.decision)) fail('EDITOR_JOURNAL_CONFLICT');
     },
     signCheckpoint: options.signCheckpoint,
   });
