@@ -287,6 +287,24 @@ export class LocalArticleJourney {
     return { ...approved, digest: row.manifest_digest! };
   }
 
+  /** Commit an independently journaled approval after its first D1 commit failed. */
+  async recoverTrustedReady(checkpoint: { intakeDigest: string; manifest: string; decision: ReviewDecision }) {
+    const current = await this.row();
+    if (!['needs_attention', 'awaiting_review'].includes(current.state) || current.intake_digest !== checkpoint.intakeDigest ||
+        current.manifest !== null || current.manifest_digest !== null)
+      throw new Error('Pending trusted approval no longer matches the journey');
+    const digest = hash(checkpoint.manifest);
+    this.approvedManifest({ manifest: checkpoint.manifest, manifest_digest: digest });
+    const evidence = JSON.stringify({ decision: checkpoint.decision, manifestDigest: digest });
+    const saved = await this.db.prepare(`UPDATE local_article_journeys
+      SET state = 'ready', manifest = ?, manifest_digest = ?, evidence = ?
+      WHERE job_key = ? AND state IN ('needs_attention', 'awaiting_review') AND intake_digest = ?
+        AND manifest IS NULL AND manifest_digest IS NULL`)
+      .bind(checkpoint.manifest, digest, evidence, this.key, checkpoint.intakeDigest).run();
+    if (!saved.meta.changes) throw new Error('Pending trusted approval changed before recovery');
+    return this.row();
+  }
+
   async verifyArchivedPackage() {
     return this.verifyReleasedPackage('archived');
   }
