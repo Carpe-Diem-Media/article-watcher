@@ -266,7 +266,7 @@ describe('WordPress and Teams dispatch adapter', () => {
     ` });
     expect(server.status, server.stderr).toBe(0);
     expect(JSON.parse(server.stdout)).toEqual({ error: 'Image, draft, uniqueness or permission check failed' });
-    await expect(provider.verifyNotification(providerKey(company1), post)).resolves.toBeUndefined();
+    await expect(provider.verifyNotification(providerKey(company1), post)).resolves.toBe('sent-message-id');
     expect((await provider.inspect()).notification).toEqual({ count: 1, postId: post, messageId: 'sent-message-id' });
   });
 
@@ -303,6 +303,16 @@ describe('WordPress and Teams dispatch adapter', () => {
     changedCard.attachments[0].content.actions.push({ type: 'Action.OpenUrl', title: 'Other', url: `${origin}/other` });
     const changed = harness(company1, data1, { cards: [[changedCard]] });
     await expect(changed.factory().verifyNotification(providerKey(company1), 101)).rejects.toThrow(/conflicting/);
+
+    const conflictOnlyCard = structuredClone(card);
+    conflictOnlyCard.attachments[0].content.body[1].text =
+      conflictOnlyCard.attachments[0].content.body[1].text.replace(company1.manifestDigest, '0'.repeat(64));
+    const conflictOnly = harness(company1, data1, {
+      existingDraft: true, existingMedia: true, existingPromo: true, cards: [[conflictOnlyCard]],
+    });
+    await expect(conflictOnly.factory().writes.notify(conflictOnly.env, conflictOnly.client, 'article.txt',
+      101, formattedFor(article1), '', '')).rejects.toThrow(/Teams card identity/);
+    expect(conflictOnly.writes()).toBe(0);
 
     const pages = harness(company1, data1, { pages: Array.from({ length: 20 }, () => ({
       value: [], next: 'https://graph.microsoft.com/v1.0/teams/team-id/channels/channel-id/messages?$skip=next',

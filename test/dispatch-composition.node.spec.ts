@@ -1,7 +1,10 @@
-import { chmod, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readDispatchRecoverySnapshot, dispatchRecoverySnapshotDigest, type Entry } from '../src/ready-dispatch';
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { openLocalDatabase } from '../src/external-e2e-database';
 import { composeTrustedReady } from '../src/trusted-ready-provider';
@@ -24,16 +27,17 @@ const signed = (payload: unknown, key: ReturnType<typeof generateKeyPairSync>['p
 const json = (value: unknown, status = 200, headers?: Record<string, string>) =>
   Response.json(value, { status, headers });
 
-async function temp() {
-  const directory = await mkdtemp(join(tmpdir(), 'vaw46-composition-'));
+async function temp(sharedDirectory?: string) {
+  const directory = sharedDirectory ?? await mkdtemp(join(tmpdir(), 'vaw46-composition-'));
   await chmod(directory, 0o700);
-  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  if (!sharedDirectory) cleanup.push(() => rm(directory, { recursive: true, force: true }));
   const local = await openLocalDatabase(join(directory, 'd1'));
   cleanup.push(local.close);
   return { directory, db: local.db };
 }
 
 type World = Awaited<ReturnType<typeof world>>;
+type ReadyFile = World['readyItems'] extends Map<string, infer File> ? File : never;
 async function setupFor(company: 'company-1' | 'company-2') {
   const index = company === 'company-1' ? 1 : 2;
   const job = `e2e-20261123-company-${index}`;
@@ -161,8 +165,8 @@ async function world(setup: ReadySetup, source: Uint8Array[], db: D1Database, di
     archiveMoves: () => archiveMoves, loseNextMoveResponse: () => { loseMoveResponse = true; } };
 }
 
-async function preparedPair() {
-  const local = await temp();
+async function preparedPair(sharedDirectory?: string) {
+  const local = await temp(sharedDirectory);
   const keys = { authority: generateKeyPairSync('ed25519'), editor: generateKeyPairSync('ed25519'),
     producer: generateKeyPairSync('ed25519') };
   const [first, second] = await Promise.all([setupFor('company-1'), setupFor('company-2')]);
@@ -296,13 +300,13 @@ function providerTransports(f: Awaited<ReturnType<typeof preparedPair>>) {
   };
 }
 
-function composition(f: Awaited<ReturnType<typeof preparedPair>>, transports = providerTransports(f)) {
+function composition(f: Awaited<ReturnType<typeof preparedPair>>, transports = providerTransports(f), attemptId = 'attempt-vaw46-offline') {
   const now = Date.parse('2026-11-25T00:00:00Z');
   const approval = JSON.stringify(f.entries);
   const approvalDigest = hash(approval);
   const keys = { approval: generateKeyPairSync('ed25519'), execution: generateKeyPairSync('ed25519'),
     evidence: generateKeyPairSync('ed25519') };
-  const attempt = { id: 'attempt-vaw46-offline', operator: 'operator', sourceSha: 'b'.repeat(40), approvalDigest,
+  const attempt = { id: attemptId, operator: 'operator', sourceSha: 'b'.repeat(40), approvalDigest,
     keys: f.entries.map(entry => `package:${entry.setup.company}:${entry.setup.job}`), validFrom: now - 1000,
     expiresAt: now + 86_400_000, effects: ['draft', 'media', 'promotion', 'teams', 'archive'] };
   const approvalReceipt = signed({ kind: 'article-watcher-dispatch-approval-v1', databaseId: 'pilot-d1',
@@ -425,4 +429,167 @@ it('holds a lost archive response and never repeats the move on replay', async (
   await expect(dispatch.run()).rejects.toThrow('DISPATCH_OWNERSHIP_BUSY');
   expect([...built.transports.states].map(([company, state]) => [company, state.writes])).toEqual(writes);
   expect(f.worlds.map(value => value.archiveMoves())).toEqual([1, 1]);
+});
+
+it('rejects a replacement Teams message during terminal replay', async () => {
+  const f = await preparedPair();
+  const built = composition(f);
+  expect((await built.create().run()).every(item => item.status === 'fulfilled' && item.value.outcome === 'archived')).toBe(true);
+  built.transports.states.get('company-2')!.cards[0].id = 'replacement-message';
+  await expect(built.create().run()).rejects.toThrow(/Teams.*identity/);
+});
+
+it.each([999, null])('rejects durable attachment ID %s during terminal replay', async attachmentId => {
+  const f = await preparedPair();
+  const built = composition(f);
+  expect((await built.create().run()).every(item => item.status === 'fulfilled' && item.value.outcome === 'archived')).toBe(true);
+  await f.db.prepare('UPDATE article_jobs SET wp_attachment_id = ? WHERE client_slug = ?').bind(attachmentId, 'company-2').run();
+  await expect(built.create().run()).rejects.toThrow(/WordPress draft/);
+});
+
+it('rejects a regular file occupying the company 2 archive name before provider writes', async () => {
+  const f = await preparedPair();
+  const built = composition(f);
+  const dispatch = built.create({ graph(entry) {
+    const transport = built.options.graph(entry);
+    return { ...transport, async graph(url, init) {
+      if (entry.setup.company === 'company-2' && new URL(url).pathname.endsWith('/company-2-archive/children'))
+        return json({ value: [{ id: 'archive-collision', name: entry.setup.job.toUpperCase(),
+          eTag: 'collision', file: {}, size: 1,
+          parentReference: { id: entry.setup.destination.archiveParent, driveId: entry.setup.destination.drive } }] });
+      return transport.graph(url, init);
+    } };
+  } });
+  await expect(dispatch.run()).rejects.toThrow(/colli/i);
+  for (const state of built.transports.states.values())
+    expect(state.writes).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0 });
+});
+
+const childDirectory = process.env.VAW46_INTERRUPTED_DISPATCH_DIRECTORY;
+it.skipIf(!childDirectory)('records both claims in the interrupted dispatch subprocess', async () => {
+  const f = await preparedPair(childDirectory!);
+  const built = composition(f);
+  const db = {
+    prepare(sql: string) {
+      const statement = f.db.prepare(sql);
+      if (!sql.includes('AND NOT EXISTS (SELECT 1 FROM article_jobs WHERE file_id = ?)')) return statement;
+      return {
+        bind(...args: unknown[]) {
+          return { async run() {
+            await statement.bind(...args).run();
+            throw new Error('Simulated interruption after durable claim');
+          } };
+        },
+      };
+    },
+  } as D1Database;
+  const result = await built.create({ db }).run();
+  expect(result.map(item => item.status === 'rejected' ? item.reason.message : item.status))
+    .toEqual(Array(2).fill('Simulated interruption after durable claim'));
+  for (const state of built.transports.states.values())
+    expect(state.writes).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0 });
+  await writeFile(join(f.directory, 'stopped-dispatch-fixture.json'), JSON.stringify({
+    entries: f.entries, attemptId: built.attempt.id, approvalReceipt: built.options.approvalReceipt,
+    approvalSigner: built.options.approvalKey.export({ type: 'spki', format: 'pem' }),
+    producer: f.keys.producer.publicKey.export({ type: 'spki', format: 'pem' }),
+    editor: f.keys.editor.publicKey.export({ type: 'spki', format: 'pem' }),
+    ready: f.worlds.map(world => [...world.readyItems.values()].map(file => ({ ...file, bytes: [...file.bytes] }))),
+  }), { mode: 0o600 });
+});
+
+it.skipIf(!!childDirectory)('resumes both claims from a stopped dispatch process through the real importer', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'vaw46-stopped-dispatch-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  await promisify(execFile)(process.execPath, ['node_modules/vitest/vitest.mjs', '--config', 'vitest.node.config.mts',
+    '--run', 'test/dispatch-composition.node.spec.ts', '-t', 'records both claims in the interrupted dispatch subprocess'],
+  { env: { ...process.env, VAW46_INTERRUPTED_DISPATCH_DIRECTORY: directory }, timeout: 30_000 });
+  const saved = JSON.parse(await readFile(join(directory, 'stopped-dispatch-fixture.json'), 'utf8')) as {
+    entries: Entry[]; attemptId: string; producer: string; editor: string;
+    approvalReceipt: DispatchCompositionOptions['approvalReceipt']; approvalSigner: string;
+    ready: Array<Array<Omit<ReadyFile, 'bytes'> & { bytes: number[] }>>;
+  };
+  const local = await openLocalDatabase(join(directory, 'd1'), true);
+  cleanup.push(local.close);
+  const keys = { authority: generateKeyPairSync('ed25519'),
+    producer: { ...generateKeyPairSync('ed25519'), publicKey: createPublicKey(saved.producer) },
+    editor: { ...generateKeyPairSync('ed25519'), publicKey: createPublicKey(saved.editor) } };
+  const pair = saved.entries.map(entry => entry.setup) as [ReadySetup, ReadySetup];
+  const worlds = await Promise.all(saved.entries.map(async ({ setup }, index) => {
+    const { source } = await setupFor(setup.company as 'company-1' | 'company-2');
+    const restored = await world(setup, source, local.db, directory, pair, keys);
+    for (const file of saved.ready[index]) restored.readyItems.set(file.id, { ...file, bytes: Uint8Array.from(file.bytes) });
+    return restored;
+  }));
+  const f = { directory, db: local.db, keys, entries: saved.entries, worlds };
+  const resumed = composition(f, providerTransports(f), 'fresh-recovery-attempt');
+  const recoveryKey = generateKeyPairSync('ed25519');
+  const recoveries: NonNullable<DispatchCompositionOptions['recoveries']> = {};
+  const ownershipRecoveries: typeof recoveries = {};
+  const recoveryEvidence: typeof recoveries = {};
+  const now = resumed.options.now();
+  const times = { issuedAt: now - 100, expiresAt: now + 10_000 };
+  for (const [index, entry] of f.entries.entries()) {
+    const { setup } = entry;
+    const key = resumed.attempt.keys[index];
+    const snapshot = await readDispatchRecoverySnapshot(f.db, key);
+    expect(snapshot.claim).toBeTruthy();
+    expect(snapshot.job).toBeNull();
+    const lockScope = hash(JSON.stringify({ namespace: 'article-watcher-dispatch-v1', databaseId: setup.databaseId, company: setup.company, job: setup.job }));
+    const lock = await readFile(join(directory, 'dispatch-' + lockScope + '.lock'));
+    const binding = { databaseId: setup.databaseId, key, operator: setup.operator };
+    const ownership = signed({ kind: 'dispatch-ownership-recovery-v1', ...binding, lockDigest: hash(lock),
+      stoppedWriter: true, ...times }, recoveryKey.privateKey);
+    ownershipRecoveries[key] = ownership;
+    const ordered = <T extends { id: string }>(items: T[]) => items.sort((a, b) => a.id.localeCompare(b.id));
+    const inventory = ordered([...worlds[index].readyItems.values()]).map(file => ({
+      id: file.id, parent: file.parentReference.id, name: file.name, etag: file.eTag, size: file.size, sha256: hash(file.bytes),
+    }));
+    const rawInventory = ordered([...setup.originals]).map(({ id, parent, name, etag, size, sha256 }) =>
+      ({ id, parent, name, etag, size, sha256 }));
+    const readbackDigest = hash(JSON.stringify({
+      inspection: { draft: null, notification: { count: 0 } },
+      location: { state: 'ready', folder: { id: setup.ready.id, parent: setup.ready.parent, name: setup.job,
+        etag: worlds[index].folders.get(setup.ready.id)!.eTag }, inventory, rawInventory },
+    }));
+    const decision = { ...binding, sourceSha: resumed.attempt.sourceSha, approvalDigest: resumed.approvalDigest,
+      attemptId: resumed.attempt.id, ...times, checkpointDigest: dispatchRecoverySnapshotDigest(snapshot),
+      readbackDigest, settledEffects: resumed.attempt.effects, settledEvidenceRefs: ['offline-claim-only-readback'] };
+    recoveries[key] = signed({ kind: 'dispatch-recovery-v1', ...decision, originalAttemptId: saved.attemptId,
+      previousRecoveryAttempts: [], previousOwnerStopped: true, lockRecoveryReceiptDigest: hash(JSON.stringify(ownership)),
+      plan: { recoveryAttemptId: 'recover-' + setup.company, remainingEffects: resumed.attempt.effects } },
+    recoveryKey.privateKey);
+    const current = await resumed.options.currentAuthority({ approval: resumed.approval, approvalDigest: resumed.approvalDigest,
+      attempt: resumed.attempt, entry, key });
+    recoveryEvidence[key] = signed({ ...JSON.parse(current.payload), ...decision,
+      kind: 'article-watcher-dispatch-recovery-evidence-v1' }, resumed.authorityKeys.evidence.privateKey);
+  }
+  const dispatch = resumed.create({ approvalReceipt: saved.approvalReceipt, approvalKey: createPublicKey(saved.approvalSigner),
+    recoveryKey: recoveryKey.publicKey, recoveries, ownershipRecoveries, recoveryEvidence });
+  for (const key of resumed.attempt.keys) await dispatch.releaseStoppedOwner(key);
+  const first = await dispatch.run();
+  expect(first.map(item => item.status === 'rejected' ? item.reason.message : item.value.outcome))
+    .toEqual(['archived', 'archived']);
+  for (const key of resumed.attempt.keys) {
+    const snapshot = await readDispatchRecoverySnapshot(f.db, key);
+    expect(snapshot.job?.status).toBe('archived');
+    expect(snapshot.journey?.state).toBe('awaiting_editor');
+    expect(snapshot.events.filter(event => event.stage === 'dispatch:recovered')).toHaveLength(1);
+  }
+  expect(await dispatch.run()).toEqual(first);
+  for (const state of resumed.transports.states.values())
+    expect(state.writes).toEqual({ draft: 1, media: 1, promotion: 1, teams: 1 });
+  expect(worlds.map(world => world.archiveMoves())).toEqual([1, 1]);
+}, 40_000);
+
+
+it('rejects a second Teams card for the same scoped job with a conflicting digest', async () => {
+  const f = await preparedPair();
+  const built = composition(f);
+  const dispatch = built.create();
+  expect((await dispatch.run()).every(item => item.status === 'fulfilled' && item.value.outcome === 'archived')).toBe(true);
+  const entry = f.entries[1];
+  const cards = built.transports.states.get(entry.setup.company)!.cards;
+  const attachments = JSON.parse(JSON.stringify(cards[0].attachments).replace(entry.manifestDigest, '0'.repeat(64)));
+  cards.push({ id: 'conflicting-card', attachments });
+  await expect(dispatch.run()).rejects.toThrow(/Teams card identity/);
 });

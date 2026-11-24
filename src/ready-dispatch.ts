@@ -63,7 +63,7 @@ export interface BoundProviders {
   wordpress: Pick<LocalWordPress, 'findDraft' | 'verifyDraft'>;
   writes: MutationProviders;
   /** Verify the exact card, edit link and uniqueness with complete bounded pagination. */
-  verifyNotification(key: string, postId: number): Promise<void>;
+  verifyNotification(key: string, postId: number): Promise<string>;
   /** Independent bounded read-back used only by the explicit recovery path. */
   inspect?(): Promise<DispatchInspection>;
   /** Conditional move of the same ID from the supplied parent and revision. */
@@ -186,6 +186,28 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         !matching(atReady ? archive : ready).length, 'Prepared folder missing or collides with archive');
       return atReady ? 'ready' as const : 'archived' as const;
     };
+    const readNotificationIdentity = async (postId: number) => {
+      const result = await deps.db.prepare(`SELECT stage, evidence FROM local_article_events
+        WHERE job_key = ? AND stage IN ('dispatch:notification_verified', 'dispatch:recovered')
+        ORDER BY sequence LIMIT 201`).bind(key).all<{ stage: string; evidence: string }>();
+      requireMatch(result.results.length <= 200, 'Teams identity history exceeds its bound');
+      let messageId: string | undefined;
+      for (const event of result.results) {
+        const evidence = JSON.parse(event.evidence);
+        const identity = event.stage === 'dispatch:recovered' ?
+          { messageId: evidence.plan?.notificationMessageId, postId: evidence.plan?.observedPostId } : evidence;
+        if (identity.messageId === undefined && event.stage === 'dispatch:recovered') continue;
+        requireMatch(typeof identity.messageId === 'string' && identity.messageId && identity.postId === postId &&
+          (messageId === undefined || messageId === identity.messageId), 'Conflicting durable Teams message identity');
+        messageId = identity.messageId;
+      }
+      return messageId;
+    };
+    const verifyDurableNotification = async (postId: number) => {
+      const expected = await readNotificationIdentity(postId);
+      requireMatch(expected && await provider.verifyNotification(key, postId) === expected,
+        'Teams message identity does not match durable evidence');
+    };
     const guardedRead = async (folder: string, name: string) => {
       const raw = folder === rawPath;
       const id = raw ? setup.raw.id : setup.ready.id;
@@ -221,7 +243,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
             const job = await readJob();
             requireMatch(job?.notification_status === 'sent' && job.wp_post_id, 'Archive recovery requires confirmed notification');
             await provider.wordpress.verifyDraft(job, manifest);
-            await provider.verifyNotification(key, job.wp_post_id);
+            await verifyDurableNotification(job.wp_post_id);
             return;
           }
           const folder = await provider.folder(setup.ready.id);
@@ -231,7 +253,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           const { manifest } = await preflight(false);
           requireMatch(job?.notification_status === 'sent' && job.wp_post_id, 'Archive requires confirmed notification');
           await provider.wordpress.verifyDraft(job, manifest);
-          await provider.verifyNotification(key, job.wp_post_id);
+          await verifyDurableNotification(job.wp_post_id);
           await guard('archive');
           await provider.move(folder, d.archiveParent);
         },
@@ -247,8 +269,14 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           await provider.writes.writePromotion(...args);
         },
         notify: guarded('teams', async (...args) => {
+          const postId = args[3];
+          requireMatch(!await readNotificationIdentity(postId), 'Teams message identity already recorded');
           await provider.writes.notify(...args);
-          await provider.verifyNotification(key, args[3]);
+          const messageId = await provider.verifyNotification(key, postId);
+          requireMatch(typeof messageId === 'string' && messageId, 'Teams message identity missing');
+          await authorize(key, 'teams');
+          await deps.db.prepare('INSERT INTO local_article_events (job_key, stage, evidence) VALUES (?, ?, ?)')
+            .bind(key, 'dispatch:notification_verified', JSON.stringify({ postId, messageId })).run();
         }),
       }, {
         findDraft: async (key, digest) => {
@@ -358,6 +386,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       } else requireMatch(!observed, 'Recovery omitted the existing WordPress draft identity');
       if (current?.wp_post_id !== null && current?.wp_post_id !== undefined)
         requireMatch(observed?.postId === current.wp_post_id, 'D1 and WordPress draft identities differ');
+      if (current?.wp_attachment_id != null)
+        requireMatch(observed?.attachmentId === current.wp_attachment_id, 'D1 and WordPress attachment identities differ');
       if (recoveryPlan.observedAttachmentId !== undefined)
         requireMatch(Number.isSafeInteger(recoveryPlan.observedAttachmentId) && recoveryPlan.observedAttachmentId > 0 &&
           observed?.attachmentId === recoveryPlan.observedAttachmentId && observed.mediaVerified,
@@ -390,8 +420,12 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         const postId = recoveryPlan.observedPostId ?? current?.wp_post_id;
         requireMatch(postId, 'Recovered Teams card has no bound draft');
         await provider.wordpress.verifyDraft({ ...((current ?? {}) as ArticleJob), wp_post_id: postId,
+          wp_attachment_id: recoveryPlan.observedAttachmentId ?? current?.wp_attachment_id ?? null,
+          media_status: recoveryPlan.observedAttachmentId ? 'attached' : current?.media_status,
           file_id: key, source_etag: manifestDigest } as ArticleJob, verified.manifest);
-        await provider.verifyNotification(key, postId);
+        const durableId = await readNotificationIdentity(postId);
+        requireMatch(await provider.verifyNotification(key, postId) === recoveryPlan.notificationMessageId &&
+          (!durableId || durableId === recoveryPlan.notificationMessageId), 'Recovery Teams message identity changed');
       }
     }
     const repairRecoveryCheckpoint = async () => {
@@ -408,44 +442,45 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       requireMatch(dispatchRecoverySnapshotDigest(latest) === dispatchRecoverySnapshotDigest(recoverySnapshotValue),
         'D1 recovery snapshot changed before checkpoint repair');
       const expected = latest.job;
-      if (!expected) return;
       const changes: Partial<ArticleJob> = {};
-      if (recoveryPlan.observedAttachmentId !== undefined) {
-        requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
-          expected.image_file_id && expected.image_move_status !== 'moved', 'D1 media checkpoint conflicts with recovery evidence');
-        changes.wp_attachment_id = recoveryPlan.observedAttachmentId;
-        changes.media_status = 'attached';
-      } else if (expected.media_status === 'needs_attention' && recoveryPlan.remainingEffects.includes('media')) {
-        requireMatch(expected.wp_post_id && expected.image_file_id && !recoveryInspection.draft?.attachmentId,
-          'Uncertain media effect cannot be retried');
-        changes.media_status = 'pending';
-      }
-      if (recoveryPlan.promotionVerified) {
-        requireMatch(expected.wp_post_id && recoveryInspection.draft?.promotionVerified,
-          'D1 promotion checkpoint conflicts with recovery evidence');
-        changes.promo_status = 'written';
-      }
-      if (recoveryPlan.notificationMessageId) {
-        requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
-          recoveryInspection.draft?.mediaVerified && recoveryInspection.draft.promotionVerified,
-        'Confirmed notification lacks a complete verified draft');
-        changes.notification_status = 'sent';
-        changes.status = 'archive_pending';
-        changes.last_error = null;
-      }
-      if (expected.status === 'needs_attention') {
-        if (recoveryPlan.notificationMessageId) changes.status = 'archive_pending';
-        else if (changes.media_status === 'pending' || changes.media_status === 'attached' || changes.promo_status === 'written')
-          changes.status = expected.wp_post_id ? 'media_complete' : 'claimed';
-        else if (recoveryPlan.observedPostId !== undefined || recoveryPlan.remainingEffects.includes('draft')) {
-          requireMatch(expected.attempts < 5, 'Dispatch attempt limit prevents recovery continuation');
-          changes.status = expected.wp_post_id || recoveryPlan.observedPostId ? 'draft_created' : 'claimed';
+      if (expected) {
+        if (recoveryPlan.observedAttachmentId !== undefined) {
+          requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
+            expected.image_file_id && expected.image_move_status !== 'moved', 'D1 media checkpoint conflicts with recovery evidence');
+          changes.wp_attachment_id = recoveryPlan.observedAttachmentId;
+          changes.media_status = 'attached';
+        } else if (expected.media_status === 'needs_attention' && recoveryPlan.remainingEffects.includes('media')) {
+          requireMatch(expected.wp_post_id && expected.image_file_id && !recoveryInspection.draft?.attachmentId,
+            'Uncertain media effect cannot be retried');
+          changes.media_status = 'pending';
         }
-        else requireMatch(false, 'Recovery cannot resume this attention checkpoint');
+        if (recoveryPlan.promotionVerified) {
+          requireMatch(expected.wp_post_id && recoveryInspection.draft?.promotionVerified,
+            'D1 promotion checkpoint conflicts with recovery evidence');
+          changes.promo_status = 'written';
+        }
+        if (recoveryPlan.notificationMessageId) {
+          requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
+            recoveryInspection.draft?.mediaVerified && recoveryInspection.draft.promotionVerified,
+          'Confirmed notification lacks a complete verified draft');
+          changes.notification_status = 'sent';
+          changes.status = 'archive_pending';
+          changes.last_error = null;
+        }
+        if (expected.status === 'needs_attention') {
+          if (recoveryPlan.notificationMessageId) changes.status = 'archive_pending';
+          else if (changes.media_status === 'pending' || changes.media_status === 'attached' || changes.promo_status === 'written')
+            changes.status = expected.wp_post_id ? 'media_complete' : 'claimed';
+          else if (recoveryPlan.observedPostId !== undefined || recoveryPlan.remainingEffects.includes('draft')) {
+            requireMatch(expected.attempts < 5, 'Dispatch attempt limit prevents recovery continuation');
+            changes.status = expected.wp_post_id || recoveryPlan.observedPostId ? 'draft_created' : 'claimed';
+          }
+          else requireMatch(false, 'Recovery cannot resume this attention checkpoint');
+        }
+        changes.lease_until = null;
+        changes.retry_after = null;
       }
-      changes.lease_until = null;
-      changes.retry_after = null;
-      const updated = Object.keys(changes).some(name => {
+      const updated = expected && Object.keys(changes).some(name => {
         const keyName = name as keyof ArticleJob;
         return changes[keyName] !== expected[keyName];
       });
@@ -535,7 +570,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         processed?.etag === manifestDigest && processed.status === 'draft_created' && processed.wp_post_id === job.wp_post_id,
       'Terminal import not confirmed');
       await provider.wordpress.verifyDraft(job, manifest);
-      await provider.verifyNotification(key, job.wp_post_id);
+      await verifyDurableNotification(job.wp_post_id);
       return job;
     };
     if (terminal) await verifyTerminal();

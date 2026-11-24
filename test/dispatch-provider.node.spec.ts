@@ -40,7 +40,7 @@ function options(overrides: Partial<DispatchCompositionOptions> = {}): DispatchC
   const approval = JSON.stringify(entries);
   const approvalDigest = digest(approval);
   const keys = entries.map(value => `package:${value.setup.company}:${value.setup.job}`);
-  const sourceSha = 'f'.repeat(40);
+  const sourceSha = 'a'.repeat(40);
   const approvalReceipt = receipt({ kind: 'article-watcher-dispatch-approval-v1', databaseId: 'fixture-d1',
     sourceSha: 'a'.repeat(40), approvalDigest, operator: 'fixture-operator', approval });
   const executionReceipt = receipt({ kind: 'article-watcher-dispatch-execution-v1', id: 'fixture-attempt',
@@ -151,4 +151,16 @@ it('rejects an expired nonterminal execution before provider binding', async () 
   await expect(composition.run()).rejects.toThrow('EXECUTION_AUTHORIZATION_EXPIRED');
   expect(base.graph).not.toHaveBeenCalled();
   expect(base.wordpressTeams).not.toHaveBeenCalled();
+});
+
+it('rejects independently signed approval and execution receipts for different source commits before I/O', () => {
+  const sourceSha = 'f'.repeat(40);
+  const value = options({ sourceSha });
+  value.executionReceipt = receipt({ ...JSON.parse(value.executionReceipt.payload), sourceSha }, execution.privateKey);
+  const prepare = vi.spyOn(value.db, 'prepare');
+  expect(() => createDispatchComposition(value)).toThrow('DISPATCH_APPROVAL_BINDING_INVALID');
+  expect(prepare).not.toHaveBeenCalled();
+  expect(value.currentAuthority).not.toHaveBeenCalled();
+  expect(value.graph).not.toHaveBeenCalled();
+  expect(value.wordpressTeams).not.toHaveBeenCalled();
 });

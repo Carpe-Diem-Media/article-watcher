@@ -141,7 +141,7 @@ async function fixture() {
       wordpress: { findDraft: async () => null, verifyDraft: async () => {} },
       writes: { createDraft: vi.fn(async () => 1001), attachImage: vi.fn(async () => 2001),
         writePromotion: vi.fn(async () => {}), notify: vi.fn(async () => {}) },
-      verifyNotification: vi.fn(async () => {}), inspect: vi.fn(async () => structuredClone(recoveryInspection)),
+      verifyNotification: vi.fn(async () => 'message-1'), inspect: vi.fn(async () => structuredClone(recoveryInspection)),
       move: vi.fn(async current => { folders.set(setup.ready.id, { ...current, parent: setup.destination.archiveParent }); }),
     };
     providerByCompany.set(setup.company, provider);

@@ -393,7 +393,15 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         const attachments = Array.isArray(message.attachments) ? message.attachments as JsonRecord[] : [];
         const adaptive = attachments.filter(attachment => attachment.contentType === 'application/vnd.microsoft.card.adaptive');
         const texts = encodeCardText(adaptive);
-        if (!texts.some(text => text.includes(`Article Watcher ${JSON.stringify(cardIdentity)}`))) continue;
+        if (!texts.some(text => {
+          if (!text.startsWith('Article Watcher ')) return false;
+          try {
+            const identity = JSON.parse(text.slice('Article Watcher '.length)) as Partial<typeof cardIdentity> | null;
+            return identity?.key === key || (identity?.company === setup.company && identity.job === setup.job);
+          } catch {
+            return text.includes(JSON.stringify(key));
+          }
+        })) continue;
         assert(attachments.length === 1 && adaptive.length === 1, 'Teams card attachment is ambiguous');
         let card = adaptive[0].content;
         if (typeof card === 'string') {
@@ -419,6 +427,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
     assert(sourceKey === key && Number.isSafeInteger(postId) && postId > 0, 'Notification binding changed');
     const matches = await listMatchingCards(postId);
     assert(matches.length === 1 && matches[0].postId === postId, 'Teams card is missing, duplicate or mismatched');
+    return matches[0].id;
   };
 
   const inspect = async (): Promise<DispatchInspection> => {
@@ -435,7 +444,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         Number(draftRecord.category[0]) === destination.category,
       'Existing WordPress draft content or provenance conflicts');
       const media = await findMediaDetails(postId);
-    if (inputs.image && media) assert(Number.isSafeInteger(Number(media.id)) && Number(media.id) > 0 &&
+      if (inputs.image && media) assert(Number.isSafeInteger(Number(media.id)) && Number(media.id) > 0 &&
         media.etag === inputs.image.sourceETag && media.source === inputs.image.sourceId && media.status === 'inherit' && media.mime === 'image/jpeg' &&
         media.name === inputs.image.name && Number(media.parent) === postId &&
         Number(media.thumbnail) === Number(media.id) && media.hash === inputs.image.sha256 &&
@@ -471,7 +480,8 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         'Draft verification is outside the approved package');
       const result = await inspect();
       assert(result.draft?.postId === job.wp_post_id && result.draft.promotionVerified &&
-        result.draft.mediaVerified, 'WordPress draft did not match the approved package');
+        result.draft.mediaVerified && result.draft.attachmentId === job.wp_attachment_id &&
+        job.media_status === (inputs.image ? 'attached' : 'missing'), 'WordPress draft did not match the approved package');
     },
   };
 
@@ -597,7 +607,6 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       await guard('teams');
       // An error or lost response is uncertain. The caller must hold this attempt and inspect read-back.
       await send(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-      await verifyNotification(key, postId);
     },
   };
 

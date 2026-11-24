@@ -214,7 +214,8 @@ function keyFor(entry: Entry) { return preparedArticleKey(entry.setup.company, e
 function validateApproval(options: DispatchCompositionOptions, entries: Entry[], approvalDigest: string) {
   const value = signed<ApprovalPayload>(options.approvalReceipt, options.approvalKey);
   if (value.kind !== 'article-watcher-dispatch-approval-v1' || value.databaseId !== options.databaseId ||
-      !/^[a-f0-9]{40}$/.test(value.sourceSha) || value.sourceSha !== entries[0]!.setup.sourceSha || value.approvalDigest !== approvalDigest ||
+      value.sourceSha !== options.sourceSha || value.sourceSha !== entries[0]!.setup.sourceSha ||
+      value.approvalDigest !== approvalDigest ||
       value.approval !== options.approval || !value.operator ||
       entries.some(entry => entry.setup.operator !== value.operator || entry.setup.databaseId !== value.databaseId ||
         entry.setup.sourceSha !== value.sourceSha)) fail('DISPATCH_APPROVAL_BINDING_INVALID');

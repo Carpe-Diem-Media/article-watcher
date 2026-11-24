@@ -47,3 +47,10 @@ Recovery, final changed-file inventory and exact-candidate verification evidence
 | Terminal | Current read authority and matching provider and D1 records | Read back the existing result | Fail closed on drift | Same result with zero mutations |
 
 Call `releaseStoppedOwner(key)` under separate signed stopped-writer authority before resuming a held dispatch from a new process. The ownership receipt binds the previous lock. The recovery decision binds the exact D1 snapshot, provider read-back, prior attempt and audit history. Fresh independent evidence must corroborate those digests and the settled effects. A continuation may use only the effects named by both the current execution receipt and the recovery decision. The dispatcher checks the signed recovery window again at checkpoint repair and mutation boundaries.
+
+
+## Durable read-back evidence
+
+The dispatcher records the verified Teams message ID and WordPress post ID in the existing event history before the importer can mark notification as sent. Recovery records an adopted message in the guarded recovery event. Archive and terminal replay compare the approved draft's attachment ID with the D1 checkpoint and the current Teams message ID with the recorded identity. A waiver requires a null attachment ID. Card discovery starts with the scoped job so a conflicting manifest digest cannot hide a duplicate.
+
+The offline stopped-writer test prepares both signed READY packages in a separate process, interrupts dispatch immediately after the durable claims and waits for that process to exit. It reopens the same isolated D1 state, verifies the provider outcomes and signed receipts, then runs the real importer through both archivals and verifies zero-effect replay. Both claim-only recoveries must record their audit events.

@@ -237,7 +237,11 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
     },
     async folders(parent) {
       assert(parentIds.has(parent), 'Folder listing is outside the approved lanes');
-      return (await list(parent)).filter(item => item.folder && !item.file).map(item =>
+      const items = await list(parent);
+      assert(!items.some(item => (!item.folder || item.file) &&
+        (item.id === setup.ready.id || item.name.toLowerCase() === setup.job.toLowerCase())),
+      'Prepared folder name collides with a non-folder item');
+      return items.filter(item => item.folder && !item.file).map(item =>
         ({ id: item.id, parent, name: item.name, etag: item.eTag }));
     },
     async files(folder) { return fileRecords(folder); },
