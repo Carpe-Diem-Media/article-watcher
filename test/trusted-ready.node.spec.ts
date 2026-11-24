@@ -118,9 +118,9 @@ it.each(['id', 'parent', 'etag', 'missing'] as const)('rejects RAW %s drift befo
 it('reconciles a marker interruption without repeating approval', async () => {
   const f = fixture('company-a', await database());
   const create = f.deps.storage.createReadyFile;
-  f.deps.storage.createReadyFile = async (binding, name, bytes) => {
+  f.deps.storage.createReadyFile = async (binding, name, bytes, assertOwner) => {
     if (name === 'READY') throw new Error('Interrupted before marker');
-    await create(binding, name, bytes);
+    await create(binding, name, bytes, assertOwner);
   };
   await expect(f.run()).rejects.toThrow('Interrupted before marker');
   expect(f.files.has('READY')).toBe(false);
@@ -1300,4 +1300,25 @@ it('does not swallow definitive create denial when identical bytes appear during
   await expect(f.run()).rejects.toThrow('Confirmed conflict');
   expect(f.files.has('READY')).toBe(false);
   expect(f.checkpoint()).toBeNull();
+});
+
+
+it('passes the active session assertion into storage and holds when it rejects', async () => {
+  const db = await database();
+  const f = fixture('company-a', db);
+  const exclusive = f.deps.exclusive;
+  let owner = true;
+  f.deps.exclusive = (key, work) => exclusive(key, session => work({ ...session,
+    assertOwner: async () => { if (!owner) throw Error('OWNERSHIP_LOST'); await session.assertOwner(); },
+  }));
+  f.deps.storage.createReadyFile = async (_, name, bytes, assertOwner) => {
+    expect(typeof assertOwner).toBe('function');
+    owner = false;
+    await assertOwner();
+    await f.write(name, bytes);
+  };
+  await expect(f.run()).rejects.toThrow('OWNERSHIP_LOST');
+  expect(f.write).not.toHaveBeenCalled();
+  expect(f.checkpoint()).toBeNull();
+  expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('needs_attention');
 });

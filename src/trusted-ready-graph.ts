@@ -234,7 +234,8 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
       requireThat(isDeepStrictEqual(binding, setup), 'Graph request binding changed');
       return readReady(name);
     },
-    async createReadyFile(binding, name, bytes) {
+    async createReadyFile(binding, name, bytes, assertOwner) {
+      if (typeof assertOwner !== 'function') throw new DefinitiveReadyCreateError('Active producer session assertion required');
       requireThat(isDeepStrictEqual(binding, setup), 'Graph request binding changed');
       requireThat(readyNames.has(name) &&
         bytes.length > 0 && bytes.length <= maxBytes,
@@ -250,6 +251,7 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
       // establish a successful content commit, even if another file appears.
       let uploadUrl: string;
       try {
+        await assertOwner();
         const response = await transport.graph(itemPath(setup, setup.ready.id) + ':/' + segment(name) + ':/createUploadSession', {
           method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
@@ -262,6 +264,8 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
       }
       try { await checkedFolder(setup.ready.id); }
       catch { throw new DefinitiveReadyCreateError('Graph READY folder changed before upload'); }
+      try { await assertOwner(); }
+      catch { throw new DefinitiveReadyCreateError('Active producer session rejected content upload'); }
       let failure: unknown;
       try {
         const upload = await transport.transfer(uploadUrl, {

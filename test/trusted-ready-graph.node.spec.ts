@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { createTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
 import { canonicalEditorialRevision } from '../src/editorial-preparation';
-import { composeTrustedReady } from '../src/trusted-ready-provider';
+import { composeTrustedReady, createReadyAuthority } from '../src/trusted-ready-provider';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtemp, chmod, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -61,7 +61,8 @@ async function fixture(company = 'company-1') {
     return new Response(source[index]);
   });
   const storage = createTrustedReadyGraphStorage(setup, { graph: request, transfer, transferOrigins: ['https://files.sharepoint.com'] });
-  return { setup, storage, request, transfer, source };
+  const assertOwner = vi.fn(async () => {});
+  return { setup, storage, request, transfer, source, assertOwner };
 }
 
 it.each(['company-1', 'company-2'])('reads only the bound RAW folder and exact originals for %s', async company => {
@@ -93,10 +94,10 @@ it('rejects a folder moved to a different parent', async () => {
 it.each(['manifest.json', 'READY'])('conditionally creates and verifies %s', async name => {
   const f = await writableFixture();
   const bytes = new TextEncoder().encode('exact approved bytes');
-  await f.storage.createReadyFile(f.setup, name, bytes);
+  await f.storage.createReadyFile(f.setup, name, bytes, f.assertOwner);
   expect(await f.storage.readReady(f.setup, name)).toEqual(bytes);
   expect(f.writes()).toBe(1);
-  await expect(f.storage.createReadyFile(f.setup, name, bytes)).rejects.toThrow();
+  await expect(f.storage.createReadyFile(f.setup, name, bytes, f.assertOwner)).rejects.toThrow();
   expect(f.writes()).toBe(1);
 });
 
@@ -227,7 +228,7 @@ it.each(['wrong hash', 'wrong size', 'wrong revision', 'partial pagination', 'ca
       if (init?.method === 'PUT') throw new Error('lost response');
       return response;
     });
-    await f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'));
+    await f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'), f.assertOwner);
     expect(f.writes()).toBe(1);
   }
   if (fault !== 'lost create response') expect(f.writes()).toBe(0);
@@ -264,7 +265,7 @@ it.each(['raw', 'ready'])('rejects a renamed %s folder retaining its ID and pare
     return response;
   });
   if (lane === 'raw') await expect(f.storage.readOriginal(f.setup, f.setup.originals[0].id, 555)).rejects.toThrow();
-  else await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'))).rejects.toThrow();
+  else await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'), f.assertOwner)).rejects.toThrow();
   expect(f.transfer).not.toHaveBeenCalled();
   expect(f.request.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
   expect(f.writes()).toBe(0);
@@ -278,7 +279,7 @@ it.each(['', '   ', undefined, 'bad\nrevision'])('rejects invalid folder revisio
     if (new URL(url).pathname.endsWith('/items/' + f.setup.ready.id)) return json({ ...await response.json(), eTag: revision });
     return response;
   });
-  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'))).rejects.toThrow();
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'), f.assertOwner)).rejects.toThrow();
   expect(f.writes()).toBe(0);
 });
 
@@ -294,7 +295,7 @@ it.each([403, 409, 412])('rejects definitive session HTTP %s even if identical b
     }
     return original(url, init);
   });
-  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toThrow();
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner)).rejects.toThrow();
   expect(f.writes()).toBe(0);
 });
 
@@ -305,14 +306,58 @@ it.each([403, 409, 412])('rejects definitive upload HTTP %s even if identical by
     const response = await transfer(url, init);
     return init?.method === 'PUT' ? new Response(null, { status }) : response;
   });
-  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('same bytes'))).rejects.toThrow();
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('same bytes'), f.assertOwner)).rejects.toThrow();
 });
 
 it('reports an already present artifact as a definitive collision', async () => {
   const f = await writableFixture();
   const bytes = new TextEncoder().encode('same bytes');
-  await f.storage.createReadyFile(f.setup, 'READY', bytes);
-  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toMatchObject({ name: 'Error',
+  await f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner);
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner)).rejects.toMatchObject({ name: 'Error',
     message: 'READY artifact already exists' });
-  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes)).rejects.toBeInstanceOf(DefinitiveReadyCreateError);
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner)).rejects.toBeInstanceOf(DefinitiveReadyCreateError);
+});
+
+
+it.each([
+  ['preliminary reads', 'grant expiry'], ['preliminary reads', 'ownership loss'],
+  ['after POST', 'grant expiry'], ['after POST', 'ownership loss'],
+])('holds on %s with %s before the next mutation', async (stage, fault) => {
+  const f = await writableFixture();
+  let now = 1000, owner = true, posted = false;
+  const authority = generateKeyPairSync('ed25519'), editor = generateKeyPairSync('ed25519');
+  const payload = JSON.stringify({ kind: 'ready-grant-v1', setupDigest: sha(f.setup), operator: f.setup.operator,
+    editor: f.setup.editor, human: true, issuedAt: 900, expiresAt: 1100,
+    permissions: ['raw:read', 'ready:create', 'editor:decide'] });
+  const verifier = createReadyAuthority({ setup: f.setup, authorityKey: authority.publicKey, editorKey: editor.publicKey,
+    now: () => now, grant: { payload, signature: sign(null, Buffer.from(payload), authority.privateKey).toString('base64') },
+    requestDecision: async () => { throw Error('unused'); } });
+  const assertOwner = vi.fn(async () => {
+    await verifier.verifySetup(f.setup);
+    if (!owner) throw Error('OWNERSHIP_LOST');
+  });
+  await assertOwner();
+  const original = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (url, init) => {
+    const response = await original(url, init);
+    if (init?.method === 'POST') posted = true;
+    const expire = stage === 'preliminary reads' ? url.endsWith(':/READY')
+      : posted && url.endsWith('/items/' + f.setup.ready.id);
+    if (expire) { if (fault === 'grant expiry') now = 1200; else owner = false; }
+    return response;
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'), assertOwner))
+    .rejects.toBeInstanceOf(DefinitiveReadyCreateError);
+  expect(f.request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(stage === 'preliminary reads' ? 0 : 1);
+  expect(f.transfer.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  expect(f.writes()).toBe(0);
+  expect(f.files.size).toBe(0);
+});
+
+it('rejects a missing active-session assertion before any provider access', async () => {
+  const f = await writableFixture();
+  await expect(f.storage.createReadyFile(f.setup, 'READY', new TextEncoder().encode('marker'), undefined as any))
+    .rejects.toBeInstanceOf(DefinitiveReadyCreateError);
+  expect(f.request).not.toHaveBeenCalled();
+  expect(f.transfer).not.toHaveBeenCalled();
 });

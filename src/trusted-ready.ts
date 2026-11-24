@@ -56,7 +56,8 @@ export interface PreparationStorage {
   readOriginal(setup: ReadySetup, id: string, maxBytes: number): Promise<Uint8Array>;
   readyNames(setup: ReadySetup): Promise<readonly string[]>;
   readReady(setup: ReadySetup, name: string): Promise<Uint8Array | null>;
-  createReadyFile(setup: ReadySetup, name: string, bytes: Uint8Array): Promise<void>;
+  /** Reassert this active session immediately before every provider mutation. */
+  createReadyFile(setup: ReadySetup, name: string, bytes: Uint8Array, assertOwner: () => Promise<void>): Promise<void>;
 }
 
 export interface ProducerSession {
@@ -140,7 +141,7 @@ class BoundPreparationStore implements LocalPackageStore {
     if (await matches()) return;
     await this.session.assertOwner();
     try {
-      await this.storage.createReadyFile(this.setup, name, bytes);
+      await this.storage.createReadyFile(this.setup, name, bytes, () => this.session.assertOwner());
     } catch (error) {
       if (error instanceof DefinitiveReadyCreateError) throw error;
       await this.folder(this.setup.ready);
