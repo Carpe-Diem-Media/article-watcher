@@ -432,7 +432,6 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       if (!claim || !recoveryPlan || !recoverySnapshotValue || !recoveryInspection) return;
       requireMatch(deps.assertRecoveryOwner, 'Recovery owner assertion is required before checkpoint repair');
       await authorize(key);
-      await deps.assertRecoveryOwner(key);
       const latestInspection = await provider.inspect!();
       requireMatch(isDeepStrictEqual(latestInspection, recoveryInspection), 'Provider recovery read-back changed before checkpoint repair');
       const archivedNow = await location() === 'archived';

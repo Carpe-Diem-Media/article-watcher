@@ -580,7 +580,11 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
     check();
     await current({ key });
     check();
-    return { plan, check };
+    return { plan, check, async recheckReadback() {
+      const latest = await recoveryReadback(entry, provider, provider);
+      if (digest(latest) !== readbackDigest) fail('RECOVERY_READBACK_CHANGED');
+      check();
+    } };
   };
 
   const releaseStoppedOwner = async (key: string) => {
@@ -592,6 +596,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
         const snapshot = await readDispatchRecoverySnapshot(options.db, key);
         const provider = await bind(entry, async () => fail('RECOVERY_READ_ONLY'));
         const validated = await validateRecovery(key, provider, snapshot);
+        await validated.recheckReadback();
         const latest = await readDispatchRecoverySnapshot(options.db, key);
         validated.check();
         return dispatchRecoverySnapshotDigest(latest) === dispatchRecoverySnapshotDigest(snapshot);
@@ -617,7 +622,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
       if (!terminalReplay) fail('EXECUTION_AUTHORIZATION_EXPIRED');
       validateReadOnly(options, entries, approvalDigest, attempt);
     }
-    const recoveryChecks = new Map<string, () => void>();
+    const recoveryChecks = new Map<string, Awaited<ReturnType<typeof validateRecovery>>>();
     let result: Awaited<ReturnType<typeof dispatchReadyPair>>;
     try {
       result = await withDispatchOwnership({ directory: options.directory, databaseId: options.databaseId,
@@ -633,7 +638,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
             authorityPayload(options, evidence, { approval: options.approval, approvalDigest,
               attempt: structuredClone(attempt), ...(key ? { key } : {}), ...(effect ? { effect } : {}),
               ...(key ? { entry: byKey.get(key)! } : {}) }, key ? byKey.get(key) : undefined);
-            if (key) recoveryChecks.get(key)?.();
+            if (key) recoveryChecks.get(key)?.check();
             if (!effect && terminalReplay && options.now() >= attempt.expiresAt)
               validateReadOnly(options, entries, approvalDigest, attempt);
           },
@@ -647,13 +652,17 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
           ...(options.recoveries ? {
             async recover({ key, snapshot, entry }) {
               const provider = await bind(entry, async () => fail('RECOVERY_READ_ONLY'));
-              const { plan, check } = await validateRecovery(key, provider, snapshot);
-              recoveryChecks.set(key, check);
-              return structuredClone(plan);
+              const recovery = await validateRecovery(key, provider, snapshot);
+              recoveryChecks.set(key, recovery);
+              return structuredClone(recovery.plan);
             },
             async assertRecoveryOwner(key: string) {
+              const recovery = recoveryChecks.get(key);
+              if (!recovery) fail('RECOVERY_AUTHORIZATION_REQUIRED');
               await session.assertOwner();
-              recoveryChecks.get(key)?.();
+              await recovery.recheckReadback();
+              await session.assertLockOwner();
+              recovery.check();
             },
           } : {}),
         };
