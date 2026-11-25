@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { isAbsolute, join } from 'node:path';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
@@ -44,6 +45,17 @@ try {
     }
     console.log(JSON.stringify(result));
     if (result.status === 'BLOCKED') process.exitCode = 1;
+  } else if (mode === '--automatic-staging-pilot') {
+    if (args.length !== 1 || !isAbsolute(args[0]) || !args[0].endsWith('.mjs')) throw new Error('Private automatic pilot module required');
+    const { assertAutomaticPilotPair, runAutomaticStagingPilot } = await import('../src/automatic-staging-pilot.ts');
+    const { openLocalDatabase } = await import('../src/external-e2e-database.ts');
+    const pilot = await import(pathToFileURL(args[0]).href);
+    await pilot.withPilot(async options => {
+      assertAutomaticPilotPair(options.setups, options.databaseId);
+      const { db, close } = await openLocalDatabase(join(options.directory, 'd1'));
+      try { console.log(JSON.stringify(await runAutomaticStagingPilot({ ...options, db }))); }
+      finally { await close(); }
+    });
   } else if (mode === '--operator') {
     // Each stage is a separate invocation with exactly one credential-free config. Stages never chain.
     const { runOperatorStage } = await import('../src/operator-execution.ts');

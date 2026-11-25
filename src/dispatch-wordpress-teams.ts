@@ -196,6 +196,34 @@ function nextGraphLink(value: string, expectedPrefix: string): string {
   return url.toString();
 }
 
+function matchesWorkflowCard(card: JsonRecord, expected: {
+  body: { type: string; text: string; weight?: string }[];
+  actions: { type: string; title: string; url: string }[];
+}) {
+  if (isDeepStrictEqual(card, expected)) return true;
+  // Power Automate reserializes as 1.2 and appends its template footer.
+  // The actual pilot texts and action must still match exactly.
+  if (Object.keys(card).length !== 4 || card.type !== 'AdaptiveCard' || card.version !== '1.2' ||
+      !isDeepStrictEqual(card.actions, expected.actions) || !Array.isArray(card.body) || card.body.length !== 4 ||
+      !isDeepStrictEqual(card.body.slice(0, 3), [{ ...expected.body[0], weight: 'bolder' }, ...expected.body.slice(1)]))
+    return false;
+  const footer = card.body[3];
+  const text = footer?.items?.[0]?.text;
+  if (typeof text !== 'string' || !isDeepStrictEqual(footer, { type: 'Container', separator: true, items: [
+    { type: 'TextBlock', size: 'small', text, weight: 'lighter', wrap: true },
+  ] })) return false;
+  const match = /^[^\n]{1,128} used a Workflow template to send this card\. \[Get template\]\((https:\/\/[^\s]+)\)$/.exec(text);
+  if (!match) return false;
+  try {
+    const link = new URL(match[1]);
+    const template = new URL(link.searchParams.get('url') ?? '');
+    return link.origin === 'https://teams.microsoft.com' && !link.username && !link.password && !link.hash &&
+      /^\/l\/task\/[a-f0-9-]{36}$/i.test(link.pathname) && link.searchParams.get('launchAgent') === 'workflowsFooter' &&
+      template.origin === 'https://make.powerautomate.com' && template.pathname === '/teams/store/flowCreation' &&
+      !template.username && !template.password && !template.hash;
+  } catch { return false; }
+}
+
 export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInputs,
   transports: DispatchTransport, guard: (effect: Effect) => Promise<void>): DispatchProviders {
   const { setup } = entry;
@@ -413,7 +441,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         const postMatch = texts.find(text => /^WordPress draft [1-9][0-9]*$/.test(text));
         const candidate = postMatch ? Number(postMatch.slice('WordPress draft '.length)) : NaN;
         const expectedCard = Number.isSafeInteger(candidate) && candidate > 0 ? makeCard(candidate).attachments[0].content : null;
-        assert(expectedCard && (postId === undefined || candidate === postId) && isDeepStrictEqual(cardObject, expectedCard),
+        assert(expectedCard && (postId === undefined || candidate === postId) && matchesWorkflowCard(cardObject, expectedCard),
         'Teams card identity or draft link is conflicting');
         matches.push({ id: message.id, postId: candidate });
       }
@@ -423,9 +451,20 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
     return matches;
   };
 
+  let submittedPostId: number | undefined;
   const verifyNotification = async (sourceKey: string, postId: number) => {
     assert(sourceKey === key && Number.isSafeInteger(postId) && postId > 0, 'Notification binding changed');
-    const matches = await listMatchingCards(postId);
+    let matches = await listMatchingCards(postId);
+    // A successful workflow request can precede the card becoming visible in Graph.
+    // Retry only the exact read and only after this transport submitted the card once.
+    if (submittedPostId === postId) {
+      const deadline = Date.now() + 30_000;
+      while (!matches.length && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        matches = await listMatchingCards(postId);
+      }
+      submittedPostId = undefined;
+    }
     assert(matches.length === 1 && matches[0].postId === postId, 'Teams card is missing, duplicate or mismatched');
     return matches[0].id;
   };
@@ -607,6 +646,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       await guard('teams');
       // An error or lost response is uncertain. The caller must hold this attempt and inspect read-back.
       await send(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      submittedPostId = postId;
     },
   };
 

@@ -87,3 +87,13 @@ Keep the normal Worker CSN and one-file limits, loose-file routing, release flag
 Request independent Master Gate review of this document against the exact PR diff, authority, baseline and CI. Obtain an explicit owner decision on this contract before adding dispatch code. Later implementation needs its own independent review and merge decision. Owner authorization for staging preparation precedes immutable job approval and a separate supervised execution decision. Recovery after expiry requires its own evidence-bound authorization.
 
 READY dispatch acceptance covers only this pilot. A later owner-approved test must start with two RAW packages and independently demonstrate preparation, review, READY release, verified draft handoff, archive and safe replay before declaring a full working draft-only E2E baseline. Production activation and Gate B release remain separate.
+
+## Owner amendment for the automatic staging pilot
+
+The owner's “Execute the Actual E2E Pipeline” decision supersedes the human editor, independent signer and signed receipt requirements for the local automatic entry point and these two fictional jobs. Microsoft 365 permissions and the scoped staging credentials authorize provider access. The service records its own deterministic preparation decision for the exact candidate and report bytes. The owner-only local D1 state and immutable local producer checkpoint bind the result to the approved RAW files and destination pair.
+
+Run `node scripts/external-e2e.mjs --automatic-staging-pilot /absolute/path/to/private-pilot.mjs` with the private bound transports. It uses the existing guarded dispatch and read-back sequence for WordPress drafts, featured media, the six ACF values, Teams notifications and the conditional same-ID archive. Both dispatch preflights finish before dispatch effects. Terminal replay verifies the same objects with provider writes disabled.
+
+An uncertain mutation holds processing and preserves its checkpoints. When a stopped run has an exact confirmed draft, image, ACF state and a unique delivered Teams card for each held job, the automatic route can adopt the existing notifications and finish archiving. It rechecks the stopped writer, immutable setup, D1 snapshot and provider evidence before continuing. Only archive is permitted in that recovery.
+
+Scope is limited to the two provisioned VAW-47 jobs, staging Voelgoed at the pinned private HTTPS endpoint, categories 715 and 716, and the existing ADVERTENSIES workflow and channel. The supervised entry points retain their signed contracts. The production scanner, scheduling, publishing and deployment are outside this amendment. Gate B remains closed.

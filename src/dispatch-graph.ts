@@ -253,8 +253,17 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
         checkedFolder(setup.ready.id), list(setup.ready.parent), list(archiveParent),
       ]);
       const match = (children: Item[]) => children.filter(child => child.id === setup.ready.id || child.name.toLocaleLowerCase('en-US') === setup.job.toLocaleLowerCase('en-US'));
+      const sameListedFolder = (children: Item[], detail: Item) => {
+        const matches = match(children);
+        const child = matches[0];
+        // Graph's detail and children routes attach different non-identity facets.
+        return matches.length === 1 && !!child.folder && !child.file && child.id === detail.id &&
+          child.name === detail.name && child.eTag === detail.eTag &&
+          child.parentReference?.id === detail.parentReference?.id &&
+          child.parentReference?.driveId === detail.parentReference?.driveId;
+      };
       assert(item.parentReference?.id === setup.ready.parent && item.eTag === folder.etag &&
-        isDeepStrictEqual(match(readyChildren), [item]) && match(archiveChildren).length === 0,
+        sameListedFolder(readyChildren, item) && match(archiveChildren).length === 0,
       'Prepared folder changed or archive destination collides');
       const beforeFiles = await fileRecords(setup.ready.id);
       const beforeBytes = new Map<string, Uint8Array>();
@@ -263,7 +272,7 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
         checkedFolder(setup.ready.id), list(setup.ready.parent), list(archiveParent),
       ]);
       assert(currentFolder.parentReference?.id === setup.ready.parent && currentFolder.eTag === folder.etag &&
-        isDeepStrictEqual(match(currentReady), [currentFolder]) && match(currentArchive).length === 0,
+        sameListedFolder(currentReady, currentFolder) && match(currentArchive).length === 0,
       'Prepared folder or archive destination changed before move');
       await guard('archive');
       let response: Response;

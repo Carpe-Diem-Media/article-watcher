@@ -113,24 +113,32 @@ export async function recoverDispatchOwnership(options: {
   directory: string; databaseId: string; key: string; receipt: SignedReceipt; authorityKey: KeyObject; now: number | (() => number);
   reconcile(lockDigest: string): Promise<boolean>;
 }) {
+  return releaseStoppedDispatchOwner({ ...options, async authorize(lockDigest) {
+    const approval = checked<{ kind: string; databaseId: string; key: string; lockDigest: string; operator: string;
+      stoppedWriter: boolean; issuedAt: number; expiresAt: number }>(options.receipt, options.authorityKey);
+    const now = typeof options.now === 'function' ? options.now() : options.now;
+    if (!Number.isSafeInteger(now) || !Number.isSafeInteger(approval.issuedAt) ||
+        !Number.isSafeInteger(approval.expiresAt) || approval.issuedAt > now ||
+        approval.expiresAt <= now || approval.expiresAt <= approval.issuedAt) fail('AUTHORITY_STALE');
+    if (approval.kind !== 'dispatch-ownership-recovery-v1' || approval.databaseId !== options.databaseId ||
+        approval.key !== options.key || approval.lockDigest !== lockDigest || !approval.operator ||
+        approval.stoppedWriter !== true) fail('RECOVERY_BINDING_INVALID');
+  } });
+}
+
+/** Release only the exact stopped writer under the calling route's recovery policy. */
+export async function releaseStoppedDispatchOwner(options: {
+  directory: string; databaseId: string; key: string; authorize(lockDigest: string): Promise<void>;
+  reconcile(lockDigest: string): Promise<boolean>;
+}) {
   const scope = scopeFor(options.databaseId, options.key);
   const path = join(options.directory, 'dispatch-' + scope + '.lock');
   await privateDirectory(options.directory);
   const bytes = await readPrivate(path);
   const lock = JSON.parse(bytes) as { kind: string; scope: string; pid: number; processIdentity: string };
   const lockDigest = createHash('sha256').update(bytes).digest('hex');
-  const approval = checked<{ kind: string; databaseId: string; key: string; lockDigest: string; operator: string;
-    stoppedWriter: boolean; issuedAt: number; expiresAt: number }>(options.receipt, options.authorityKey);
-  const assertCurrent = () => {
-    const now = typeof options.now === 'function' ? options.now() : options.now;
-    if (!Number.isSafeInteger(now) || !Number.isSafeInteger(approval.issuedAt) ||
-        !Number.isSafeInteger(approval.expiresAt) || approval.issuedAt > now ||
-        approval.expiresAt <= now || approval.expiresAt <= approval.issuedAt) fail('AUTHORITY_STALE');
-  };
-  assertCurrent();
-  if (approval.kind !== 'dispatch-ownership-recovery-v1' || approval.databaseId !== options.databaseId ||
-      approval.key !== options.key || approval.lockDigest !== lockDigest || !approval.operator ||
-      approval.stoppedWriter !== true || lock.kind !== 'article-watcher-dispatch-owner-v1' || lock.scope !== scope ||
+  await options.authorize(lockDigest);
+  if (lock.kind !== 'article-watcher-dispatch-owner-v1' || lock.scope !== scope ||
       !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || typeof lock.processIdentity !== 'string') fail('RECOVERY_BINDING_INVALID');
   try {
     if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
@@ -146,7 +154,7 @@ export async function recoverDispatchOwnership(options: {
   try {
     if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  assertCurrent();
+  await options.authorize(lockDigest);
   await unlink(path);
   await syncDirectory(options.directory);
   await unlink(mutex);
