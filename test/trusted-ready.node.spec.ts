@@ -1162,7 +1162,7 @@ async function readAdapterFixture() {
     try { return await preflightStagingPair(f.approval, authority, adapter.dependencies, adapter.download); }
     finally { vi.unstubAllGlobals(); }
   };
-  return { ...f, dir, config, owner, review, isolation, signed, reviewerKey, producerKey, request,
+  return { ...f, dir, config, owner, review, isolation, signed, ownerKey, reviewerKey, producerKey, request,
     observation, observeLoopback, make, run, now };
 }
 
@@ -1323,3 +1323,54 @@ it('passes the active session assertion into storage and holds when it rejects',
   expect(f.checkpoint()).toBeNull();
   expect(await db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('needs_attention');
 });
+
+it.each(['verified', 'wrong origin', 'stale listener', 'wrong fingerprint', 'redirect'] as const)(
+  'VAW-47 HTTPS read adapter handles %s with only fixed read operations', async mode => {
+    const f = await readAdapterFixture();
+    const origin = mode === 'wrong origin' ? 'https://elsewhere.test' : 'https://localhost:10443';
+    const endpoint = origin + '/wp-json/mcp/novamira';
+    const entries = JSON.parse(f.approval);
+    for (const { setup } of entries) Object.assign(setup.destination, { wpOrigin: origin, wpEndpoint: endpoint });
+    const bytes = JSON.stringify(entries);
+    const authority = { operator: f.authority.operator, decision: f.authority.decision, digest: sha256(bytes) };
+    const policy = { ...f.isolation.policy, origin, endpoint };
+    const owner = { ...f.owner, authority, httpsPolicyDigest: sha256(JSON.stringify(policy)) };
+    const ownerDigest = sha256(JSON.stringify(owner));
+    const review = { ...f.review, ownerDigest, wordpress: { ...f.review.wordpress, origin, endpoint } };
+    const isolation = { ...f.isolation, ownerDigest, policy };
+    await writeFile(f.config.ownerReceipt, f.signed(owner, f.ownerKey));
+    await writeFile(f.config.reviewReceipt, f.signed(review, f.reviewerKey));
+    await writeFile(f.config.isolationReceipt, f.signed(isolation, f.reviewerKey));
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe(endpoint);
+      expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+      expect(new Headers(init?.headers).get('authorization')).toBe('fixture-only');
+      const rpc = JSON.parse(String(init?.body));
+      if (mode === 'redirect') return new Response(null, { status: 302, headers: { location: 'https://elsewhere.test' } });
+      if (rpc.method === 'initialize') return Response.json({});
+      const code = rpc.params.arguments.parameters.code;
+      expect(code).not.toMatch(/wp_insert_post|update_field|wp_update_post/);
+      return Response.json({ result: { structuredContent: { result: code.includes('get_posts(') ? { matches: [] } :
+        { state: true, database: mode === 'wrong fingerprint' ? '0'.repeat(64) : policy.database, uploads: policy.uploads } } } });
+    });
+    const observeLoopback = vi.fn(async () => ({ ...f.observation,
+      observedAt: mode === 'stale listener' ? f.now - 31_000 : Date.now(),
+      sockets: f.observation.sockets.map(socket => ({ ...socket, port: 10443 })),
+    }));
+    const { dependencies } = f.make({ request, observeLoopback });
+    if (mode === 'wrong origin') {
+      await expect(dependencies.verifyAuthority(bytes, authority)).rejects.toThrow();
+      expect(request).not.toHaveBeenCalled();
+      return;
+    }
+    expect(await dependencies.verifyAuthority(bytes, authority)).toBe(true);
+    const destination = entries[0].setup.destination;
+    const read = dependencies.wordpress(destination, f.entries[0].journal.key, entries[0].manifestDigest);
+    if (mode === 'verified') {
+      await expect(read).resolves.toMatchObject({ origin, endpoint, draft: null, database: policy.database, uploads: policy.uploads });
+      expect(request).toHaveBeenCalledTimes(4);
+    } else {
+      await expect(read).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(mode === 'stale listener' ? 0 : mode === 'redirect' ? 1 : 2);
+    }
+  });

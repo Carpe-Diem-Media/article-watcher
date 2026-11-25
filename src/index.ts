@@ -438,7 +438,8 @@ export async function rewriteArticleWithWorkersAI(
 export async function executeNovamiraAbility(
 	client: ClientConfig,
 	abilityName: string,
-	parameters: Record<string, unknown>
+	parameters: Record<string, unknown>,
+	request: typeof fetch = fetch
 ): Promise<unknown> {
 	const baseHeaders: Record<string, string> = {
 		Authorization: client.wp_auth_header,
@@ -447,7 +448,7 @@ export async function executeNovamiraAbility(
 		"User-Agent": "ArticleWatcher-Worker/1.0",
 	};
 
-	const initRes = await fetch(client.novamira_mcp_url, {
+	const initRes = await request(client.novamira_mcp_url, {
 		redirect: client.request_redirect,
 		method: "POST",
 		headers: baseHeaders,
@@ -470,7 +471,7 @@ export async function executeNovamiraAbility(
 	const sessionId = initRes.headers.get("mcp-session-id");
 	const callHeaders = sessionId ? { ...baseHeaders, "Mcp-Session-Id": sessionId } : baseHeaders;
 
-	const execRes = await fetch(client.novamira_mcp_url, {
+	const execRes = await request(client.novamira_mcp_url, {
 		redirect: client.request_redirect,
 		method: "POST",
 		headers: callHeaders,
