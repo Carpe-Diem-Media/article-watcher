@@ -34,6 +34,8 @@ A stage prints one JSON line and exits `0` only for `PASS`. Any other status exi
 
 `setups` is a JSON array of exactly two `ReadySetup` objects in the order `company-1`, `company-2`. Each job must be `e2e-20261123-company-N`. Each destination must use the configured endpoint and the same origin. Each setup must carry the configured `sourceSha`. A setup with a missing object fails with `SETUPS_INVALID`. Raw and ready folder IDs, their parents, the archive parent and every original file ID must be unique across both companies. A repeated ID fails with `CROSS_COMPANY_ALIAS`.
 
+Before loading the wrapper for `preflight`, `dispatch` or `verify`, the operator compares both complete ordered setups in the signed approval with the configured pair. A mismatch in company, job, source, database, folders, category, endpoint or destination returns `APPROVAL_SETUP_MISMATCH` before the wrapper factory or stage providers run.
+
 ## Wrapper contract
 
 The wrapper is operator-owned. It must live outside this repository, which the stage enforces. It exports `createOperatorProviders(context)`, where `context` contains `stage`, `config`, `setups` and the opened local `db`. The returned object may contain:

@@ -302,12 +302,11 @@ async function prepareStage(context: OperatorContext, providers: OperatorProvide
   return { status: summarize(companies), companies, issues: [] as OperatorIssue[] };
 }
 
-async function preflightStage(config: OperatorConfig, setups: [ReadySetup, ReadySetup], providers: OperatorProviders) {
+async function preflightStage(config: OperatorConfig, setups: [ReadySetup, ReadySetup], providers: OperatorProviders,
+  approval: string) {
   const preflight = required(providers.preflight, 'PREFLIGHT_PROVIDER_REQUIRED');
   // The download function is passed explicitly so the staging default fetch can never run implicitly.
   const download = required(preflight.download, 'PREFLIGHT_TRANSPORT_REQUIRED');
-  const approval = await readText(config.receipts.approval);
-  assertApprovalBinding(approval, setups);
   const authority = await readJson(required(config.receipts.preflightAuthority, 'STAGE_AUTHORITY_MISSING'),
     { missing: 'STAGE_AUTHORITY_MISSING', invalid: 'STAGE_AUTHORITY_INVALID' });
   if (!isRecord(authority)) block('STAGE_AUTHORITY_INVALID');
@@ -327,13 +326,12 @@ async function preflightStage(config: OperatorConfig, setups: [ReadySetup, Ready
  * Shared by dispatch and verify. Verify is terminal replay only: its authority refuses every provider effect,
  * and any attempted effect is counted and fails the stage.
  */
-async function dispatchStage(stage: 'dispatch' | 'verify', context: OperatorContext, providers: OperatorProviders) {
+async function dispatchStage(stage: 'dispatch' | 'verify', context: OperatorContext, providers: OperatorProviders,
+  approval: string) {
   const { config, setups, db } = context;
   const dispatch = required(providers.dispatch, 'DISPATCH_PROVIDER_REQUIRED');
   const keys = required(providers.keys, 'PROVIDER_REQUIRED');
   const readOnly = stage === 'verify';
-  const approval = await readText(config.receipts.approval);
-  assertApprovalBinding(approval, setups);
   const approvalReceipt = await readReceipt(config.receipts.approvalReceipt);
   const executionReceipt = await readReceipt(config.receipts.executionReceipt);
   const readOnlyReceipt = readOnly ? await readReceipt(config.receipts.readOnlyReceipt) : undefined;
@@ -394,6 +392,9 @@ export async function runOperatorStage(stage: string | undefined, configPath: st
         company: companyOf(setup), status: 'LOCAL_BINDING_VALID', destinationDigest: digest(setup.destination) }));
       return { schema: OPERATOR_RESULT_SCHEMA, stage: stageName, status: 'PASS', companies, issues: [] };
     }
+    const requiresApproval = stageName === 'preflight' || stageName === 'dispatch' || stageName === 'verify';
+    const approval = requiresApproval ? await readText(config.receipts.approval) : undefined;
+    if (approval !== undefined) assertApprovalBinding(approval, setups);
     const createProviders = await loadWrapper(config.wrapper, options);
     // Only prepare may create the local D1 state. Every later stage requires an existing private checkpoint.
     opened = await openLocalDatabase(join(config.stateDirectory, 'd1'), stageName !== 'prepare')
@@ -405,8 +406,8 @@ export async function runOperatorStage(stage: string | undefined, configPath: st
     const keys = (providers.keys ?? {}) as Partial<Record<string, unknown>>;
     for (const name of STAGE_KEYS[stageName]) if (!keys[name]) block('PROVIDER_REQUIRED');
     const outcome = stageName === 'prepare' ? await prepareStage(context, providers)
-      : stageName === 'preflight' ? await preflightStage(config, setups, providers)
-      : await dispatchStage(stageName, context, providers);
+      : stageName === 'preflight' ? await preflightStage(config, setups, providers, approval!)
+      : await dispatchStage(stageName, context, providers, approval!);
     return { schema: OPERATOR_RESULT_SCHEMA, stage: stageName, ...outcome };
   } catch (error) {
     return fail(error instanceof Blocked ? 'BLOCKED' : 'FAIL', error instanceof Blocked ? error.message : codeOf(error));

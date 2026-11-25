@@ -79,6 +79,7 @@ async function environment(options: { setupEndpoint?: string; omitGrant?: Compan
   let preflightAuthorityChecks = 0;
   const preflightMethods: string[] = [];
   const preflightDownloadMethods: string[] = [];
+  const wrapperCalls = { load: 0, createProviders: 0 };
   let enablePreflight = false;
   // Mutable so each test can omit a provider and prove the stage blocks before touching anything.
   const providers: Partial<OperatorProviders> = {
@@ -197,8 +198,10 @@ async function environment(options: { setupEndpoint?: string; omitGrant?: Compan
     };
   };
   const importWrapper = async (path: string) => {
+    wrapperCalls.load++;
     if (path !== paths.wrapper) throw new Error('unexpected wrapper path');
     return { createOperatorProviders: async (context: { stage: string; db: D1Database }) => {
+      wrapperCalls.createProviders++;
       if (enablePreflight && context.stage === 'preflight')
         providers.preflight = await buildPreflight(context.db);
       return { ...providers };
@@ -235,6 +238,7 @@ async function environment(options: { setupEndpoint?: string; omitGrant?: Compan
 
   return { root, stateDirectory, keys, setups, sources, worlds, providers, paths, decisions, run, attachDispatch,
     dispatchReads, preflightStats, preflightMethods, preflightDownloadMethods,
+    wrapperCalls,
     get preflightAuthorityChecks() { return preflightAuthorityChecks; },
     enablePreflight: () => { enablePreflight = true; } };
 }
@@ -346,6 +350,7 @@ it('rejects a signed preflight approval whose destination differs from the confi
   conflicting[0].setup.destination.wpEndpoint = 'https://other-destination.example.test/wp-json/mcp/novamira';
   await writeApproval(env, conflicting);
   env.enablePreflight();
+  const wrapperCallsBefore = { ...env.wrapperCalls };
   const beforeClaims = await dispatchClaimCount(env);
   const result = await env.run('preflight');
   expect(result).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'APPROVAL_SETUP_MISMATCH' }] });
@@ -353,6 +358,7 @@ it('rejects a signed preflight approval whose destination differs from the confi
   expect(env.preflightMethods).toEqual([]);
   expect(env.preflightDownloadMethods).toEqual([]);
   expect(env.preflightAuthorityChecks).toBe(0);
+  expect(env.wrapperCalls).toEqual(wrapperCallsBefore);
   expect(await dispatchClaimCount(env)).toBe(beforeClaims);
 });
 
@@ -362,10 +368,12 @@ it('rejects a signed dispatch approval whose destination differs from the config
   const conflicting = structuredClone(entries);
   conflicting[1].setup.destination.category++;
   await writeApproval(env, conflicting);
+  const wrapperCallsBefore = { ...env.wrapperCalls };
   const beforeClaims = await dispatchClaimCount(env);
   const result = await env.run('dispatch');
   expect(result).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'APPROVAL_SETUP_MISMATCH' }] });
   expect(env.dispatchReads).toEqual({ currentAuthority: 0, graph: 0, wordpressTeams: 0 });
+  expect(env.wrapperCalls).toEqual(wrapperCallsBefore);
   expect(await dispatchClaimCount(env)).toBe(beforeClaims);
 });
 
