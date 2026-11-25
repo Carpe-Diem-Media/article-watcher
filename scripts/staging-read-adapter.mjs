@@ -8,6 +8,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { sharePoint, stagingOrigin, stagingEndpoint } from '../src/external-e2e-adapters.ts';
 
+import { findStagingDraft, preflightWordPress } from '../src/external-e2e-wordpress.ts';
+
+const privateOrigin = 'https://localhost:10443';
+const privateEndpoint = privateOrigin + '/wp-json/mcp/novamira';
+const privatePort = 10443;
 const clock = Date.now;
 const graphOrigin = 'https://graph.microsoft.com';
 const maxAge = 30_000;
@@ -70,7 +75,7 @@ async function readReadySnapshot(path, expectedHash, key) {
   const bytes = await privateBytes(path, 16 * 1024 * 1024);
   requireEvidence(digest(bytes) === expectedHash && bytes.subarray(0, 16).toString() === 'SQLite format 3\0' &&
     bytes[18] === 1 && bytes[19] === 1, 'D1_SNAPSHOT_UNVERIFIED');
-  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false, enableDefensive: true });
+  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false, defensive: true });
   try {
     const row = db.prepare(`SELECT job_key, intake_digest, state, manifest, manifest_digest, evidence
       FROM local_article_journeys WHERE job_key = ?`).get(key);
@@ -82,8 +87,8 @@ async function readReadySnapshot(path, expectedHash, key) {
 
 const tcpLoopback = { '0100007F': '127.0.0.1', '00000000000000000000000001000000': '::1' };
 
-/** Observe every port-10059 listener in the caller's Linux network namespace. */
-export async function observeLoopback(listener, host = { readFile, readlink, readdir, lookup }) {
+/** Observe every listener on the selected loopback port in the caller's Linux network namespace. */
+export async function observeLoopback(listener, host = { readFile, readlink, readdir, lookup }, port = 10059) {
   requireEvidence(process.platform === 'linux' && Number.isSafeInteger(listener.processId) &&
     listener.processId > 0, 'LOOPBACK_PROCESS_UNAVAILABLE');
   const pid = '/proc/' + listener.processId;
@@ -111,10 +116,10 @@ export async function observeLoopback(listener, host = { readFile, readlink, rea
       for (const line of table.trim().split('\n').slice(1)) {
         const fields = line.trim().split(/\s+/);
         const [rawAddress, rawPort] = fields[1].split(':');
-        if (fields[3] !== '0A' || Number.parseInt(rawPort, 16) !== 10059) continue;
+        if (fields[3] !== '0A' || Number.parseInt(rawPort, 16) !== port) continue;
         const address = tcpLoopback[rawAddress];
         requireEvidence(address && owned.has('socket:[' + fields[9] + ']'), 'LOOPBACK_SOCKET_UNVERIFIED');
-        sockets.push({ address, port: 10059, ...identity });
+        sockets.push({ address, port, ...identity });
       }
     }
     return sockets.sort((a, b) => a.address.localeCompare(b.address));
@@ -186,7 +191,7 @@ export function createStagingReadAdapter(config, io = {}) {
     'INDEPENDENT_TRUST_KEYS_REQUIRED');
   const [ownerKey, reviewerKey, producerKey] = keys;
   const request = io.request ?? fetch;
-  const observe = io.observeLoopback ?? observeLoopback;
+  const observe = io.observeLoopback ?? ((listener, port) => observeLoopback(listener, undefined, port));
   const readReady = io.readReady ?? readReadySnapshot;
   let session;
   let isolation;
@@ -234,15 +239,34 @@ export function createStagingReadAdapter(config, io = {}) {
         review.pilotIsolated === true && review.editorGrantsVerified === true &&
         review.operatorGrantVerified === true, 'READ_AUTHORITY_MISMATCH');
       const entries = JSON.parse(bytes);
+      const https = sha.test(owner.httpsPolicyDigest ?? '') && authority.loopback === undefined;
+      const origin = https ? privateOrigin : stagingOrigin;
+      const endpoint = https ? privateEndpoint : stagingEndpoint;
       requireEvidence(Array.isArray(entries) && entries.length === 2 &&
         new Set(entries.map(({ setup }) => setup.company)).size === 2 &&
         entries.every(({ setup }) => setup.operator === authority.operator && setup.editor && setup.decision &&
           setup.databaseId === settings.databaseId && setup.destination.site === sharePoint.site &&
-          setup.destination.drive === sharePoint.drive && setup.destination.wpOrigin === stagingOrigin &&
-          setup.destination.wpEndpoint === stagingEndpoint &&
+          setup.destination.drive === sharePoint.drive && setup.destination.wpOrigin === origin &&
+          setup.destination.wpEndpoint === endpoint &&
           setup.destination.tenant === review.tenant),
       'READ_PAIR_UNAPPROVED');
-      session = { owner, review, entries, ownerDigest: ownerRecord.hash };
+      let httpsIsolation;
+      if (https) {
+        const { value } = await receipt(settings.isolationReceipt, reviewerKey, 'article-watcher-isolation-v1');
+        const policy = value.policy;
+        const grant = review.wordpress;
+        requireEvidence(policy && digest(JSON.stringify(policy)) === owner.httpsPolicyDigest &&
+          value.ownerDigest === ownerRecord.hash && value.stagingOnly === true && value.externallyAccessible === false &&
+          policy.origin === privateOrigin && policy.endpoint === privateEndpoint &&
+          grant?.origin === privateOrigin && grant.endpoint === privateEndpoint && grant.operator === review.operator &&
+          isDeepStrictEqual(policy.listener, grant.listener) &&
+          sha.test(policy.database) && sha.test(policy.uploads) &&
+          policy.database === grant.database && policy.uploads === grant.uploads &&
+          entries.every(({ setup: { destination } }) => policy.database === destination.databaseFingerprint &&
+            policy.uploads === destination.uploadsFingerprint), 'HTTPS_READ_PAIR_POLICY_UNVERIFIED');
+        httpsIsolation = value;
+      }
+      session = { owner, review, entries, ownerDigest: ownerRecord.hash, httpsIsolation };
       return true;
     },
     async graph(destination, purpose) {
@@ -263,7 +287,55 @@ export function createStagingReadAdapter(config, io = {}) {
         requireEvidence(auth().review === review && live(grant), 'GRAPH_GRANT_EXPIRED');
       }) };
     },
-    async wordpress() { throw new Error('ONLY_APPROVED_LOOPBACK_SUPPORTED'); },
+    async wordpress(destination, key, manifestDigest) {
+      const entry = jobFor(key);
+      requireEvidence(targetFor(destination) === entry && entry.manifestDigest === manifestDigest &&
+        destination.wpOrigin === privateOrigin && destination.wpEndpoint === privateEndpoint &&
+        Number.isSafeInteger(destination.category) && destination.category > 1, 'HTTPS_READ_TARGET_UNAPPROVED');
+      const { owner, review, httpsIsolation: value } = auth();
+      requireEvidence(value, 'HTTPS_READ_POLICY_UNVERIFIED');
+      const { policy } = value;
+      const grant = review.wordpress;
+      const assertCurrent = () => {
+        const at = clock();
+        requireEvidence(auth().owner === owner && live(grant, at) && live(value, at) &&
+          Number.isSafeInteger(value.observedAt) && value.observedAt >= owner.validFrom &&
+          value.observedAt <= at && at - value.observedAt < maxAge, 'HTTPS_READ_EVIDENCE_STALE');
+      };
+      const assertListener = async () => {
+        assertCurrent();
+        const observed = await observe(policy.listener, privatePort);
+        const at = clock();
+        assertCurrent();
+        const addresses = observed.resolvedAddresses;
+        requireEvidence(Number.isSafeInteger(observed.observedAt) && observed.observedAt >= owner.validFrom &&
+          observed.observedAt <= at && at - observed.observedAt < maxAge &&
+          observed.operatorNamespace === policy.listener.namespace &&
+          isDeepStrictEqual([...addresses].sort(), ['127.0.0.1', '::1']) &&
+          observed.sockets.length === addresses.length &&
+          isDeepStrictEqual(observed.sockets.map(socket => socket.address).sort(), [...addresses].sort()) &&
+          observed.sockets.every(({ port, address, ...identity }) => port === privatePort &&
+            isDeepStrictEqual(identity, policy.listener)), 'HTTPS_LISTENER_UNVERIFIED');
+      };
+      await assertListener();
+      const header = await credential(settings.wordpressCredential, grant.digest);
+      const client = { wp_site_url: privateOrigin, novamira_mcp_url: privateEndpoint,
+        default_category_id: destination.category, wp_auth_header: header, request_redirect: 'error' };
+      const scopedRequest = async (input, init) => {
+        requireEvidence(input === privateEndpoint && init?.method === 'POST' && init.redirect === 'error' &&
+          process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0',
+          'HTTPS_REQUEST_UNAPPROVED');
+        await assertListener();
+        return request(input, { ...init, redirect: 'error', signal: AbortSignal.timeout(15000) });
+      };
+      const evidence = await preflightWordPress(client, { origin: privateOrigin, request: scopedRequest });
+      requireEvidence(evidence.database === policy.database && evidence.uploads === policy.uploads,
+        'HTTPS_READ_FINGERPRINT_MISMATCH');
+      const draft = await findStagingDraft(client, key, manifestDigest, scopedRequest);
+      await assertListener();
+      return { ...evidence, origin: privateOrigin, endpoint: privateEndpoint,
+        category: destination.category, draftOnly: true, acf: true, permitted: true, draft };
+    },
     async readyRow(key) {
       jobFor(key);
       return readReady(settings.snapshot, auth().owner.snapshotDigest, key);

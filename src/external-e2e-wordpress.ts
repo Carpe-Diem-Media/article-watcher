@@ -8,9 +8,9 @@ import { sha256, stagingOrigin } from './external-e2e-adapters';
 const phpValue = (value: unknown) => "json_decode(base64_decode('" +
   Buffer.from(JSON.stringify(value)).toString('base64') + "'), true)";
 
-export async function readStaging<T>(client: ClientConfig, code: string): Promise<T> {
+export async function readStaging<T>(client: ClientConfig, code: string, request: typeof fetch = fetch): Promise<T> {
   try {
-    const response = await executeNovamiraAbility(client, 'novamira/execute-php', { code }) as {
+    const response = await executeNovamiraAbility(client, 'novamira/execute-php', { code }, request) as {
       result?: {
         structuredContent?: { data?: { return_value?: T }; result?: T };
         content?: Array<{ text?: string }>;
@@ -32,7 +32,10 @@ export async function readStaging<T>(client: ClientConfig, code: string): Promis
   }
 }
 
-export async function preflightWordPress(client: ClientConfig) {
+export async function preflightWordPress(client: ClientConfig,
+  { origin = stagingOrigin, request = fetch }: { origin?: string; request?: typeof fetch } = {}) {
+  const target = new URL(origin);
+  const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
   const state = await readStaging<{ state: boolean; database: string; uploads: string }>(client, `
     $uploads = wp_get_upload_dir();
     $mode = function_exists('acf_get_field') ? acf_get_field('field_vg_promo_v1_mode') : null;
@@ -42,25 +45,25 @@ export async function preflightWordPress(client: ClientConfig) {
       ['active','heading','body','url','button','image','closing','position','position_index']);
     $db_local = preg_match('/^(localhost|127\\.0\\.0\\.1)(:[0-9]+)?$/', DB_HOST);
     return [
-      'state' => home_url() === '${stagingOrigin}' && site_url() === '${stagingOrigin}' &&
+      'state' => home_url() === ${phpValue(origin)} && site_url() === ${phpValue(origin)} &&
         in_array(wp_get_environment_type(), ['staging','local'], true) && $db_local &&
         defined('DISABLE_WP_CRON') && DISABLE_WP_CRON &&
         current_user_can('edit_posts') && current_user_can('upload_files') &&
         term_exists(${client.default_category_id}, 'category') &&
-        wp_parse_url($uploads['baseurl'], PHP_URL_HOST) === 'localhost' &&
-        (int) wp_parse_url($uploads['baseurl'], PHP_URL_PORT) === 10059 &&
+        wp_parse_url($uploads['baseurl'], PHP_URL_HOST) === ${phpValue(target.hostname)} &&
+        (int) wp_parse_url($uploads['baseurl'], PHP_URL_PORT) === ${port} &&
         !empty($uploads['basedir']) && is_dir($uploads['basedir']) && is_writable($uploads['basedir']) &&
         ($mode['name'] ?? '') === 'vg_promo_mode' && ($items['name'] ?? '') === 'vg_promo_ctas' &&
         ($items['type'] ?? '') === 'repeater' && !array_diff($expected, $fields),
       'database' => hash('sha256', DB_HOST . '/' . DB_NAME),
       'uploads' => hash('sha256', (string) realpath($uploads['basedir'])),
-    ];`);
+    ];`, request);
   if (!state.state || !/^[a-f0-9]{64}$/.test(state.database) || !/^[a-f0-9]{64}$/.test(state.uploads))
     throw new Error('Staging failed site, database, uploads, cron, permissions, category or ACF preflight');
   return { database: state.database, uploads: state.uploads };
 }
 
-export async function findStagingDraft(client: ClientConfig, key: string, digest: string): Promise<number | null> {
+export async function findStagingDraft(client: ClientConfig, key: string, digest: string, request: typeof fetch = fetch): Promise<number | null> {
   const result = await readStaging<{ matches: Array<{ id: number; digest: string; status: string }> }>(client, `
     $posts = get_posts(['post_type' => 'post', 'post_status' => array_values(get_post_stati()),
       'posts_per_page' => 2, 'suppress_filters' => true,
@@ -68,7 +71,7 @@ export async function findStagingDraft(client: ClientConfig, key: string, digest
     return ['matches' => array_map(static function ($p) { return [
       'id' => (int) $p->ID, 'status' => $p->post_status,
       'digest' => (string) get_post_meta($p->ID, '_article_watcher_source_etag', true),
-    ]; }, $posts)];`);
+    ]; }, $posts)];`, request);
   if (!Array.isArray(result.matches)) throw new Error('Staging draft lookup was inconclusive');
   const [match] = result.matches;
   if (!result.matches.length) return null;
