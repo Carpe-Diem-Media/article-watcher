@@ -12,15 +12,15 @@ import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const unavailable = async (): Promise<never> => { throw new Error('Capability unavailable during dispatch'); };
 const CLAIM = 'dispatch:claimed';
-type Entry = {
+export type Entry = {
   setup: ReadySetup;
   manifestDigest: string;
   rowDigest: string;
   ctaDigest: string;
   teamsCredentialReference: string;
 };
-type Effect = 'draft' | 'media' | 'promotion' | 'teams' | 'archive';
-type Attempt = {
+export type Effect = 'draft' | 'media' | 'promotion' | 'teams' | 'archive';
+export type Attempt = {
   id: string;
   operator: string;
   sourceSha: string;
@@ -30,11 +30,31 @@ type Attempt = {
   expiresAt: number;
   effects: Effect[];
 };
-type Folder = { id: string; parent: string; name: string; etag: string };
-type File = { id: string; parent: string; name: string; etag: string; size: number; kind: 'file' | 'folder' };
+export type Folder = { id: string; parent: string; name: string; etag: string };
+export type File = { id: string; parent: string; name: string; etag: string; size: number; kind: 'file' | 'folder' };
+export type DispatchInspection = {
+  draft: null | { postId: number; attachmentId: number | null; mediaVerified: boolean; promotionVerified: boolean };
+  notification: { count: number; postId?: number; messageId?: string };
+};
+export type DispatchRecoverySnapshot = {
+  claim: string | null;
+  journey: Row | null;
+  job: (ArticleJob & { created_at: string; updated_at: string }) | null;
+  processed: { etag: string | null; status: string | null; wp_post_id: number | null; processed_at: string | null } | null;
+  events: { sequence: number; stage: string; recorded_at: string; evidence: string }[];
+};
+export type DispatchRecoveryPlan = {
+  recoveryAttemptId: string;
+  observedPostId?: number;
+  observedAttachmentId?: number;
+  promotionVerified?: true;
+  notificationMessageId?: string;
+  archived?: true;
+  remainingEffects: Effect[];
+};
 type MutationProviders = Pick<PipelineDependencies, 'createDraft' | 'attachImage' | 'writePromotion' | 'notify'>;
 
-interface BoundProviders {
+export interface BoundProviders {
   folder(id: string): Promise<Folder>;
   /** Return the complete listing or throw. */
   folders(parent: string): Promise<readonly Folder[]>;
@@ -43,23 +63,52 @@ interface BoundProviders {
   wordpress: Pick<LocalWordPress, 'findDraft' | 'verifyDraft'>;
   writes: MutationProviders;
   /** Verify the exact card, edit link and uniqueness with complete bounded pagination. */
-  verifyNotification(key: string, postId: number): Promise<void>;
+  verifyNotification(key: string, postId: number): Promise<string>;
+  /** Independent bounded read-back used only by the explicit recovery path. */
+  inspect?(): Promise<DispatchInspection>;
   /** Conditional move of the same ID from the supplied parent and revision. */
   move(folder: Folder, archiveParent: string): Promise<void>;
 }
-interface Dependencies {
+export interface Dependencies {
   db: D1Database;
   databaseId: string;
   sourceSha: string;
   now(): number;
   /** Authenticate exact approval bytes, attempt, grants, current target fingerprints and scanner exclusion. */
-  verifyAuthority(approval: string, attempt: Attempt, key?: string): Promise<void>;
+  verifyAuthority(approval: string, attempt: Attempt, key?: string, effect?: Effect): Promise<void>;
   /** Read the independent immutable producer journal. */
   producer(key: string): Promise<ProducerCheckpoint | null>;
   /** Bind every capability to the verified entry. Binding itself is read-only. */
-  bind(entry: Entry): Promise<BoundProviders>;
+  bind(entry: Entry, guard: (effect: Effect) => Promise<void>): Promise<BoundProviders>;
+  /** Authenticate one explicit recovery decision and return only its permitted outcomes. */
+  recover?(context: { approval: string; attempt: Attempt; entry: Entry; key: string; claim: string;
+    snapshot: DispatchRecoverySnapshot; snapshotDigest: string; manifest: Readonly<Record<string, unknown>>;
+    provider: BoundProviders }): Promise<DispatchRecoveryPlan>;
+  /** Recheck the active stopped-writer recovery owner immediately before D1 repair. */
+  assertRecoveryOwner?(key: string): Promise<void>;
 }
 type Row = { job_key: string; state: string; manifest: string; manifest_digest: string; intake_digest: string; evidence: string };
+
+export function dispatchRecoverySnapshotDigest(snapshot: DispatchRecoverySnapshot) {
+  return hash(JSON.stringify(snapshot));
+}
+
+export async function readDispatchRecoverySnapshot(db: D1Database, key: string): Promise<DispatchRecoverySnapshot> {
+  const [claim, journey, job, processed, eventRows] = await Promise.all([
+    db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?').bind(key, CLAIM).first<string>('evidence'),
+    db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?').bind(key).first<Row>(),
+    db.prepare('SELECT * FROM article_jobs WHERE file_id = ?').bind(key)
+      .first<ArticleJob & { created_at: string; updated_at: string }>(),
+    db.prepare('SELECT etag, status, wp_post_id, processed_at FROM processed_files WHERE file_id = ?').bind(key)
+      .first<DispatchRecoverySnapshot['processed']>(),
+    db.prepare('SELECT sequence, stage, recorded_at, evidence FROM local_article_events WHERE job_key = ? ORDER BY sequence LIMIT 201')
+      .bind(key).all<DispatchRecoverySnapshot['events'][number]>(),
+  ]);
+  requireMatch(eventRows.results.length <= 200, 'Dispatch recovery event history exceeds its bound');
+  return { claim: claim ?? null, journey: journey ?? null, job: job ?? null, processed: processed ?? null,
+    events: eventRows.results.map(row => ({ sequence: row.sequence, stage: row.stage,
+      recorded_at: row.recorded_at, evidence: row.evidence })) };
+}
 
 function requireMatch(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new Error(reason);
@@ -98,11 +147,13 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     }
   }
   const authorize = async (key?: string, effect?: Effect) => {
-    await deps.verifyAuthority(approval, structuredClone(attempt), key);
+    await deps.verifyAuthority(approval, structuredClone(attempt), key, effect);
     if (effect) requireMatch(attempt.effects.includes(effect), 'Operation is outside execution approval');
     if (effect || !key) requireMatch(Number.isFinite(attempt.validFrom) && Number.isFinite(attempt.expiresAt) &&
-      attempt.validFrom <= deps.now() && deps.now() < attempt.expiresAt &&
-      effects.every(operation => attempt.effects.includes(operation)), 'Execution approval is invalid or expired');
+      attempt.validFrom <= deps.now() && deps.now() < attempt.expiresAt,
+    'Execution approval is invalid or expired');
+    if (!key) requireMatch(effects.every(operation => attempt.effects.includes(operation)),
+      'Execution approval does not include every dispatch effect');
   };
   // At entry the authority checker also validates read-only terminal replay.
   await deps.verifyAuthority(approval, structuredClone(attempt));
@@ -113,7 +164,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     const readJob = () => deps.db.prepare('SELECT * FROM article_jobs WHERE file_id = ?').bind(key).first<ArticleJob>();
     const readClaim = () => deps.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
       .bind(key, CLAIM).first<string>('evidence');
-    const provider = await deps.bind(structuredClone(entry));
+    let guard: (effect: Effect) => Promise<void> = unavailable;
+    const provider = await deps.bind(structuredClone(entry), effect => guard(effect));
     const d = setup.destination;
     const client: ClientConfig = {
       company_slug: setup.company, company_name: setup.company, wp_site_url: d.wpOrigin,
@@ -133,6 +185,28 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         isDeepStrictEqual(matching(atReady ? ready : archive), [folder]) &&
         !matching(atReady ? archive : ready).length, 'Prepared folder missing or collides with archive');
       return atReady ? 'ready' as const : 'archived' as const;
+    };
+    const readNotificationIdentity = async (postId: number) => {
+      const result = await deps.db.prepare(`SELECT stage, evidence FROM local_article_events
+        WHERE job_key = ? AND stage IN ('dispatch:notification_verified', 'dispatch:recovered')
+        ORDER BY sequence LIMIT 201`).bind(key).all<{ stage: string; evidence: string }>();
+      requireMatch(result.results.length <= 200, 'Teams identity history exceeds its bound');
+      let messageId: string | undefined;
+      for (const event of result.results) {
+        const evidence = JSON.parse(event.evidence);
+        const identity = event.stage === 'dispatch:recovered' ?
+          { messageId: evidence.plan?.notificationMessageId, postId: evidence.plan?.observedPostId } : evidence;
+        if (identity.messageId === undefined && event.stage === 'dispatch:recovered') continue;
+        requireMatch(typeof identity.messageId === 'string' && identity.messageId && identity.postId === postId &&
+          (messageId === undefined || messageId === identity.messageId), 'Conflicting durable Teams message identity');
+        messageId = identity.messageId;
+      }
+      return messageId;
+    };
+    const verifyDurableNotification = async (postId: number) => {
+      const expected = await readNotificationIdentity(postId);
+      requireMatch(expected && await provider.verifyNotification(key, postId) === expected,
+        'Teams message identity does not match durable evidence');
     };
     const guardedRead = async (folder: string, name: string) => {
       const raw = folder === rawPath;
@@ -154,7 +228,6 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       return bytes;
     };
 
-    let guard: (effect: Effect) => Promise<void> = unavailable;
     const guarded = <Args extends unknown[], Result>(effect: Effect, write: (...args: Args) => Promise<Result>) =>
       async (...args: Args) => {
         await guard(effect);
@@ -163,7 +236,16 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     const journey = new LocalArticleJourney({ watcher_state: deps.db, TEAMS_WEBHOOK_URL: 'injected' } as Env,
       client, setup.job, {
         put: unavailable, putInExistingFolder: unavailable, location, read: guardedRead,
-        move: async () => {
+      move: async () => {
+          if (recoveryPlan?.archived) {
+            requireMatch(await location() === 'archived', 'Approved archive recovery location changed');
+            const { manifest } = await preflight(false, true);
+            const job = await readJob();
+            requireMatch(job?.notification_status === 'sent' && job.wp_post_id, 'Archive recovery requires confirmed notification');
+            await provider.wordpress.verifyDraft(job, manifest);
+            await verifyDurableNotification(job.wp_post_id);
+            return;
+          }
           const folder = await provider.folder(setup.ready.id);
           requireMatch(folder.parent === setup.ready.parent && folder.id === setup.ready.id &&
             folder.name === setup.job && folder.etag, 'Move precondition changed');
@@ -171,7 +253,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           const { manifest } = await preflight(false);
           requireMatch(job?.notification_status === 'sent' && job.wp_post_id, 'Archive requires confirmed notification');
           await provider.wordpress.verifyDraft(job, manifest);
-          await provider.verifyNotification(key, job.wp_post_id);
+          await verifyDurableNotification(job.wp_post_id);
           await guard('archive');
           await provider.move(folder, d.archiveParent);
         },
@@ -187,11 +269,23 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           await provider.writes.writePromotion(...args);
         },
         notify: guarded('teams', async (...args) => {
+          const postId = args[3];
+          requireMatch(!await readNotificationIdentity(postId), 'Teams message identity already recorded');
           await provider.writes.notify(...args);
-          await provider.verifyNotification(key, args[3]);
+          const messageId = await provider.verifyNotification(key, postId);
+          requireMatch(typeof messageId === 'string' && messageId, 'Teams message identity missing');
+          await authorize(key, 'teams');
+          await deps.db.prepare('INSERT INTO local_article_events (job_key, stage, evidence) VALUES (?, ?, ?)')
+            .bind(key, 'dispatch:notification_verified', JSON.stringify({ postId, messageId })).run();
         }),
       }, {
         findDraft: async (key, digest) => {
+          if (recoveryPlan?.observedPostId !== undefined) {
+            const observed = await provider.inspect?.();
+            requireMatch(observed?.draft?.postId === recoveryPlan.observedPostId,
+              'Recovered WordPress draft identity changed before adoption');
+            return recoveryPlan.observedPostId;
+          }
           requireMatch(await provider.wordpress.findDraft(key, digest) === null,
             'An existing draft requires separately approved reconciliation');
           return null;
@@ -265,6 +359,204 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     if (claim) requireMatch(JSON.parse(claim).approval === approval, 'Conflicting dispatch claim');
     requireMatch(!current || claim, 'Import exists outside the guarded dispatch');
     const verified = await preflight(terminal, terminal || (Boolean(claim) && await location() === 'archived'));
+    let recoveryPlan: DispatchRecoveryPlan | undefined;
+    let recoverySnapshotValue: DispatchRecoverySnapshot | undefined;
+    let recoveryInspection: DispatchInspection | undefined;
+    if (claim && !terminal) {
+      if (!deps.recover || !provider.inspect) return async () => ({ key, outcome: 'held' as const, job: current });
+      const snapshot = await readDispatchRecoverySnapshot(deps.db, key);
+      recoverySnapshotValue = snapshot;
+      requireMatch(snapshot.claim === claim && snapshot.events.filter(event => event.stage === CLAIM).length === 1,
+        'Dispatch recovery claim changed or is duplicated');
+      recoveryPlan = await deps.recover({ approval, attempt: structuredClone(attempt), entry: structuredClone(entry), key,
+        claim, snapshot, snapshotDigest: dispatchRecoverySnapshotDigest(snapshot),
+        manifest: verified.manifest as unknown as Readonly<Record<string, unknown>>, provider });
+      requireMatch(/^[a-zA-Z0-9_-]{1,128}$/.test(recoveryPlan.recoveryAttemptId) &&
+        Array.isArray(recoveryPlan.remainingEffects) && new Set(recoveryPlan.remainingEffects).size ===
+        recoveryPlan.remainingEffects.length && recoveryPlan.remainingEffects.every(effect => effects.includes(effect) &&
+          attempt.effects.includes(effect)), 'Recovery effects exceed the current execution approval');
+      const inspection = await provider.inspect();
+      recoveryInspection = inspection;
+      requireMatch(Number.isSafeInteger(inspection.notification.count) && inspection.notification.count >= 0 &&
+        inspection.notification.count <= 1, 'Recovery read-back found an ambiguous Teams result');
+      const observed = inspection.draft;
+      if (recoveryPlan.observedPostId !== undefined) {
+        requireMatch(Number.isSafeInteger(recoveryPlan.observedPostId) && recoveryPlan.observedPostId > 0 &&
+          observed?.postId === recoveryPlan.observedPostId, 'Recovery WordPress draft read-back changed');
+      } else requireMatch(!observed, 'Recovery omitted the existing WordPress draft identity');
+      if (current?.wp_post_id !== null && current?.wp_post_id !== undefined)
+        requireMatch(observed?.postId === current.wp_post_id, 'D1 and WordPress draft identities differ');
+      if (current?.wp_attachment_id != null)
+        requireMatch(observed?.attachmentId === current.wp_attachment_id, 'D1 and WordPress attachment identities differ');
+      if (recoveryPlan.observedAttachmentId !== undefined)
+        requireMatch(Number.isSafeInteger(recoveryPlan.observedAttachmentId) && recoveryPlan.observedAttachmentId > 0 &&
+          observed?.attachmentId === recoveryPlan.observedAttachmentId && observed.mediaVerified,
+        'Recovery media read-back changed');
+      if (recoveryPlan.promotionVerified)
+        requireMatch(observed?.promotionVerified === true, 'Recovery promotion read-back changed');
+      if (recoveryPlan.notificationMessageId !== undefined)
+        requireMatch(inspection.notification.count === 1 && inspection.notification.messageId === recoveryPlan.notificationMessageId &&
+          inspection.notification.postId === (recoveryPlan.observedPostId ?? current?.wp_post_id),
+        'Recovery Teams card identity changed');
+      else requireMatch(inspection.notification.count === 0, 'Recovery omitted the existing Teams card identity');
+      if (inspection.notification.count === 1) requireMatch(!recoveryPlan.remainingEffects.includes('teams'),
+        'A confirmed Teams card cannot be sent again');
+      if (recoveryPlan.observedPostId !== undefined) requireMatch(!recoveryPlan.remainingEffects.includes('draft'),
+        'An existing draft cannot be created again');
+      if (recoveryPlan.observedAttachmentId !== undefined) requireMatch(!recoveryPlan.remainingEffects.includes('media'),
+        'An existing attachment cannot be uploaded again');
+      if (recoveryPlan.promotionVerified) requireMatch(!recoveryPlan.remainingEffects.includes('promotion'),
+        'A verified promotion cannot be written again');
+      if (current?.notification_status === 'unknown' || current?.notification_status === 'sending')
+        requireMatch(inspection.notification.count === 1 && !!recoveryPlan.notificationMessageId,
+          'Unknown Teams delivery remains held until its exact card is verified');
+      const archivedNow = await location() === 'archived';
+      if (recoveryPlan.archived) requireMatch(archivedNow, 'Recovery archive location is not confirmed');
+      else requireMatch(!archivedNow, 'Recovery omitted the moved prepared folder identity');
+      if (recoveryPlan.archived) requireMatch(recoveryPlan.remainingEffects.length === 0,
+        'Archived recovery cannot issue further provider effects');
+      if (recoveryPlan.archived) await preflight(false, true);
+      if (recoveryPlan.notificationMessageId) {
+        const postId = recoveryPlan.observedPostId ?? current?.wp_post_id;
+        requireMatch(postId, 'Recovered Teams card has no bound draft');
+        await provider.wordpress.verifyDraft({ ...((current ?? {}) as ArticleJob), wp_post_id: postId,
+          wp_attachment_id: recoveryPlan.observedAttachmentId ?? current?.wp_attachment_id ?? null,
+          media_status: recoveryPlan.observedAttachmentId ? 'attached' : current?.media_status,
+          file_id: key, source_etag: manifestDigest } as ArticleJob, verified.manifest);
+        const durableId = await readNotificationIdentity(postId);
+        requireMatch(await provider.verifyNotification(key, postId) === recoveryPlan.notificationMessageId &&
+          (!durableId || durableId === recoveryPlan.notificationMessageId), 'Recovery Teams message identity changed');
+      }
+    }
+    const repairRecoveryCheckpoint = async () => {
+      if (!claim || !recoveryPlan || !recoverySnapshotValue || !recoveryInspection) return;
+      requireMatch(deps.assertRecoveryOwner, 'Recovery owner assertion is required before checkpoint repair');
+      await authorize(key);
+      const latestInspection = await provider.inspect!();
+      requireMatch(isDeepStrictEqual(latestInspection, recoveryInspection), 'Provider recovery read-back changed before checkpoint repair');
+      const archivedNow = await location() === 'archived';
+      requireMatch(archivedNow === Boolean(recoveryPlan.archived), 'Prepared folder location changed before checkpoint repair');
+      await preflight(false, archivedNow);
+      const latest = await readDispatchRecoverySnapshot(deps.db, key);
+      requireMatch(dispatchRecoverySnapshotDigest(latest) === dispatchRecoverySnapshotDigest(recoverySnapshotValue),
+        'D1 recovery snapshot changed before checkpoint repair');
+      const expected = latest.job;
+      const changes: Partial<ArticleJob> = {};
+      if (expected) {
+        if (recoveryPlan.observedAttachmentId !== undefined) {
+          requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
+            expected.image_file_id && expected.image_move_status !== 'moved', 'D1 media checkpoint conflicts with recovery evidence');
+          changes.wp_attachment_id = recoveryPlan.observedAttachmentId;
+          changes.media_status = 'attached';
+        } else if (expected.media_status === 'needs_attention' && recoveryPlan.remainingEffects.includes('media')) {
+          requireMatch(expected.wp_post_id && expected.image_file_id && !recoveryInspection.draft?.attachmentId,
+            'Uncertain media effect cannot be retried');
+          changes.media_status = 'pending';
+        }
+        if (recoveryPlan.promotionVerified) {
+          requireMatch(expected.wp_post_id && recoveryInspection.draft?.promotionVerified,
+            'D1 promotion checkpoint conflicts with recovery evidence');
+          changes.promo_status = 'written';
+        }
+        if (recoveryPlan.notificationMessageId) {
+          requireMatch(expected.wp_post_id === (recoveryPlan.observedPostId ?? expected.wp_post_id) &&
+            recoveryInspection.draft?.mediaVerified && recoveryInspection.draft.promotionVerified,
+          'Confirmed notification lacks a complete verified draft');
+          changes.notification_status = 'sent';
+          changes.status = 'archive_pending';
+          changes.last_error = null;
+        }
+        if (expected.status === 'needs_attention') {
+          if (recoveryPlan.notificationMessageId) changes.status = 'archive_pending';
+          else if (changes.media_status === 'pending' || changes.media_status === 'attached' || changes.promo_status === 'written')
+            changes.status = expected.wp_post_id ? 'media_complete' : 'claimed';
+          else if (recoveryPlan.observedPostId !== undefined || recoveryPlan.remainingEffects.includes('draft')) {
+            requireMatch(expected.attempts < 5, 'Dispatch attempt limit prevents recovery continuation');
+            changes.status = expected.wp_post_id || recoveryPlan.observedPostId ? 'draft_created' : 'claimed';
+          }
+          else requireMatch(false, 'Recovery cannot resume this attention checkpoint');
+        }
+        changes.lease_until = null;
+        changes.retry_after = null;
+      }
+      const updated = expected && Object.keys(changes).some(name => {
+        const keyName = name as keyof ArticleJob;
+        return changes[keyName] !== expected[keyName];
+      });
+      const eventGuard = (value: DispatchRecoverySnapshot, expectedEventCount = value.events.length,
+        appended = false) => {
+        const parts: string[] = [];
+        const values: unknown[] = [];
+        const record = (fields: object) => Object.entries(fields).flatMap(([name]) => [`'${name}'`, name]).join(', ');
+        if (value.claim === null) parts.push(`NOT EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ?)`),
+          values.push(key, CLAIM);
+        else parts.push(`EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ? AND evidence = ?)`),
+          values.push(key, CLAIM, value.claim);
+        if (value.journey === null) parts.push('NOT EXISTS (SELECT 1 FROM local_article_journeys WHERE job_key = ?)'), values.push(key);
+        else {
+          parts.push(`(SELECT json_object(${record(value.journey)}) FROM local_article_journeys WHERE job_key = ?) IS ?`);
+          values.push(key, JSON.stringify(value.journey));
+        }
+        if (value.job === null) parts.push('NOT EXISTS (SELECT 1 FROM article_jobs WHERE file_id = ?)'), values.push(key);
+        else {
+          parts.push(`(SELECT json_object(${record(value.job)}) FROM article_jobs WHERE file_id = ?) IS ?`);
+          values.push(key, JSON.stringify(value.job));
+        }
+        if (value.processed === null) parts.push('NOT EXISTS (SELECT 1 FROM processed_files WHERE file_id = ?)'), values.push(key);
+        else {
+          const processed = { file_id: key, ...value.processed };
+          parts.push(`(SELECT json_object(${record(processed)}) FROM processed_files WHERE file_id = ?) IS ?`);
+          values.push(key, JSON.stringify(processed));
+        }
+        parts.push('(SELECT COUNT(*) FROM local_article_events WHERE job_key = ?) = ?');
+        values.push(key, expectedEventCount);
+        const eventFilter = appended ? ' AND sequence <= ?' : '';
+        parts.push(`COALESCE((SELECT json_group_array(json(record)) FROM (
+          SELECT json_object('sequence', sequence, 'stage', stage, 'recorded_at', recorded_at, 'evidence', evidence) AS record
+          FROM local_article_events WHERE job_key = ?${eventFilter} ORDER BY sequence
+        )), '[]') IS ?`);
+        values.push(key, ...(appended ? [value.events.at(-1)?.sequence ?? 0] : []), JSON.stringify(value.events));
+        return { sql: parts.join(' AND '), values };
+      };
+      const stamp = new Date(deps.now()).toISOString();
+      const audit = JSON.stringify({ recoveryAttemptId: recoveryPlan.recoveryAttemptId,
+        snapshotDigest: dispatchRecoverySnapshotDigest(recoverySnapshotValue), plan: recoveryPlan });
+      const eventStage = 'dispatch:recovered';
+      const batch: D1PreparedStatement[] = [];
+      if (expected && updated) {
+        const beforeGuard = eventGuard(latest);
+        const columns = Object.keys(expected) as (keyof (ArticleJob & { created_at: string; updated_at: string }))[];
+        const jobWhere = columns.map(column => `${String(column)} IS ?`).join(' AND ');
+        const setFields = Object.entries(changes);
+        const update = deps.db.prepare(`UPDATE article_jobs SET ${[...setFields.map(([name]) => `${name} = ?`),
+          'updated_at = ?'].join(', ')} WHERE file_id = ? AND ${jobWhere} AND ${beforeGuard.sql}`)
+          .bind(...setFields.map(([, value]) => value), stamp, key, ...columns.map(column => expected[column]), ...beforeGuard.values);
+        batch.push(update);
+        const nextJob = { ...expected, ...changes, updated_at: stamp } as typeof expected;
+        const triggered = JSON.stringify({ postId: nextJob.wp_post_id, attachmentId: nextJob.wp_attachment_id,
+          media: nextJob.media_status, cta: nextJob.promo_status, notification: nextJob.notification_status,
+          attempt: nextJob.attempts, error: nextJob.last_error, at: stamp });
+        const after = { ...latest, job: nextJob };
+        const maxSequence = latest.events.at(-1)?.sequence ?? 0;
+        const afterGuard = eventGuard(after, latest.events.length + 1,
+          true);
+        const triggerGuard = `EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND sequence > ? AND stage = ? AND evidence = ?)`;
+        const recoveryInsert = deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
+          SELECT CASE WHEN (${afterGuard.sql}) AND ${triggerGuard} THEN ? ELSE NULL END, ?, ?`)
+          .bind(...afterGuard.values, key, maxSequence,
+            `import:${nextJob.status}`, triggered, key, eventStage, audit);
+        batch.push(recoveryInsert);
+      } else {
+        const guard = eventGuard(latest);
+        batch.push(deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
+          SELECT CASE WHEN (${guard.sql}) THEN ? ELSE NULL END, ?, ?`)
+          .bind(...guard.values, key, eventStage, audit));
+      }
+      await deps.assertRecoveryOwner(key);
+      const results = await deps.db.batch(batch);
+      requireMatch(results.at(-1)?.meta.changes === 1,
+        'D1 recovery checkpoint compare-and-swap failed');
+    };
     const verifyTerminal = async () => {
       const job = await readJob();
       const { row, manifest } = await preflight(true);
@@ -277,7 +569,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         processed?.etag === manifestDigest && processed.status === 'draft_created' && processed.wp_post_id === job.wp_post_id,
       'Terminal import not confirmed');
       await provider.wordpress.verifyDraft(job, manifest);
-      await provider.verifyNotification(key, job.wp_post_id);
+      await verifyDurableNotification(job.wp_post_id);
       return job;
     };
     if (terminal) await verifyTerminal();
@@ -286,27 +578,39 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       requireMatch(await provider.wordpress.findDraft(key, manifestDigest) === null,
         'An existing draft requires separately approved reconciliation');
     }
+    const installGuard = (ownership: string) => {
+      guard = async effect => {
+        await preflight(false, Boolean(recoveryPlan?.archived));
+        if (recoveryPlan) requireMatch(recoveryPlan.remainingEffects.includes(effect),
+          'Recovery decision does not permit this remaining effect');
+        requireMatch(await readClaim() === ownership && deps.now() < attempt.expiresAt,
+          'Dispatch ownership or authorization lost');
+        await authorize(key, effect);
+      };
+    };
     return async () => {
       if (terminal) return { key, outcome: 'archived' as const, job: await verifyTerminal() };
-      if (claim) return { key, outcome: 'held' as const, job: current };
-      await authorize();
-      const ownership = JSON.stringify({ approval, attempt, owner: randomUUID() });
-      // A sticky claim has no expiry takeover. An interrupted attempt always needs separate reconciliation.
-      const inserted = await deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
-        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ?)
-        AND EXISTS (SELECT 1 FROM local_article_journeys WHERE job_key = ? AND state = 'ready'
-          AND manifest = ? AND evidence = ?)
-        AND NOT EXISTS (SELECT 1 FROM article_jobs WHERE file_id = ?)`)
-        .bind(key, CLAIM, ownership, key, CLAIM, key, verified.row.manifest, verified.row.evidence, key).run();
-      if (!inserted.meta.changes) return { key, outcome: 'held' as const, job: await readJob() };
-      guard = async effect => {
-        await preflight(false);
-        await authorize(key, effect);
-        requireMatch(await readClaim() === ownership && deps.now() < attempt.expiresAt, 'Dispatch ownership or authorization lost');
-      };
-      try {
-        await preflight(false);
+      if (claim && !recoveryPlan) return { key, outcome: 'held' as const, job: current };
+      let ownership: string;
+      if (claim) {
+        ownership = claim;
+        await repairRecoveryCheckpoint();
+      } else {
         await authorize();
+        ownership = JSON.stringify({ approval, attempt, owner: randomUUID() });
+        const inserted = await deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
+          SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ?)
+          AND EXISTS (SELECT 1 FROM local_article_journeys WHERE job_key = ? AND state = 'ready'
+            AND manifest = ? AND evidence = ?)
+          AND NOT EXISTS (SELECT 1 FROM article_jobs WHERE file_id = ?)`)
+          .bind(key, CLAIM, ownership, key, CLAIM, key, verified.row.manifest, verified.row.evidence, key).run();
+        if (!inserted.meta.changes) return { key, outcome: 'held' as const, job: await readJob() };
+      }
+      installGuard(ownership);
+      try {
+        await preflight(false, Boolean(recoveryPlan?.archived));
+        if (!claim) await authorize();
+        else await authorize(key);
         const job = await journey.ingest({ now: deps.now });
         if (job.status !== 'archived') return { key, outcome: 'held' as const, job };
         return { key, outcome: 'archived' as const, job: await verifyTerminal() };

@@ -1,6 +1,8 @@
 # VAW-28 two-company package dispatch contract v0.1.0
 
-**Proposed for owner approval. Gate B CLOSED.**
+**Owner approved for source-only VAW-46 implementation on 2026-11-24. Gate B CLOSED.**
+
+The owner explicitly approved this version in the VAW-46 implementation session. This approves source development and offline tests only. It does not approve a live invocation, staging writes, dispatch execution or deployment.
 
 ## Scope and authority
 

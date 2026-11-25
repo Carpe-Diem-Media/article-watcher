@@ -494,6 +494,7 @@ async function dispatchFixture(waiver?: string, conflictingCta = false) {
         expect(delivered).toEqual([expect.objectContaining({
           id: expect.stringMatching(/^card-\d+$/), key: journals[i].key, editUrl, team: setup.destination.team, channel: setup.destination.channel,
         })]);
+        return delivered[0].id;
       },
     };
   });

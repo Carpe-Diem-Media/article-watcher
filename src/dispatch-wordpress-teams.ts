@@ -1,0 +1,614 @@
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import type { ArticleJob } from './article-pipeline';
+import { preparedArticleKey } from './article-pipeline';
+import { buildArticleHtml, parseAdvertorial } from './article-content';
+import type { FormattedArticle } from './index';
+import { buildAcfPromotionPhp } from './promo-wordpress';
+import type { PromotionSpec } from './promo-cta';
+import type { BoundProviders, Effect, Entry } from './ready-dispatch';
+import { validateImage } from './pipeline-utils';
+
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+const MAX_GRAPH_PAGES = 20;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const hash = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
+const phpValue = (value: unknown) => "json_decode(base64_decode('" +
+  Buffer.from(JSON.stringify(value)).toString('base64') + "'), true)";
+
+export interface DispatchImage {
+  bytes: Uint8Array;
+  name: string;
+  sourceId: string;
+  sourceETag: string;
+  sha256: string;
+}
+
+export interface DispatchInputs {
+  canonical: string;
+  image?: DispatchImage;
+  /** SHA-256 of the approved private Teams workflow URL, never the URL itself. */
+  webhookSha256: string;
+}
+
+export interface DispatchTransport {
+  /** Private wrapper supplies credentials only for the configured bound origins. */
+  request(url: string, init: RequestInit): Promise<Response>;
+  /** Resolve an opaque credential reference and attest the exact configured channel. */
+  resolveWorkflowWebhook(reference: string, target: {
+    tenantId: string; teamId: string; channelId: string;
+  }): Promise<{ url: string; tenantId: string; teamId: string; channelId: string }>;
+}
+
+export interface DispatchInspection {
+  draft: null | {
+    postId: number;
+    attachmentId: number | null;
+    mediaVerified: boolean;
+    promotionVerified: boolean;
+  };
+  notification: { count: number; postId?: number; messageId?: string };
+}
+
+export type DispatchProviders = Pick<BoundProviders, 'wordpress' | 'writes' | 'verifyNotification'> & {
+  inspect(): Promise<DispatchInspection>;
+};
+
+type JsonRecord = Record<string, unknown>;
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function validHttpsOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value && !url.username && !url.password &&
+      !url.search && !url.hash;
+  } catch { return false; }
+}
+
+function expectedEndpoint(origin: string, endpoint: string): boolean {
+  return endpoint === origin + '/wp-json/mcp/novamira';
+}
+
+async function readJsonBounded(response: Response): Promise<unknown> {
+  if (!response.body) throw new Error('Provider response had no body');
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let tooLarge = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_RESPONSE_BYTES) {
+        tooLarge = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    throw new Error('Provider response could not be read');
+  } finally { reader.releaseLock(); }
+  if (tooLarge) throw new Error('Provider response exceeded the size limit');
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  try { return JSON.parse(new TextDecoder().decode(bytes)); }
+  catch { throw new Error('Provider response was invalid JSON'); }
+}
+
+function extractAbilityResult(value: unknown): JsonRecord {
+  const response = value as {
+    result?: { isError?: boolean; structuredContent?: { data?: { return_value?: unknown }; result?: unknown };
+      content?: Array<{ text?: string }> };
+  };
+  const result = response?.result;
+  if (!result || result.isError) throw new Error('Novamira ability failed');
+  let data = result.structuredContent?.data?.return_value ?? result.structuredContent?.result;
+  if (data === undefined && result.content?.[0]?.text) {
+    let parsed: { data?: { return_value?: unknown }; result?: unknown };
+    try { parsed = JSON.parse(result.content[0].text); }
+    catch { throw new Error('Novamira response was inconclusive'); }
+    data = parsed.data?.return_value ?? parsed.result ?? parsed;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Novamira response was inconclusive');
+  if ('error' in data) throw new Error('WordPress operation was rejected');
+  return data as JsonRecord;
+}
+
+function utf8Base64(value: string): string {
+  return Buffer.from(value, 'utf8').toString('base64');
+}
+
+function imageBase64(value: Uint8Array): string {
+  return Buffer.from(value).toString('base64');
+}
+
+function acfVerificationPhp(postId: number, expected: PromotionSpec, attachmentId: number | null,
+  sourceId: string, sourceETag: string): string {
+  const check = buildAcfPromotionPhp(postId, sourceId, sourceETag, expected, attachmentId, true);
+  return `
+$post_id = ${postId};
+$mode = get_field('vg_promo_mode', $post_id);
+$field_keys = ['vg_promo_ctas_0_vg_promo_cta_active','vg_promo_ctas_0_vg_promo_cta_heading',
+  'vg_promo_ctas_0_vg_promo_cta_body','vg_promo_ctas_0_vg_promo_cta_url',
+  'vg_promo_ctas_0_vg_promo_cta_button_label','vg_promo_ctas_0_vg_promo_cta_image',
+  'vg_promo_ctas_0_vg_promo_cta_closing_text','vg_promo_ctas_0_vg_promo_cta_placement',
+  'vg_promo_ctas_0_vg_promo_cta_placement_index'];
+$field_keys = array_merge($field_keys, array_map(static function ($key) { return '_' . $key; }, $field_keys));
+$has_fields = false;
+foreach ($field_keys as $field_key) if (metadata_exists('post', $post_id, $field_key)) $has_fields = true;
+$present = ($mode !== false && $mode !== null && $mode !== '') ||
+  (int) get_post_meta($post_id, 'vg_promo_ctas', true) > 0 || $has_fields ||
+  metadata_exists('post', $post_id, '_article_watcher_promo_signature');
+if (!$present) return ['present' => false, 'verified' => false];
+$check = (static function () { ${check} })();
+return ['present' => true, 'verified' => is_array($check) && ($check['verified'] ?? false) === true];`.trim();
+}
+
+function promotionWritePhp(postId: number, sourceId: string, sourceETag: string, promo: PromotionSpec,
+  attachmentId: number | null): string {
+  const keys = ['active','heading','body','url','button_label','image','closing_text','placement','placement_index']
+    .map(name => `vg_promo_ctas_0_vg_promo_cta_${name}`);
+  const keyList = phpValue(keys);
+  const writer = buildAcfPromotionPhp(postId, sourceId, sourceETag, promo, attachmentId);
+  return `
+$post_id = ${postId};
+if (!current_user_can('edit_post', $post_id)) return ['error' => 'Draft editing permission is missing'];
+$mode = function_exists('get_field') ? get_field('vg_promo_mode', $post_id) : false;
+$has_cta = ($mode !== false && $mode !== null && $mode !== '') ||
+  (int) get_post_meta($post_id, 'vg_promo_ctas', true) > 0 ||
+  metadata_exists('post', $post_id, '_article_watcher_promo_signature');
+foreach (${keyList} as $field_key) {
+  if (metadata_exists('post', $post_id, $field_key) || metadata_exists('post', $post_id, '_' . $field_key)) $has_cta = true;
+}
+if ($has_cta) return ['error' => 'Existing ACF promotional state requires explicit recovery'];
+${writer}`.trim();
+}
+
+function encodeCardText(value: unknown): string[] {
+  const seen = new Set<object>();
+  const output: string[] = [];
+  const visit = (item: unknown) => {
+    if (typeof item === 'string') {
+      output.push(item);
+      try { visit(JSON.parse(item)); } catch { /* ordinary card text */ }
+    } else if (item && typeof item === 'object' && !seen.has(item as object)) {
+      seen.add(item as object);
+      if (Array.isArray(item)) item.forEach(visit);
+      else Object.values(item as JsonRecord).forEach(visit);
+    }
+  };
+  visit(value);
+  return output;
+}
+
+function nextGraphLink(value: string, expectedPrefix: string): string {
+  const url = new URL(value);
+  assert(url.origin === 'https://graph.microsoft.com' && !url.username &&
+    !url.password && !url.hash && url.pathname === new URL(expectedPrefix).pathname,
+  'Unsafe Teams pagination link');
+  return url.toString();
+}
+
+export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInputs,
+  transports: DispatchTransport, guard: (effect: Effect) => Promise<void>): DispatchProviders {
+  const { setup } = entry;
+  const destination = setup.destination;
+  const key = preparedArticleKey(setup.company, setup.job);
+  const wpOrigin = destination.wpOrigin;
+  const endpoint = destination.wpEndpoint;
+  assert(validHttpsOrigin(wpOrigin) && expectedEndpoint(wpOrigin, endpoint),
+    'WordPress target must use the exact HTTPS Novamira endpoint');
+  assert(destination.mode === 'workflows-webhook' && destination.tenant && destination.team && destination.channel &&
+    /^[a-f0-9]{64}$/.test(inputs.webhookSha256), 'Teams workflow binding is incomplete');
+  assert(Number.isSafeInteger(destination.category) && destination.category > 1,
+    'Invalid approved WordPress category');
+  const parsed = parseAdvertorial(inputs.canonical);
+  assert(parsed.promotion.kind === 'structured', 'Approved canonical article has no structured CTA');
+  const promotion = parsed.promotion.value;
+  const article: FormattedArticle = {
+    title: parsed.headline,
+    excerpt: parsed.summary,
+    content_html: buildArticleHtml(parsed),
+    suggested_publish_iso: 'No approved publication date',
+    focus_keyword: parsed.seoKeywords[0] ?? parsed.headline,
+    editorial_status: 'approved_canonical',
+  };
+  const expectedOriginal = inputs.image && setup.originals.find(original => original.id === inputs.image!.sourceId);
+  if (inputs.image) {
+    const media = inputs.image;
+    assert('sourceId' in setup.featured && setup.featured.sourceId === media.sourceId &&
+      expectedOriginal && media.name.startsWith(`${setup.job}.featured.`) &&
+      /^.+\.featured\.jpe?g$/i.test(media.name) && expectedOriginal.etag === media.sourceETag &&
+      expectedOriginal.sha256 === media.sha256 && /^[a-f0-9]{64}$/.test(media.sha256) &&
+      hash(media.bytes) === media.sha256 && validateImage(media.bytes, media.name) === 'image/jpeg' &&
+      /\.featured\.jpe?g$/i.test(media.name), 'Featured image hash, MIME or RAW provenance changed');
+  } else {
+    assert('waiver' in setup.featured && setup.featured.waiver.trim() && promotion.image !== 'featured',
+      'Approved media waiver does not match the CTA');
+  }
+
+  const send = async (url: string, init: RequestInit) => {
+    let target: URL;
+    try { target = new URL(url); }
+    catch { throw new Error('Provider request target is invalid'); }
+    assert(target.protocol === 'https:' && !target.username && !target.password && !target.hash,
+      'Provider request target is not approved HTTPS');
+    let response: Response;
+    try {
+      response = await transports.request(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    } catch {
+      throw new Error('Provider transport failed; delivery status may be unknown');
+    }
+    if (!response.ok) throw new Error(`Provider request failed with HTTP ${response.status}`);
+    return response;
+  };
+  const ability = async (code: string, effect?: Effect) => {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'User-Agent': 'ArticleWatcher-Dispatch/1.0' };
+    const init = await send(endpoint, { method: 'POST', headers, body: JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+        protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'article-watcher', version: '1.0.0' },
+      },
+    }) });
+    const session = init.headers.get('mcp-session-id');
+    if (effect) await guard(effect);
+    const response = await send(endpoint, { method: 'POST', headers: { ...headers, ...(session ? { 'Mcp-Session-Id': session } : {}) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+        name: 'mcp-adapter-execute-ability', arguments: { ability_name: 'novamira/execute-php', parameters: { code } },
+      } }) });
+    return extractAbilityResult(await readJsonBounded(response));
+  };
+
+  const stagingCheck = async () => {
+    const category = destination.category;
+    const origin64 = utf8Base64(wpOrigin);
+    const state = await ability(`
+      $uploads = wp_get_upload_dir();
+      $mode = function_exists('acf_get_field') ? acf_get_field('field_vg_promo_v1_mode') : null;
+      $items = function_exists('acf_get_field') ? acf_get_field('field_vg_promo_v1_items') : null;
+      $keys = array_column((array) ($items['sub_fields'] ?? []), 'key');
+      $expected = ['active','heading','body','url','button','image','closing','position','position_index'];
+      $expected = array_map(static function ($name) { return 'field_vg_promo_v1_' . $name; }, $expected);
+      $db_local = preg_match('/^(localhost|127\\.0\\.0\\.1)(:[0-9]+)?$/', DB_HOST);
+      $base = realpath($uploads['basedir'] ?? '');
+      return ['environment' => wp_get_environment_type(), 'database' => hash('sha256', DB_HOST . '/' . DB_NAME),
+        'uploads' => $base ? hash('sha256', $base) : '',
+        'state' => home_url() === base64_decode('${origin64}', true) && site_url() === base64_decode('${origin64}', true) &&
+          in_array(wp_get_environment_type(), ['staging','local'], true) && $db_local &&
+          defined('DISABLE_WP_CRON') && DISABLE_WP_CRON && current_user_can('edit_posts') &&
+          current_user_can('upload_files') && term_exists(${category}, 'category') &&
+          ($mode['name'] ?? '') === 'vg_promo_mode' && ($items['name'] ?? '') === 'vg_promo_ctas' &&
+          ($items['type'] ?? '') === 'repeater' && count($keys) === count($expected) &&
+          count(array_unique($keys)) === count($expected) && !array_diff($expected, $keys) &&
+          is_dir($uploads['basedir']) && is_writable($uploads['basedir'])];
+    `);
+    assert(state.state === true && state.database === destination.databaseFingerprint &&
+      state.uploads === destination.uploadsFingerprint && /^[a-f0-9]{64}$/.test(String(state.database)) &&
+      /^[a-f0-9]{64}$/.test(String(state.uploads)), 'WordPress staging, fingerprint, permission or ACF check failed');
+  };
+
+  const findDraftDetails = async (sourceId: string, sourceETag: string) => {
+    const expected = { sourceId, sourceETag };
+    const result = await ability(`
+      $expected = ${phpValue(expected)};
+      $posts = get_posts(['post_type' => 'post', 'post_status' => array_values(get_post_stati()),
+        'posts_per_page' => 3, 'suppress_filters' => true,
+        'meta_key' => '_article_watcher_source_file_id', 'meta_value' => $expected['sourceId']]);
+      return ['matches' => array_map(static function ($post) use ($expected) {
+        return ['id' => (int) $post->ID, 'status' => $post->post_status,
+          'sourceETag' => (string) get_post_meta($post->ID, '_article_watcher_source_etag', true),
+          'title' => $post->post_title, 'excerpt' => $post->post_excerpt, 'content' => $post->post_content,
+          'focusKeyword' => (string) get_post_meta($post->ID, '_yoast_wpseo_focuskw', true),
+          'description' => (string) get_post_meta($post->ID, '_yoast_wpseo_metadesc', true),
+          'category' => wp_get_post_categories($post->ID), 'thumbnail' => (int) get_post_thumbnail_id($post->ID)];
+      }, $posts)];
+    `);
+    assert(Array.isArray(result.matches), 'WordPress draft lookup was inconclusive');
+    const matches = result.matches as JsonRecord[];
+    if (matches.length > 1) throw new Error('WordPress draft identity is ambiguous');
+    return matches[0] ?? null;
+  };
+
+  const findMediaDetails = async (postId: number) => {
+    if (!inputs.image) return null;
+    const expected = inputs.image;
+    const result = await ability(`
+      $post_id = ${postId};
+      $matches = get_posts(['post_type' => 'attachment', 'post_status' => array_values(get_post_stati()), 'posts_per_page' => 3,
+        'meta_key' => '_article_watcher_source_image_id', 'meta_value' => ${phpValue(expected.sourceId)}]);
+      $items = array_map(static function ($item) use ($post_id) { return ['id' => (int) $item->ID,
+        'etag' => (string) get_post_meta($item->ID, '_article_watcher_source_image_etag', true),
+        'status' => $item->post_status, 'mime' => get_post_mime_type($item->ID), 'parent' => (int) $item->post_parent,
+        'thumbnail' => (int) get_post_thumbnail_id($post_id), 'source' => (string) get_post_meta($item->ID, '_article_watcher_source_image_id', true),
+        'hash' => hash_file('sha256', wp_get_original_image_path($item->ID)),
+        'name' => basename(get_attached_file($item->ID))]; }, $matches);
+      return ['matches' => $items];
+    `);
+    assert(Array.isArray(result.matches), 'WordPress media lookup was inconclusive');
+    const matches = result.matches as JsonRecord[];
+    if (matches.length > 1) throw new Error('WordPress media identity is ambiguous');
+    return matches[0] ?? null;
+  };
+
+  const editUrl = (postId: number) => `${wpOrigin}/wp-admin/post.php?post=${postId}&action=edit`;
+  const cardIdentity = { key, manifestDigest: entry.manifestDigest, company: setup.company, job: setup.job };
+  const makeCard = (postId: number) => ({
+    type: 'message',
+    attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: {
+      $schema: 'http://adaptivecards.io/schemas/adaptive-card.json', type: 'AdaptiveCard', version: '1.4',
+      body: [
+        { type: 'TextBlock', weight: 'Bolder', text: 'Draft ready for editorial review' },
+        { type: 'TextBlock', text: `Article Watcher ${JSON.stringify(cardIdentity)}` },
+        { type: 'TextBlock', text: `WordPress draft ${postId}` },
+      ],
+      actions: [{ type: 'Action.OpenUrl', title: 'Review draft', url: editUrl(postId) }],
+    } }],
+  });
+
+  const webhookTarget = async () => {
+    let resolved: Awaited<ReturnType<DispatchTransport['resolveWorkflowWebhook']>>;
+    try {
+      resolved = await transports.resolveWorkflowWebhook(entry.teamsCredentialReference, {
+        tenantId: destination.tenant, teamId: destination.team, channelId: destination.channel,
+      });
+    } catch {
+      throw new Error('Approved Teams workflow target could not be resolved');
+    }
+    assert(resolved.tenantId === destination.tenant && resolved.teamId === destination.team &&
+      resolved.channelId === destination.channel, 'Workflow webhook does not bind the approved Teams channel');
+    let url: URL;
+    try { url = new URL(resolved.url); }
+    catch { throw new Error('Approved Teams workflow URL is invalid'); }
+    assert(url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash &&
+      /(?:^|\.)(?:office\.com|powerautomate\.com|logic\.azure\.com|powerplatform\.com)$/i.test(url.hostname) &&
+      hash(resolved.url) === inputs.webhookSha256, 'Workflow webhook target digest does not match approval');
+    return resolved.url;
+  };
+
+  const listMatchingCards = async (postId?: number) => {
+    const prefix = `${GRAPH}/teams/${encodeURIComponent(destination.team)}/channels/${encodeURIComponent(destination.channel)}/messages`;
+    let next: string | undefined = `${prefix}?$top=50`;
+    const matches: Array<{ id: string; postId: number }> = [];
+    const pageUrls = new Set<string>();
+    const messageIds = new Set<string>();
+    for (let page = 0; next && page < MAX_GRAPH_PAGES; page++) {
+      const pageUrl = next;
+      assert(!pageUrls.has(pageUrl), 'Teams pagination repeated a page');
+      pageUrls.add(pageUrl);
+      const response = await send(pageUrl, { method: 'GET', headers: { Accept: 'application/json' } });
+      const body = await readJsonBounded(response) as { value?: JsonRecord[]; '@odata.nextLink'?: string };
+      assert(Array.isArray(body.value), 'Teams channel listing was incomplete');
+      assert(body.value.length <= 50, 'Teams page exceeded the requested bound');
+      for (const message of body.value) {
+        assert(typeof message.id === 'string' && message.id && !messageIds.has(message.id),
+          'Teams message listing repeated a message ID');
+        messageIds.add(message.id);
+        const attachments = Array.isArray(message.attachments) ? message.attachments as JsonRecord[] : [];
+        const adaptive = attachments.filter(attachment => attachment.contentType === 'application/vnd.microsoft.card.adaptive');
+        const texts = encodeCardText(adaptive);
+        if (!texts.some(text => {
+          if (!text.startsWith('Article Watcher ')) return false;
+          try {
+            const identity = JSON.parse(text.slice('Article Watcher '.length)) as Partial<typeof cardIdentity> | null;
+            return identity?.key === key || (identity?.company === setup.company && identity.job === setup.job);
+          } catch {
+            return text.includes(JSON.stringify(key));
+          }
+        })) continue;
+        assert(attachments.length === 1 && adaptive.length === 1, 'Teams card attachment is ambiguous');
+        let card = adaptive[0].content;
+        if (typeof card === 'string') {
+          try { card = JSON.parse(card); }
+          catch { throw new Error('Teams adaptive card content is invalid'); }
+        }
+        assert(card && typeof card === 'object' && !Array.isArray(card), 'Teams adaptive card content is invalid');
+        const cardObject = card as JsonRecord;
+        const postMatch = texts.find(text => /^WordPress draft [1-9][0-9]*$/.test(text));
+        const candidate = postMatch ? Number(postMatch.slice('WordPress draft '.length)) : NaN;
+        const expectedCard = Number.isSafeInteger(candidate) && candidate > 0 ? makeCard(candidate).attachments[0].content : null;
+        assert(expectedCard && (postId === undefined || candidate === postId) && isDeepStrictEqual(cardObject, expectedCard),
+        'Teams card identity or draft link is conflicting');
+        matches.push({ id: message.id, postId: candidate });
+      }
+      next = body['@odata.nextLink'] ? nextGraphLink(body['@odata.nextLink'], prefix) : undefined;
+    }
+    if (next) throw new Error('Teams read-back exceeded the complete pagination bound');
+    return matches;
+  };
+
+  const verifyNotification = async (sourceKey: string, postId: number) => {
+    assert(sourceKey === key && Number.isSafeInteger(postId) && postId > 0, 'Notification binding changed');
+    const matches = await listMatchingCards(postId);
+    assert(matches.length === 1 && matches[0].postId === postId, 'Teams card is missing, duplicate or mismatched');
+    return matches[0].id;
+  };
+
+  const inspect = async (): Promise<DispatchInspection> => {
+    await stagingCheck();
+    const draftRecord = await findDraftDetails(key, entry.manifestDigest);
+    let draft: DispatchInspection['draft'] = null;
+    if (draftRecord) {
+      const postId = Number(draftRecord.id);
+      assert(Number.isSafeInteger(postId) && postId > 0 && draftRecord.status === 'draft' &&
+        draftRecord.sourceETag === entry.manifestDigest && draftRecord.title === article.title &&
+        draftRecord.excerpt === article.excerpt && draftRecord.content === article.content_html &&
+        draftRecord.focusKeyword === article.focus_keyword && draftRecord.description === article.excerpt &&
+        Array.isArray(draftRecord.category) && draftRecord.category.length === 1 &&
+        Number(draftRecord.category[0]) === destination.category,
+      'Existing WordPress draft content or provenance conflicts');
+      const media = await findMediaDetails(postId);
+      if (inputs.image && media) assert(Number.isSafeInteger(Number(media.id)) && Number(media.id) > 0 &&
+        media.etag === inputs.image.sourceETag && media.source === inputs.image.sourceId && media.status === 'inherit' && media.mime === 'image/jpeg' &&
+        media.name === inputs.image.name && Number(media.parent) === postId &&
+        Number(media.thumbnail) === Number(media.id) && media.hash === inputs.image.sha256 &&
+        Number(draftRecord.thumbnail) === Number(media.id), 'Existing WordPress attachment provenance conflicts');
+      else if (inputs.image && !media) assert(Number(draftRecord.thumbnail) === 0,
+        'WordPress draft has an unverified featured image');
+      else assert(media === null && Number(draftRecord.thumbnail) === 0, 'Unexpected WordPress media exists');
+      const promotionResult = await ability(acfVerificationPhp(postId, promotion, media ? Number(media.id) : null,
+        key, entry.manifestDigest));
+      const promotionVerified = promotionResult.verified === true;
+      const promotionPresent = promotionResult.present === true;
+      assert(!promotionPresent || (promotionVerified && (!inputs.image || Boolean(media))),
+        'Existing ACF CTA conflicts with approved values or selected media');
+      draft = { postId, attachmentId: media ? Number(media.id) : null,
+        mediaVerified: !inputs.image || Boolean(media), promotionVerified };
+    }
+    const cards = await listMatchingCards(draft?.postId);
+    return { draft, notification: cards.length === 1
+      ? { count: 1, postId: cards[0].postId, messageId: cards[0].id }
+      : { count: cards.length } };
+  };
+
+  const wordpress: BoundProviders['wordpress'] = {
+    findDraft: async (sourceId, sourceETag) => {
+      assert(sourceId === key && sourceETag === entry.manifestDigest, 'Draft lookup is outside the approved package');
+      await stagingCheck();
+      const match = await findDraftDetails(sourceId, sourceETag);
+      if (match) throw new Error('Existing WordPress draft requires separately authorized recovery');
+      return null;
+    },
+    verifyDraft: async (job: ArticleJob) => {
+      assert(job.file_id === key && job.source_etag === entry.manifestDigest && job.wp_post_id,
+        'Draft verification is outside the approved package');
+      const result = await inspect();
+      assert(result.draft?.postId === job.wp_post_id && result.draft.promotionVerified &&
+        result.draft.mediaVerified && result.draft.attachmentId === job.wp_attachment_id &&
+        job.media_status === (inputs.image ? 'attached' : 'missing'), 'WordPress draft did not match the approved package');
+    },
+  };
+
+  const writes: BoundProviders['writes'] = {
+    createDraft: async (_client, formatted, sourceId, sourceETag) => {
+      assert(sourceId === key && sourceETag === entry.manifestDigest &&
+        formatted.title === article.title && formatted.excerpt === article.excerpt &&
+        formatted.content_html === article.content_html && formatted.editorial_status === 'approved_canonical',
+      'Draft create payload differs from the approved canonical article');
+      await stagingCheck();
+      if (await findDraftDetails(sourceId, sourceETag)) throw new Error('Existing draft requires explicit recovery');
+      const payload = { title: formatted.title, content: formatted.content_html, excerpt: formatted.excerpt,
+        focusKeyword: formatted.focus_keyword, sourceId, sourceETag, category: destination.category };
+      const result = await ability(`
+        $p = ${phpValue(payload)};
+        $existing = get_posts(['post_type' => 'post', 'post_status' => array_values(get_post_stati()),
+          'posts_per_page' => 3, 'fields' => 'ids', 'meta_key' => '_article_watcher_source_file_id',
+          'meta_value' => $p['sourceId']]);
+        if (count($existing) !== 0 || !term_exists((int) $p['category'], 'category') ||
+            !current_user_can('edit_posts')) return ['error' => 'Draft uniqueness, category or permission check failed'];
+        $post = wp_insert_post(['post_type' => 'post', 'post_status' => 'draft', 'post_title' => $p['title'],
+          'post_content' => $p['content'], 'post_excerpt' => $p['excerpt'], 'post_category' => [(int) $p['category']],
+          'meta_input' => ['_article_watcher_source_file_id' => $p['sourceId'],
+            '_article_watcher_source_etag' => $p['sourceETag'],
+            '_article_watcher_editorial_status' => 'approved_canonical']], true);
+        if (is_wp_error($post)) return ['error' => 'WordPress draft insert failed'];
+        update_post_meta($post, '_yoast_wpseo_focuskw', $p['focusKeyword']);
+        update_post_meta($post, '_yoast_wpseo_metadesc', $p['excerpt']);
+        return ['post_id' => (int) $post];
+      `, 'draft');
+      const postId = Number(result.post_id);
+      assert(Number.isSafeInteger(postId) && postId > 0, 'WordPress create response did not confirm a new draft');
+      const saved = await findDraftDetails(key, entry.manifestDigest);
+      assert(saved && Number(saved.id) === postId && saved.status === 'draft' &&
+        saved.sourceETag === entry.manifestDigest && saved.title === article.title && saved.excerpt === article.excerpt &&
+        saved.content === article.content_html && saved.focusKeyword === article.focus_keyword &&
+        saved.description === article.excerpt && Array.isArray(saved.category) && saved.category.length === 1 &&
+        Number(saved.category[0]) === destination.category && Number(saved.thumbnail) === 0,
+      'New WordPress draft failed immediate read-back');
+      return postId;
+    },
+    attachImage: async (_client, postId, sourceId, sourceETag, filename, bytes) => {
+      assert(inputs.image && inputs.image.sourceId === sourceId && inputs.image.sourceETag === sourceETag &&
+        inputs.image.name === filename && hash(bytes) === inputs.image.sha256 && bytes.length === inputs.image.bytes.length &&
+        validateImage(bytes, filename) === 'image/jpeg', 'Upload bytes do not match the approved RAW JPEG');
+      await stagingCheck();
+      const draft = await findDraftDetails(key, entry.manifestDigest);
+      assert(draft && Number(draft.id) === postId && draft.status === 'draft', 'Media upload requires the exact new draft');
+      if (await findMediaDetails(postId)) throw new Error('Existing attachment requires explicit recovery');
+      const payload = { postId, sourceId, sourceETag, filename, articleKey: key,
+        articleETag: entry.manifestDigest, imageSha256: inputs.image.sha256,
+        image: imageBase64(bytes) };
+      const result = await ability(`
+        $p = ${phpValue(payload)};
+        $post_id = (int) $p['postId'];
+        $raw = base64_decode($p['image'], true);
+        $existing = get_posts(['post_type' => 'attachment', 'post_status' => array_values(get_post_stati()), 'posts_per_page' => 3,
+          'fields' => 'ids', 'meta_key' => '_article_watcher_source_image_id', 'meta_value' => $p['sourceId']]);
+        if (!$raw || hash('sha256', $raw) !== $p['imageSha256'] || count($existing) !== 0 ||
+            get_post_type($post_id) !== 'post' || get_post_status($post_id) !== 'draft' ||
+            (string) get_post_meta($post_id, '_article_watcher_source_file_id', true) !== $p['articleKey'] ||
+            (string) get_post_meta($post_id, '_article_watcher_source_etag', true) !== $p['articleETag'] ||
+            !current_user_can('edit_post', $post_id) || !current_user_can('upload_files') ||
+            (int) get_post_thumbnail_id($post_id) !== 0)
+          return ['error' => 'Image, draft, uniqueness or permission check failed'];
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/media.php';
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+        $tmp = wp_tempnam($p['filename']);
+        if (!$tmp || file_put_contents($tmp, $raw) !== strlen($raw)) return ['error' => 'Could not stage image'];
+        try {
+          $info = @getimagesize($tmp);
+          if (!$info || $info['mime'] !== 'image/jpeg') return ['error' => 'Only verified JPEG media is allowed'];
+          $type = wp_check_filetype_and_ext($tmp, $p['filename']);
+          if (($type['type'] ?? '') !== 'image/jpeg') return ['error' => 'JPEG filename and MIME do not match'];
+          $id = media_handle_sideload(['name' => sanitize_file_name($p['filename']), 'tmp_name' => $tmp,
+            'size' => strlen($raw), 'type' => 'image/jpeg', 'error' => 0], $post_id, null, ['post_status' => 'inherit']);
+          if (is_wp_error($id)) return ['error' => 'WordPress media insert failed'];
+          update_post_meta($id, '_article_watcher_source_image_id', $p['sourceId']);
+          update_post_meta($id, '_article_watcher_source_image_etag', $p['sourceETag']);
+          if (!set_post_thumbnail($post_id, $id) && (int) get_post_thumbnail_id($post_id) !== (int) $id)
+            return ['error' => 'Could not set featured image'];
+          return ['attachment_id' => (int) $id];
+        } finally { if (file_exists($tmp)) @unlink($tmp); }
+      `, 'media');
+      const attachmentId = Number(result.attachment_id);
+      assert(Number.isSafeInteger(attachmentId) && attachmentId > 0, 'WordPress upload response was inconclusive');
+      const saved = await findMediaDetails(postId);
+      assert(saved && Number(saved.id) === attachmentId && saved.etag === inputs.image.sourceETag &&
+        saved.source === inputs.image.sourceId && saved.status === 'inherit' && saved.mime === 'image/jpeg' && Number(saved.parent) === postId &&
+        saved.name === inputs.image.name && Number(saved.thumbnail) === attachmentId && saved.hash === inputs.image.sha256,
+      'New WordPress media failed immediate provenance read-back');
+      return attachmentId;
+    },
+    writePromotion: async (_client, postId, sourceId, sourceETag, suppliedPromotion, attachmentId) => {
+      assert(sourceId === key && sourceETag === entry.manifestDigest &&
+        JSON.stringify(suppliedPromotion) === JSON.stringify(promotion), 'Promotion differs from the approved CTA');
+      await stagingCheck();
+      const draft = await findDraftDetails(key, entry.manifestDigest);
+      assert(draft && Number(draft.id) === postId && draft.status === 'draft', 'Promotion requires the exact draft');
+      const media = inputs.image ? await findMediaDetails(postId) : null;
+      assert(inputs.image ? media && Number(media.id) === attachmentId : attachmentId === null && media === null,
+        'Promotion attachment does not match the approved media');
+      const priorPromotion = await ability(acfVerificationPhp(postId, promotion, attachmentId, key, entry.manifestDigest));
+      assert(priorPromotion.present === false, 'Existing ACF promotional state requires explicit recovery');
+      const result = await ability(promotionWritePhp(postId, key, entry.manifestDigest, promotion, attachmentId), 'promotion');
+      assert(result.promo_status === 'written' && Number(result.post_id) === postId && result.reconciled === false,
+        'WordPress did not confirm the single automatic CTA row');
+      const readback = await ability(acfVerificationPhp(postId, promotion, attachmentId, key, entry.manifestDigest));
+      assert(readback.verified === true, 'WordPress CTA read-back failed');
+    },
+    notify: async (_env, _client, _fileName, postId, _article, _mediaMessage, _promoMessage) => {
+      await stagingCheck();
+      const wp = await findDraftDetails(key, entry.manifestDigest);
+      assert(wp && Number(wp.id) === postId && wp.status === 'draft', 'Teams card requires exact staging draft');
+      const snapshot = await inspect();
+      assert(snapshot.draft?.postId === postId && snapshot.draft.mediaVerified && snapshot.draft.promotionVerified,
+        'Teams card requires verified media and ACF values');
+      const existing = await listMatchingCards(postId);
+      if (existing.length) throw new Error('Existing Teams card requires explicit recovery');
+      const url = await webhookTarget();
+      const payload = makeCard(postId);
+      await guard('teams');
+      // An error or lost response is uncertain. The caller must hold this attempt and inspect read-back.
+      await send(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    },
+  };
+
+  return { wordpress, writes, verifyNotification, inspect };
+}
