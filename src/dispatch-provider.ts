@@ -264,7 +264,7 @@ function scopeDigest(databaseId: string, setup: ReadySetup) {
   return digest({ databaseId, company: setup.company, job: setup.job });
 }
 
-function checkpointRowDigest(checkpoint: ProducerCheckpoint): string {
+export function checkpointRowDigest(checkpoint: ProducerCheckpoint): string {
   const manifestDigest = hash(checkpoint.manifest);
   return digest({ job_key: checkpoint.key, intake_digest: checkpoint.intakeDigest, state: 'ready',
     manifest: checkpoint.manifest, manifest_digest: manifestDigest,
@@ -338,6 +338,22 @@ function entryInputs(entry: Entry, graph: ReturnType<typeof createDispatchGraph>
     }
     return { canonical, webhookSha256 };
   })();
+}
+
+export async function bindDispatchProviders(entry: Entry, providers: Pick<DispatchCompositionOptions,
+  'graph' | 'wordpressTeams' | 'workflowSha256'>, guard: (effect: Effect) => Promise<void>) {
+  const graph = createDispatchGraph(entry, providers.graph(structuredClone(entry)), guard);
+  const inputs = await entryInputs(entry, graph, providers.workflowSha256(structuredClone(entry)));
+  const wordpressTeams = createDispatchWordPressTeams(entry, inputs,
+    providers.wordpressTeams(structuredClone(entry)), guard);
+  return { ...graph, ...wordpressTeams, writes: {
+    ...wordpressTeams.writes,
+    async attachImage(client, postId, sourceId, sourceETag, filename, bytes) {
+      if (!inputs.image || sourceId !== keyFor(entry) + ':featured' || sourceETag !== entry.manifestDigest)
+        fail('IMPORT_MEDIA_CHECKPOINT_INVALID');
+      return wordpressTeams.writes.attachImage(client, postId, inputs.image.sourceId, inputs.image.sourceETag, filename, bytes);
+    },
+  } } satisfies BoundProviders & typeof graph;
 }
 
 function recoveryHistory(snapshot: DispatchRecoverySnapshot): string[] {
@@ -528,18 +544,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
   const bind = async (entry: Entry, guard: (effect: Effect) => Promise<void>) => {
     const approved = byKey.get(keyFor(entry));
     if (!approved || !isDeepStrictEqual(approved, entry)) fail('DISPATCH_ENTRY_CHANGED');
-    const graph = createDispatchGraph(entry, options.graph(structuredClone(entry)), guard);
-    const inputs = await entryInputs(entry, graph, options.workflowSha256(structuredClone(entry)));
-    const wordpressTeams = createDispatchWordPressTeams(entry, inputs,
-      options.wordpressTeams(structuredClone(entry)), guard);
-    return { ...graph, ...wordpressTeams, writes: {
-      ...wordpressTeams.writes,
-      async attachImage(client, postId, sourceId, sourceETag, filename, bytes) {
-        if (!inputs.image || sourceId !== keyFor(entry) + ':featured' || sourceETag !== entry.manifestDigest)
-          fail('IMPORT_MEDIA_CHECKPOINT_INVALID');
-        return wordpressTeams.writes.attachImage(client, postId, inputs.image.sourceId, inputs.image.sourceETag, filename, bytes);
-      },
-    } } satisfies BoundProviders & typeof graph;
+    return bindDispatchProviders(entry, options, guard);
   };
 
   const validateRecovery = async (key: string, provider: Awaited<ReturnType<typeof bind>>,

@@ -11,6 +11,7 @@ import { createDispatchComposition, type DispatchCompositionOptions } from '../.
 import type { ReadySetup } from '../../src/trusted-ready';
 import type { DispatchGraphTransport } from '../../src/dispatch-graph';
 import type { DispatchTransport } from '../../src/dispatch-wordpress-teams';
+import type { Entry } from '../../src/ready-dispatch';
 
 export const cleanup: Array<() => Promise<unknown>> = [];
 export const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -206,7 +207,7 @@ export function payload(code: string) {
   throw new Error('Generated PHP promotion payload was not found');
 }
 
-export function providerTransports(f: Awaited<ReturnType<typeof preparedPair>>) {
+export function providerTransports(f: { entries: Entry[]; worlds: Array<ReturnType<typeof fixtureWorld>> }, sharedWorkflowUrl?: string) {
   const states = new Map(f.entries.map((entry, index) => [entry.setup.company, {
     postId: 1001 + index, attachmentId: 2001 + index, cards: [],
     writes: { draft: 0, media: 0, promotion: 0, teams: 0 }, php: [],
@@ -270,7 +271,7 @@ export function providerTransports(f: Awaited<ReturnType<typeof preparedPair>>) 
   };
   const transports = new Map(f.entries.map(entry => {
     const state = states.get(entry.setup.company)!;
-    const workflowUrl = `https://prod-12.westus.logic.azure.com/workflows/${entry.setup.company}/triggers/manual/paths/invoke?sig=fixture`;
+    const workflowUrl = sharedWorkflowUrl ?? `https://prod-12.westus.logic.azure.com/workflows/${entry.setup.company}/triggers/manual/paths/invoke?sig=fixture`;
     const transport: DispatchTransport = {
       resolveWorkflowWebhook: async (_reference, target) => ({ url: workflowUrl, ...target }),
       request: async (url, init) => {

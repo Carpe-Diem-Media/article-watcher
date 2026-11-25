@@ -2,12 +2,17 @@ import { URL } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
+const localDatabaseId = 'local-e2e';
+// Persistence path for this binding in the pinned Miniflare version. Admission checks it before opening D1.
+export const localDatabaseObject = ['d1', 'miniflare-D1DatabaseObject',
+  '72a1933207364f3aa7e313641673a6c2f57558a16dd8da7e5ea525540a6f5807.sqlite'] as const;
+
 export async function openLocalDatabase(directory: string, existingOnly = false) {
   const runtime = new Miniflare(convertV4MiniflareOptions({
     modules: true,
     script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
     compatibilityDate: '2026-11-18',
-    d1Databases: { watcher_state: 'local-e2e' },
+    d1Databases: { watcher_state: localDatabaseId },
     resourcePersistencePath: directory,
   }));
   try {

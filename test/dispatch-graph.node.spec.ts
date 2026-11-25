@@ -5,7 +5,7 @@ import type { ReadySetup } from '../src/trusted-ready';
 
 const response = (value: unknown, status = 200) => Response.json(value, { status });
 
-function fixture(company: 'company-1' | 'company-2' = 'company-1') {
+function fixture(company: 'company-1' | 'company-2' = 'company-1', graphProjection = false) {
   const job = `e2e-20261123-${company}`;
   const originals = company === 'company-1'
     ? [['article-1.txt', '1bfab2def464fba21d36ac3e55cfef25b4b41b079f9a4cc031ce8bbe29f097e6', 555], ['image-1.jpg', 'e01ffd3abf4019c75631774458b2e96436ff3a63631ee75aab8766baafafd86d', 584]]
@@ -47,7 +47,8 @@ function fixture(company: 'company-1' | 'company-2' = 'company-1') {
       const parent = decodeURIComponent(parts.at(-2)!);
       const all = children(parent);
       const offset = Number(parsed.searchParams.get('offset') ?? '0');
-      const page = all.slice(offset, offset + 100);
+      const page = all.slice(offset, offset + 100).map(item =>
+        graphProjection && item.folder ? { ...item, shared: { scope: 'users' } } : item);
       return response({ value: page, ...(offset + 100 < all.length ? { '@odata.nextLink': `${parsed.origin}${parsed.pathname}?$top=100&offset=${offset + 100}` } : {}) });
     }
     if (parts.at(-1) === 'content') {
@@ -62,7 +63,7 @@ function fixture(company: 'company-1' | 'company-2' = 'company-1') {
       return response(item);
     }
     if (!record) return response({}, 404);
-    return response(record);
+    return response(graphProjection && record.folder ? { ...record, '@odata.context': 'metadata', shared: {} } : record);
   });
   const transfer = vi.fn(async (url: string) => {
     const id = new URL(url).pathname.slice(1);
@@ -164,7 +165,7 @@ it('catches an archive collision that appears while package bytes are read', asy
 });
 
 it('moves the same folder ID with If-Match and verifies identical artifacts and bytes', async () => {
-  const f = fixture();
+  const f = fixture('company-1', true);
   const folder = await f.provider.folder(f.setup.ready.id);
   await f.provider.move(folder, f.setup.destination.archiveParent);
   const patch = f.graph.mock.calls.find(([, init]) => init?.method === 'PATCH');

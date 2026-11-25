@@ -299,6 +299,25 @@ describe('WordPress and Teams dispatch adapter', () => {
     };
     const duplicateCards = harness(company1, data1, { cards: [[card, { ...card, id: 'message-two' }]] });
     await expect(duplicateCards.factory().verifyNotification(providerKey(company1), 101)).rejects.toThrow(/duplicate/);
+    const original = card.attachments[0].content;
+    const template = new URL('https://teams.microsoft.com/l/task/c3a1996d-db0f-4857-a6ea-7aabf0266b00');
+    template.searchParams.set('url', 'https://make.powerautomate.com/teams/store/flowCreation?templateId=example');
+    template.searchParams.set('launchAgent', 'workflowsFooter');
+    const workflow = {
+      type: 'AdaptiveCard', version: '1.2', actions: original.actions,
+      body: [{ ...original.body[0], weight: 'bolder' }, ...original.body.slice(1), {
+        type: 'Container', separator: true, items: [{ type: 'TextBlock', size: 'small', weight: 'lighter',
+          wrap: true, text: `Workflow operator used a Workflow template to send this card. [Get template](${template})` }],
+      }],
+    };
+    const workflowCard = (value: typeof workflow) => ({ ...card, attachments: [
+      { ...card.attachments[0], content: JSON.stringify(value) },
+    ] });
+    await expect(harness(company1, data1, { cards: [[workflowCard(workflow)]] }).factory()
+      .verifyNotification(providerKey(company1), 101)).resolves.toBe('message-one');
+    const wrongWorkflow = { ...workflow, actions: [{ ...original.actions[0], url: origin + '/other' }] };
+    await expect(harness(company1, data1, { cards: [[workflowCard(wrongWorkflow)]] }).factory()
+      .verifyNotification(providerKey(company1), 101)).rejects.toThrow(/conflicting/);
     const changedCard = structuredClone(card);
     changedCard.attachments[0].content.actions.push({ type: 'Action.OpenUrl', title: 'Other', url: `${origin}/other` });
     const changed = harness(company1, data1, { cards: [[changedCard]] });
