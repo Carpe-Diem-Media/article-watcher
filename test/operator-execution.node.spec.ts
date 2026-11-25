@@ -266,6 +266,12 @@ it('blocks inventory when a setup is missing a required object', async () => {
   expect(await env.run('inventory')).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'SETUPS_INVALID' }] });
 });
 
+it('blocks a wrapper that returns no provider object', async () => {
+  const env = await environment();
+  expect(await env.run('prepare', env.paths.config, async () => ({ createOperatorProviders: async () => undefined })))
+    .toMatchObject({ status: 'BLOCKED', issues: [{ code: 'WRAPPER_INVALID' }] });
+});
+
 it('blocks prepare before any stage work when a required wrapper key is missing', async () => {
   const env = await environment();
   delete env.providers.keys!.authority;

@@ -46,7 +46,7 @@ The wrapper is operator-owned. It must live outside this repository, which the s
 - `dispatch`: `currentAuthority`, `graph`, `wordpressTeams`, `workflowSha256`.
 - `preflight`: `dependencies` and `download`. `download` must be supplied explicitly. Without it, the stage returns `PREFLIGHT_TRANSPORT_REQUIRED` and does not fall back to `fetch`.
 
-Each stage checks the key members it uses before doing any stage work, and a missing one returns `BLOCKED` with `PROVIDER_REQUIRED`. Any other missing member blocks only the stage that needs it.
+Each stage checks the key members it uses before doing any stage work, and a missing one returns `BLOCKED` with `PROVIDER_REQUIRED`. `prepare` opens D1 before the wrapper can supply providers, so the check runs after D1 is opened. Opening can create the local D1 directory, but no state is written before the check. Any other missing member blocks only the stage that needs it.
 
 ## Result
 

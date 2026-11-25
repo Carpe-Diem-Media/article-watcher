@@ -106,7 +106,7 @@ function block(code: string): never { throw new Blocked(code); }
 /** Key members each stage uses. Inventory and preflight take none from the wrapper. */
 const STAGE_KEYS: Record<OperatorStage, string[]> = {
   inventory: [],
-  prepare: ['authority', 'editor', 'producer', 'approval', 'evidence'],
+  prepare: ['authority', 'editor', 'producer'],
   preflight: [],
   dispatch: ['approval', 'execution', 'evidence', 'producer', 'editor'],
   verify: ['approval', 'execution', 'evidence', 'producer', 'editor'],
@@ -366,6 +366,7 @@ export async function runOperatorStage(stage: string | undefined, configPath: st
       .catch(() => block('PRIVATE_D1_CHECKPOINT_REQUIRED'));
     const context: OperatorContext = { stage: stageName, config, setups, db: opened.db };
     const providers = await createProviders(context);
+    if (!providers || typeof providers !== 'object') block('WRAPPER_INVALID');
     // Each stage fails closed on the keys it uses, before any stage work starts.
     const keys = (providers.keys ?? {}) as Partial<Record<string, unknown>>;
     for (const name of STAGE_KEYS[stageName]) if (!keys[name]) block('PROVIDER_REQUIRED');
