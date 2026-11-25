@@ -75,7 +75,7 @@ async function readReadySnapshot(path, expectedHash, key) {
   const bytes = await privateBytes(path, 16 * 1024 * 1024);
   requireEvidence(digest(bytes) === expectedHash && bytes.subarray(0, 16).toString() === 'SQLite format 3\0' &&
     bytes[18] === 1 && bytes[19] === 1, 'D1_SNAPSHOT_UNVERIFIED');
-  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false, enableDefensive: true });
+  const db = new DatabaseSync(path, { readOnly: true, allowExtension: false, defensive: true });
   try {
     const row = db.prepare(`SELECT job_key, intake_digest, state, manifest, manifest_digest, evidence
       FROM local_article_journeys WHERE job_key = ?`).get(key);
