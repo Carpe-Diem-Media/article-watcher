@@ -250,7 +250,23 @@ export function createStagingReadAdapter(config, io = {}) {
           setup.destination.wpEndpoint === endpoint &&
           setup.destination.tenant === review.tenant),
       'READ_PAIR_UNAPPROVED');
-      session = { owner, review, entries, ownerDigest: ownerRecord.hash };
+      let httpsIsolation;
+      if (https) {
+        const { value } = await receipt(settings.isolationReceipt, reviewerKey, 'article-watcher-isolation-v1');
+        const policy = value.policy;
+        const grant = review.wordpress;
+        requireEvidence(policy && digest(JSON.stringify(policy)) === owner.httpsPolicyDigest &&
+          value.ownerDigest === ownerRecord.hash && value.stagingOnly === true && value.externallyAccessible === false &&
+          policy.origin === privateOrigin && policy.endpoint === privateEndpoint &&
+          grant?.origin === privateOrigin && grant.endpoint === privateEndpoint && grant.operator === review.operator &&
+          isDeepStrictEqual(policy.listener, grant.listener) &&
+          sha.test(policy.database) && sha.test(policy.uploads) &&
+          policy.database === grant.database && policy.uploads === grant.uploads &&
+          entries.every(({ setup: { destination } }) => policy.database === destination.databaseFingerprint &&
+            policy.uploads === destination.uploadsFingerprint), 'HTTPS_READ_PAIR_POLICY_UNVERIFIED');
+        httpsIsolation = value;
+      }
+      session = { owner, review, entries, ownerDigest: ownerRecord.hash, httpsIsolation };
       return true;
     },
     async graph(destination, purpose) {
@@ -276,19 +292,10 @@ export function createStagingReadAdapter(config, io = {}) {
       requireEvidence(targetFor(destination) === entry && entry.manifestDigest === manifestDigest &&
         destination.wpOrigin === privateOrigin && destination.wpEndpoint === privateEndpoint &&
         Number.isSafeInteger(destination.category) && destination.category > 1, 'HTTPS_READ_TARGET_UNAPPROVED');
-      const { owner, review, ownerDigest } = auth();
+      const { owner, review, httpsIsolation: value } = auth();
+      requireEvidence(value, 'HTTPS_READ_POLICY_UNVERIFIED');
+      const { policy } = value;
       const grant = review.wordpress;
-      const { value } = await receipt(settings.isolationReceipt, reviewerKey, 'article-watcher-isolation-v1');
-      const policy = value.policy;
-      requireEvidence(sha.test(owner.httpsPolicyDigest ?? '') &&
-        digest(JSON.stringify(policy)) === owner.httpsPolicyDigest &&
-        value.ownerDigest === ownerDigest && value.stagingOnly === true && value.externallyAccessible === false &&
-        policy.origin === privateOrigin && policy.endpoint === privateEndpoint &&
-        grant?.origin === privateOrigin && grant.endpoint === privateEndpoint && grant.operator === review.operator &&
-        isDeepStrictEqual(policy.listener, grant.listener) &&
-        policy.database === grant.database && policy.database === destination.databaseFingerprint &&
-        policy.uploads === grant.uploads && policy.uploads === destination.uploadsFingerprint,
-      'HTTPS_READ_POLICY_UNVERIFIED');
       const assertCurrent = () => {
         const at = clock();
         requireEvidence(auth().owner === owner && live(grant, at) && live(value, at) &&

@@ -5,7 +5,7 @@ import { parseAdvertorial } from '../src/article-content';
 import { dispatchReadyPair } from '../src/ready-dispatch';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { createStagingReadAdapter, observeLoopback } from '../scripts/staging-read-adapter.mjs';
 import { tmpdir } from 'node:os';
@@ -15,6 +15,14 @@ import { openLocalDatabase } from '../src/external-e2e-database';
 import { canonicalEditorialRevision } from '../src/editorial-preparation';
 import { rawImage, ctaLines } from '../src/synthetic-e2e-fixture';
 import { prepareTrustedReady, DefinitiveReadyCreateError, type ProducerCheckpoint, type ReadySetup } from '../src/trusted-ready';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, open: vi.fn(fs.open) };
+});
+
+const privateHttpsOrigin = 'https://localhost:10443';
+const privateHttpsEndpoint = privateHttpsOrigin + '/wp-json/mcp/novamira';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -667,7 +675,7 @@ it('blocks both companies when an image waiver conflicts with a featured-image C
   }
 });
 
-async function preflightFixture(loopback = false) {
+async function preflightFixture(transport: boolean | 'https' = false, conflict?: 'database' | 'uploads') {
   const db = await database();
   const companies = [fixture('company-a', db), fixture('company-b', db)];
   type Dependencies = Parameters<typeof preflightStagingPair>[2];
@@ -690,9 +698,12 @@ async function preflightFixture(loopback = false) {
       site: sharePoint.site, drive: sharePoint.drive, channel: '19:' + setup.company + '@thread.tacv2',
       databaseFingerprint: sha256(setup.company + '-db'),
       uploadsFingerprint: sha256(setup.company + '-uploads'), category: 42 + i,
-      ...(loopback ? { wpOrigin: stagingOrigin, wpEndpoint: stagingEndpoint,
+      ...(transport ? { wpOrigin: transport === 'https' ? privateHttpsOrigin : stagingOrigin,
+        wpEndpoint: transport === 'https' ? privateHttpsEndpoint : stagingEndpoint,
         databaseFingerprint: sha256('pilot-db'), uploadsFingerprint: sha256('pilot-uploads') } : {}),
     });
+    if (i === 1 && conflict === 'database') setup.destination.databaseFingerprint = sha256('other-database');
+    if (i === 1 && conflict === 'uploads') setup.destination.uploadsFingerprint = sha256('other-uploads');
     const journal = await run();
     const parents = {
       '00-raw-unedited': setup.raw.parent, '01-ready-for-wp': setup.ready.parent,
@@ -882,8 +893,8 @@ it.each([
 });
 
 
-async function loopbackFixture() {
-  const f = await preflightFixture(true);
+async function loopbackFixture(transport: true | 'https' = true, conflict?: 'database' | 'uploads') {
+  const f = await preflightFixture(transport, conflict);
   const now = Date.now();
   const sourceSha = 'a'.repeat(40);
   const binding = { processId: 123, processStart: 'fixture-start', owner: 'staging-owner', namespace: 'staging-net' };
@@ -1085,8 +1096,8 @@ it.each([
   } finally { vi.unstubAllGlobals(); }
 });
 
-async function readAdapterFixture() {
-  const f = await loopbackFixture();
+async function readAdapterFixture(transport: true | 'https' = true, conflict?: 'database' | 'uploads') {
+  const f = await loopbackFixture(transport, conflict);
   const dir = await mkdtemp(join(tmpdir(), 'vaw35-adapter-'));
   cleanup.push(() => rm(dir, { recursive: true, force: true }));
   const now = Date.now();
@@ -1105,7 +1116,9 @@ async function readAdapterFixture() {
   const fileGrant = { ...window, subject: f.authority.operator, tenant: 'tenant', audience: 'https://graph.microsoft.com',
     clientId: 'fixture-reader', mode: 'delegated', scopes: ['Files.Read'], digest: sha256('file-token') };
   const teamsGrant = { ...fileGrant, scopes: ['ChannelMessage.Read.All', 'Channel.ReadBasic.All'], digest: sha256('teams-token') };
-  const policy = { origin: stagingOrigin, endpoint: stagingEndpoint, listener: f.authority.loopback.listener,
+  const https = transport === 'https';
+  const policy = { origin: https ? privateHttpsOrigin : stagingOrigin, endpoint: https ? privateHttpsEndpoint : stagingEndpoint,
+    listener: f.authority.loopback.listener,
     database: f.evidence.database, uploads: f.evidence.uploads };
   f.authority.loopback.evidenceDigest = sha256(JSON.stringify(policy));
   const databaseId = f.deps.databaseId;
@@ -1121,7 +1134,9 @@ async function readAdapterFixture() {
     }
   } finally { fixtureDb.close(); }
   await chmod(snapshot, 0o600);
-  const owner = { kind: 'article-watcher-read-only-v1', ...window, authority: f.authority,
+  const { loopback, ...authority } = f.authority;
+  const owner = { kind: 'article-watcher-read-only-v1', ...window, authority: https ? authority : f.authority,
+    ...(https ? { httpsPolicyDigest: sha256(JSON.stringify(policy)) } : {}),
     sourceSha: f.authority.loopback.sourceSha, databaseId, snapshotDigest: sha256(await readFile(snapshot)) };
   const review = { kind: 'article-watcher-review-v1', ...window, ownerDigest: sha256(JSON.stringify(owner)),
     operator: f.authority.operator, tenant: 'tenant', scannerExcluded: true, pilotIsolated: true,
@@ -1142,11 +1157,25 @@ async function readAdapterFixture() {
     graphCredentials: { files: await put('files.credential', 'file-token'), teams: await put('teams.credential', 'teams-token') },
     wordpressCredential: await put('wordpress.credential', 'fixture-only'),
   };
-  const observation = { ...f.evidence, observedAt: now - 50 };
+  const observation = { ...f.evidence, observedAt: now - 50, sockets: f.evidence.sockets.map(socket => ({
+    ...socket, port: https ? 10443 : socket.port,
+  })) };
   const observeLoopback = vi.fn(async () => observation);
   const request = vi.fn<typeof fetch>(async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
+    if (https && url.origin === privateHttpsOrigin) {
+      expect(input).toBe(privateHttpsEndpoint);
+      expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+      expect(headers.get('authorization')).toBe('fixture-only');
+      const rpc = JSON.parse(String(init?.body));
+      if (rpc.method === 'initialize') return Response.json({});
+      expect(rpc.params.arguments.ability_name).toBe('novamira/execute-php');
+      const code = rpc.params.arguments.parameters.code;
+      expect(code).not.toMatch(/wp_insert_post|update_field|wp_update_post/);
+      return Response.json({ result: { structuredContent: { result: code.includes('get_posts(') ? { matches: [] } :
+        { state: true, database: policy.database, uploads: policy.uploads } } } });
+    }
     expect(init?.method).toBe('GET');
     if (url.origin === 'https://approved-download.test') {
       expect([...headers]).toEqual([]);
@@ -1157,7 +1186,7 @@ async function readAdapterFixture() {
     return f.request(input, init);
   });
   const make = (io = {}) => createStagingReadAdapter(config, { request, observeLoopback, ...io });
-  const run = async (adapter = make(), authority = f.authority) => {
+  const run = async (adapter = make(), authority = owner.authority) => {
     vi.stubGlobal('fetch', f.fetch);
     try { return await preflightStagingPair(f.approval, authority, adapter.dependencies, adapter.download); }
     finally { vi.unstubAllGlobals(); }
@@ -1374,3 +1403,25 @@ it.each(['verified', 'wrong origin', 'stale listener', 'wrong fingerprint', 'red
       expect(request).toHaveBeenCalledTimes(mode === 'stale listener' ? 0 : mode === 'redirect' ? 1 : 2);
     }
   });
+
+
+it.each(['matching pair', 'database', 'uploads'] as const)('VAW-47 signed HTTPS pair preflight handles %s', async mode => {
+  const f = await readAdapterFixture('https', mode === 'matching pair' ? undefined : mode);
+  const before = await readFile(f.config.snapshot);
+  vi.mocked(open).mockClear();
+  const result = await f.run();
+  const credentials = vi.mocked(open).mock.calls.filter(([path]) => path === f.config.wordpressCredential);
+  const rpcs = f.request.mock.calls.filter(([url]) => url === privateHttpsEndpoint);
+  if (mode === 'matching pair') {
+    expect(result).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+    expect(result.companies).toHaveLength(2);
+    expect(credentials).toHaveLength(2);
+    expect(rpcs).toHaveLength(8);
+    expect(await readFile(f.config.snapshot)).toEqual(before);
+  } else {
+    expect(result).toMatchObject({ status: 'BLOCKED', writes: 'WRITES_DISABLED', companies: [] });
+    expect(f.request).not.toHaveBeenCalled();
+    expect(credentials).toHaveLength(0);
+    expect(rpcs).toHaveLength(0);
+  }
+});
