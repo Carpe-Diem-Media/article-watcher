@@ -44,6 +44,13 @@ try {
     }
     console.log(JSON.stringify(result));
     if (result.status === 'BLOCKED') process.exitCode = 1;
+  } else if (mode === '--operator') {
+    // Each stage is a separate invocation with exactly one credential-free config. Stages never chain.
+    const { runOperatorStage } = await import('../src/operator-execution.ts');
+    const [stage, configPath] = args.length === 2 ? args : [];
+    const result = await runOperatorStage(stage, configPath);
+    console.log(JSON.stringify(result));
+    if (result.status !== 'PASS') process.exitCode = 1;
   } else if (mode === '--reconcile-existing') {
     const { runExistingRecovery } = await import('../src/external-e2e-recovery.ts');
     await runExistingRecovery(args);

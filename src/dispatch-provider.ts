@@ -482,6 +482,18 @@ function redactFailure(reason: unknown): unknown {
  * Verifies the immutable pair and its signed attempt before any provider adapter
  * is created. Each run takes durable per-key locks and calls `dispatchReadyPair`.
  */
+/**
+ * A pair is terminal only when its job archived and its journey reached awaiting_editor. Terminal pairs replay
+ * read-only. The operator verify stage uses this same check first, so a pending pair never reaches a dispatch claim.
+ */
+export async function isTerminalReplay(db: D1Database, key: string) {
+  const [job, journey] = await Promise.all([
+    db.prepare('SELECT status FROM article_jobs WHERE file_id = ?').bind(key).first<{ status: string }>(),
+    db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?').bind(key).first<{ state: string }>(),
+  ]);
+  return job?.status === 'archived' && journey?.state === 'awaiting_editor';
+}
+
 export function createDispatchComposition(options: DispatchCompositionOptions) {
   options = { ...options };
   if (!/^[a-f0-9]{40}$/.test(options.sourceSha) || !options.databaseId || !options.directory ||
@@ -606,22 +618,20 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
 
   const run = async () => {
     const keys = entries.map(keyFor);
-    await current({});
-    const states = await Promise.all(entries.map(async entry => {
-      const key = keyFor(entry);
-      const [job, journey] = await Promise.all([
-        options.db.prepare('SELECT status FROM article_jobs WHERE file_id = ?').bind(key).first<{ status: string }>(),
-        options.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?').bind(key).first<{ state: string }>(),
-      ]);
-      return job?.status === 'archived' && journey?.state === 'awaiting_editor';
-    }));
+    const states = await Promise.all(entries.map(entry => isTerminalReplay(options.db, keyFor(entry))));
     const terminalReplay = states.every(Boolean);
     const now = options.now();
     if (!Number.isSafeInteger(now) || now < attempt.validFrom) fail('EXECUTION_AUTHORIZATION_NOT_YET_VALID');
-    if (now >= attempt.expiresAt) {
+    // Verify supplies a receipt on every invocation. Authenticate it before any provider read, even while the
+    // historical execution authorization remains active. Only terminal pairs may use read-only replay.
+    if (options.readOnlyReceipt) {
+      if (!terminalReplay) fail('READ_ONLY_AUTHORIZATION_INVALID');
+      validateReadOnly(options, entries, approvalDigest, attempt);
+    } else if (now >= attempt.expiresAt) {
       if (!terminalReplay) fail('EXECUTION_AUTHORIZATION_EXPIRED');
       validateReadOnly(options, entries, approvalDigest, attempt);
     }
+    await current({});
     const recoveryChecks = new Map<string, Awaited<ReturnType<typeof validateRecovery>>>();
     let result: Awaited<ReturnType<typeof dispatchReadyPair>>;
     try {
@@ -639,7 +649,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
               attempt: structuredClone(attempt), ...(key ? { key } : {}), ...(effect ? { effect } : {}),
               ...(key ? { entry: byKey.get(key)! } : {}) }, key ? byKey.get(key) : undefined);
             if (key) recoveryChecks.get(key)?.check();
-            if (!effect && terminalReplay && options.now() >= attempt.expiresAt)
+            if (!effect && terminalReplay && (options.readOnlyReceipt || options.now() >= attempt.expiresAt))
               validateReadOnly(options, entries, approvalDigest, attempt);
           },
           producer: async key => {

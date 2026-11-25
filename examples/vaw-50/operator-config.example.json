@@ -1,0 +1,20 @@
+{
+  "schema": "article-watcher-operator-config-v1",
+  "databaseId": "<approved-private-d1-identity>",
+  "sourceSha": "<40-character-lowercase-approved-source-sha>",
+  "stateDirectory": "/absolute/path/to/private/vaw-50-state",
+  "wordpressEndpoint": "https://localhost:10443/wp-json/mcp/novamira",
+  "setups": "/absolute/path/to/operator/vaw-50/setups.json",
+  "wrapper": "/absolute/path/to/operator/vaw-50/wrapper.mjs",
+  "receipts": {
+    "grants": {
+      "company-1": "/absolute/path/to/operator/vaw-50/grant-company-1.json",
+      "company-2": "/absolute/path/to/operator/vaw-50/grant-company-2.json"
+    },
+    "approval": "/absolute/path/to/operator/vaw-50/approval.json",
+    "approvalReceipt": "/absolute/path/to/operator/vaw-50/approval-receipt.json",
+    "executionReceipt": "/absolute/path/to/operator/vaw-50/execution-receipt.json",
+    "readOnlyReceipt": "/absolute/path/to/operator/vaw-50/readonly-receipt.json",
+    "preflightAuthority": "/absolute/path/to/operator/vaw-50/preflight-authority.json"
+  }
+}
