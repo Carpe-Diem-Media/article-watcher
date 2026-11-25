@@ -116,6 +116,7 @@ interface AutomaticPilotOptions extends Pick<DispatchCompositionOptions, 'graph'
   directory: string;
   db: D1Database;
   teamsCredentialReference: string;
+  assertScannerExcluded(): Promise<void>;
   preparationGraph(setup: ReadySetup): TrustedReadyGraphTransport;
 }
 
@@ -217,7 +218,16 @@ export async function runAutomaticStagingPilot(options: AutomaticPilotOptions) {
       const { setup } = entry;
       const storage = createTrustedReadyGraphStorage(setup, options.preparationGraph(setup));
       await prepareTrustedReady(setup, {
-        db: options.db, databaseId: options.databaseId, storage,
+        db: options.db, databaseId: options.databaseId, storage: {
+          ...storage,
+          createReadyFile(binding, name, bytes, assertOwner) {
+            return storage.createReadyFile(binding, name, bytes, async () => {
+              await assertOwner();
+              await options.assertScannerExcluded();
+              await assertOwner();
+            });
+          },
+        },
         async verifySetup(value) {
           await assertScope();
           requirePilot(isDeepStrictEqual(value, setup), 'Automatic preparation setup changed');
@@ -246,6 +256,10 @@ export async function runAutomaticStagingPilot(options: AutomaticPilotOptions) {
           'Automatic dispatch scope changed');
         if (effect) requirePilot(!replay, 'Terminal replay is read-only');
         await ownership.assertOwner();
+        if (effect) {
+          await options.assertScannerExcluded();
+          await ownership.assertOwner();
+        }
       },
       async producer(key) {
         const setup = byKey.get(key);
