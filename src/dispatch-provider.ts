@@ -482,6 +482,18 @@ function redactFailure(reason: unknown): unknown {
  * Verifies the immutable pair and its signed attempt before any provider adapter
  * is created. Each run takes durable per-key locks and calls `dispatchReadyPair`.
  */
+/**
+ * A pair is terminal only when its job archived and its journey reached awaiting_editor. Terminal pairs replay
+ * read-only. The operator verify stage uses this same check first, so a pending pair never reaches a dispatch claim.
+ */
+export async function isTerminalReplay(db: D1Database, key: string) {
+  const [job, journey] = await Promise.all([
+    db.prepare('SELECT status FROM article_jobs WHERE file_id = ?').bind(key).first<{ status: string }>(),
+    db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?').bind(key).first<{ state: string }>(),
+  ]);
+  return job?.status === 'archived' && journey?.state === 'awaiting_editor';
+}
+
 export function createDispatchComposition(options: DispatchCompositionOptions) {
   options = { ...options };
   if (!/^[a-f0-9]{40}$/.test(options.sourceSha) || !options.databaseId || !options.directory ||
@@ -607,14 +619,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
   const run = async () => {
     const keys = entries.map(keyFor);
     await current({});
-    const states = await Promise.all(entries.map(async entry => {
-      const key = keyFor(entry);
-      const [job, journey] = await Promise.all([
-        options.db.prepare('SELECT status FROM article_jobs WHERE file_id = ?').bind(key).first<{ status: string }>(),
-        options.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?').bind(key).first<{ state: string }>(),
-      ]);
-      return job?.status === 'archived' && journey?.state === 'awaiting_editor';
-    }));
+    const states = await Promise.all(entries.map(entry => isTerminalReplay(options.db, keyFor(entry))));
     const terminalReplay = states.every(Boolean);
     const now = options.now();
     if (!Number.isSafeInteger(now) || now < attempt.validFrom) fail('EXECUTION_AUTHORIZATION_NOT_YET_VALID');

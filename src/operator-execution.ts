@@ -6,11 +6,12 @@
  * This module never reads credentials, never constructs a live transport and never chains stages.
  */
 import { createHash, type KeyObject } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import { openLocalDatabase } from './external-e2e-database';
-import { createDispatchComposition, type DispatchCompositionOptions } from './dispatch-provider';
+import { createDispatchComposition, isTerminalReplay, type DispatchCompositionOptions } from './dispatch-provider';
+import { preparedArticleKey } from './article-pipeline';
 import { preflightStagingPair } from './staging-preflight';
 import { composeTrustedReady, type createReadyAuthority, type SignedReceipt } from './trusted-ready-provider';
 import type { ReadySetup } from './trusted-ready';
@@ -101,6 +102,15 @@ export interface OperatorResult {
 /** Missing or invalid configuration and authority. These stop a stage before any provider is touched. */
 class Blocked extends Error {}
 function block(code: string): never { throw new Blocked(code); }
+
+/** Key members each stage uses. Inventory and preflight take none from the wrapper. */
+const STAGE_KEYS: Record<OperatorStage, string[]> = {
+  inventory: [],
+  prepare: ['authority', 'editor', 'producer', 'approval', 'evidence'],
+  preflight: [],
+  dispatch: ['approval', 'execution', 'evidence', 'producer', 'editor'],
+  verify: ['approval', 'execution', 'evidence', 'producer', 'editor'],
+};
 const required = <T>(value: T | undefined, code: string): T => value ?? block(code);
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -190,26 +200,35 @@ async function loadSetups(config: OperatorConfig): Promise<[ReadySetup, ReadySet
     const setup = setups[index];
     if (setup.company !== company || setup.job !== `e2e-20261123-${company}`) block('COMPANY_BINDING_INVALID');
   });
-  for (const setup of setups) {
-    if (setup.databaseId !== config.databaseId) block('DATABASE_BINDING_INVALID');
-    if (setup.destination.wpEndpoint !== config.wordpressEndpoint ||
-        setup.destination.wpOrigin !== new URL(config.wordpressEndpoint).origin) block('DESTINATION_BINDING_MISMATCH');
+  try {
+    for (const setup of setups) {
+      if (setup.databaseId !== config.databaseId) block('DATABASE_BINDING_INVALID');
+      if (setup.sourceSha !== config.sourceSha) block('SOURCE_SHA_MISMATCH');
+      if (setup.destination.wpEndpoint !== config.wordpressEndpoint ||
+          setup.destination.wpOrigin !== new URL(config.wordpressEndpoint).origin) block('DESTINATION_BINDING_MISMATCH');
+    }
+    const ids = setups.flatMap(setup => [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent,
+      setup.destination.archiveParent, ...setup.originals.map(file => file.id)]);
+    if (new Set(ids).size !== ids.length) block('CROSS_COMPANY_ALIAS');
+  } catch (error) {
+    // A setup with a missing object is an invalid binding, not an unexpected failure.
+    if (error instanceof Blocked) throw error;
+    block('SETUPS_INVALID');
   }
-  const ids = setups.flatMap(setup => [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent,
-    setup.destination.archiveParent, ...setup.originals.map(file => file.id)]);
-  if (new Set(ids).size !== ids.length) block('CROSS_COMPANY_ALIAS');
   return setups;
 }
 
 /** Repository code must not define its own wrapper, because the wrapper anchors operator trust. */
-function assertWrapperLocation(path: string) {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const offset = relative(root, path);
+async function assertWrapperLocation(path: string) {
+  // Resolve symlinks first, so a link from outside the repository into it cannot pass as an external wrapper.
+  const resolved = await realpath(path).catch(() => path);
+  const root = await realpath(fileURLToPath(new URL('..', import.meta.url)));
+  const offset = relative(root, resolved);
   if (offset === '' || (offset.split(sep)[0] !== '..' && !isAbsolute(offset))) block('WRAPPER_LOCATION_INVALID');
 }
 
 async function loadWrapper(path: string, options: OperatorOptions) {
-  assertWrapperLocation(path);
+  await assertWrapperLocation(path);
   const module = await (options.importWrapper ?? (file => import(pathToFileURL(file).href)))(path)
     .catch(() => block('WRAPPER_UNAVAILABLE'));
   const factory = module.createOperatorProviders;
@@ -251,7 +270,7 @@ async function prepareStage(context: OperatorContext, providers: OperatorProvide
   return { status: summarize(companies), companies, issues: [] as OperatorIssue[] };
 }
 
-async function preflightStage(config: OperatorConfig, providers: OperatorProviders) {
+async function preflightStage(config: OperatorConfig, setups: [ReadySetup, ReadySetup], providers: OperatorProviders) {
   const preflight = required(providers.preflight, 'PREFLIGHT_PROVIDER_REQUIRED');
   // The download function is passed explicitly so the staging default fetch can never run implicitly.
   const download = required(preflight.download, 'PREFLIGHT_TRANSPORT_REQUIRED');
@@ -261,8 +280,12 @@ async function preflightStage(config: OperatorConfig, providers: OperatorProvide
   if (!isRecord(authority)) block('STAGE_AUTHORITY_INVALID');
   const report = await preflightStagingPair(approval, authority as Parameters<typeof preflightStagingPair>[1],
     preflight.dependencies, download);
-  const companies: OperatorCompanyResult[] = report.companies.map(item => ({
-    company: item.key as Company, status: item.issues.length ? 'BLOCKED' : 'PASS', code: item.issues[0]?.code }));
+  // Preflight keys each company by its prepared article key. Map it back to the bound company slot.
+  const companies: OperatorCompanyResult[] = report.companies.map(item => {
+    const setup = setups.find(bound => preparedArticleKey(bound.company, bound.job) === item.key);
+    if (!setup) block('COMPANY_BINDING_INVALID');
+    return { company: companyOf(setup), status: item.issues.length ? 'BLOCKED' : 'PASS', code: item.issues[0]?.code };
+  });
   return { status: report.status === 'PASS' ? 'PASS' as const : 'BLOCKED' as const, companies,
     issues: report.issues.map(item => ({ code: item.code })) };
 }
@@ -288,6 +311,11 @@ async function dispatchStage(stage: 'dispatch' | 'verify', context: OperatorCont
     }
     return dispatch.currentAuthority(authorityContext);
   };
+  // Verify replays only terminal pairs. Running the composition on a pending pair would write a dispatch claim to D1
+  // before any refused effect, and that claim would then hold back a real dispatch.
+  if (readOnly) for (const setup of setups) {
+    if (!await isTerminalReplay(db, preparedArticleKey(setup.company, setup.job))) block('VERIFY_NOT_TERMINAL');
+  }
   const composition = createDispatchComposition({
     approval, approvalReceipt, executionReceipt, readOnlyReceipt,
     approvalKey: keys.approval, executionKey: keys.execution, evidenceKey: keys.evidence,
@@ -338,8 +366,11 @@ export async function runOperatorStage(stage: string | undefined, configPath: st
       .catch(() => block('PRIVATE_D1_CHECKPOINT_REQUIRED'));
     const context: OperatorContext = { stage: stageName, config, setups, db: opened.db };
     const providers = await createProviders(context);
+    // Each stage fails closed on the keys it uses, before any stage work starts.
+    const keys = (providers.keys ?? {}) as Partial<Record<string, unknown>>;
+    for (const name of STAGE_KEYS[stageName]) if (!keys[name]) block('PROVIDER_REQUIRED');
     const outcome = stageName === 'prepare' ? await prepareStage(context, providers)
-      : stageName === 'preflight' ? await preflightStage(config, providers)
+      : stageName === 'preflight' ? await preflightStage(config, setups, providers)
       : await dispatchStage(stageName, context, providers);
     return { schema: OPERATOR_RESULT_SCHEMA, stage: stageName, ...outcome };
   } catch (error) {

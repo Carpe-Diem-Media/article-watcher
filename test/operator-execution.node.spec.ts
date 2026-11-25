@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { parseAdvertorial } from '../src/article-content';
 import { PILOT_WORDPRESS_ENDPOINT, runOperatorStage, type OperatorProviders, type OperatorResult } from '../src/operator-execution';
+import { openLocalDatabase } from '../src/external-e2e-database';
 import type { ReadySetup } from '../src/trusted-ready';
 import { cleanup, composition, fixtureWorld, hash, setupFor, signed } from './support/two-company-fixture';
 
@@ -232,13 +233,43 @@ it('blocks preflight without an explicit download transport and never falls back
   }
 });
 
-it('refuses verification of a pair that was never dispatched without creating any provider effect', async () => {
+it('blocks verification of a pair that was never dispatched and writes no dispatch claim', async () => {
   const env = await environment();
   const { built } = await prepareAndApprove(env);
   const before = writes(built, env);
   const verify = await env.run('verify');
-  expect(verify).toMatchObject({ status: 'FAIL', issues: [{ code: 'VERIFY_EFFECT_ATTEMPTED' }] });
+  expect(verify).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'VERIFY_NOT_TERMINAL' }] });
   expect(writes(built, env)).toBe(before);
+  const { db, close } = await openLocalDatabase(join(env.stateDirectory, 'd1'), true);
+  try {
+    const claims = await db.prepare("SELECT COUNT(*) AS count FROM local_article_events WHERE stage = 'dispatch:claimed'")
+      .first<{ count: number }>();
+    expect(claims?.count).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+it('blocks inventory when a bound setup names a different source SHA', async () => {
+  const env = await environment();
+  const setups = JSON.parse(await readFile(env.paths.setups, 'utf8')) as ReadySetup[];
+  setups[0].sourceSha = 'c'.repeat(40);
+  await writeFile(env.paths.setups, JSON.stringify(setups));
+  expect(await env.run('inventory')).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'SOURCE_SHA_MISMATCH' }] });
+});
+
+it('blocks inventory when a setup is missing a required object', async () => {
+  const env = await environment();
+  const setups = JSON.parse(await readFile(env.paths.setups, 'utf8')) as Partial<ReadySetup>[];
+  delete setups[1].destination;
+  await writeFile(env.paths.setups, JSON.stringify(setups));
+  expect(await env.run('inventory')).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'SETUPS_INVALID' }] });
+});
+
+it('blocks prepare before any stage work when a required wrapper key is missing', async () => {
+  const env = await environment();
+  delete env.providers.keys!.authority;
+  expect(await env.run('prepare')).toMatchObject({ status: 'BLOCKED', issues: [{ code: 'PROVIDER_REQUIRED' }] });
 });
 
 it('fails the company with a lost archive response and never repeats the move', async () => {
@@ -269,6 +300,17 @@ it('rejects a wrapper located inside the repository', async () => {
   const env = await environment();
   const config = JSON.parse(await readFile(env.paths.config, 'utf8')) as { wrapper: string };
   config.wrapper = fileURLToPath(import.meta.url);
+  await writeFile(env.paths.config, JSON.stringify(config));
+  expect(await env.run('prepare', env.paths.config, async () => ({ createOperatorProviders: async () => ({}) })))
+    .toMatchObject({ status: 'BLOCKED', issues: [{ code: 'WRAPPER_LOCATION_INVALID' }] });
+});
+
+it('rejects a wrapper outside the repository that is a symlink into it', async () => {
+  const env = await environment();
+  const link = join(env.root, 'linked-wrapper.mjs');
+  await symlink(fileURLToPath(import.meta.url), link);
+  const config = JSON.parse(await readFile(env.paths.config, 'utf8')) as { wrapper: string };
+  config.wrapper = link;
   await writeFile(env.paths.config, JSON.stringify(config));
   expect(await env.run('prepare', env.paths.config, async () => ({ createOperatorProviders: async () => ({}) })))
     .toMatchObject({ status: 'BLOCKED', issues: [{ code: 'WRAPPER_LOCATION_INVALID' }] });

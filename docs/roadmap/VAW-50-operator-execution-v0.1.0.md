@@ -22,7 +22,7 @@ A stage prints one JSON line and exits `0` only for `PASS`. Any other status exi
 | `prepare` | config, setups, company grants | D1 (created), producer transports, human decision callback | D1 and READY packages through the existing trusted composition | RAW-to-READY only |
 | `preflight` | config, exact approval bytes, preflight authority | `preflightStagingPair` through the wrapper's dependencies and an explicit download function | nothing (`WRITES_DISABLED`) | read-only |
 | `dispatch` | config, approval, approval receipt, execution receipt, optional recovery maps | existing D1, dispatch providers | drafts, media, ACF, Teams card, archive move | provider effects |
-| `verify` | config, approval, receipts, read-only receipt | existing D1, dispatch providers | nothing | terminal replay only; any attempted effect fails |
+| `verify` | config, approval, receipts, read-only receipt | existing D1, dispatch providers | no D1 rows and no provider state | terminal replay only; blocks unless every pair is terminal, and any attempted effect fails |
 
 `inventory` reads only the approved binding. It does not open D1 and does not require a READY package or a provider. `prepare` is the only stage that creates D1 state. Every later stage requires an existing private checkpoint.
 
@@ -32,7 +32,7 @@ A stage prints one JSON line and exits `0` only for `PASS`. Any other status exi
 
 ## Setups
 
-`setups` is a JSON array of exactly two `ReadySetup` objects in the order `company-1`, `company-2`. Each job must be `e2e-20261123-company-N`. Each destination must use the configured endpoint and the same origin. Raw and ready folder IDs, their parents, the archive parent and every original file ID must be unique across both companies. A repeated ID fails with `CROSS_COMPANY_ALIAS`.
+`setups` is a JSON array of exactly two `ReadySetup` objects in the order `company-1`, `company-2`. Each job must be `e2e-20261123-company-N`. Each destination must use the configured endpoint and the same origin. Each setup must carry the configured `sourceSha`. A setup with a missing object fails with `SETUPS_INVALID`. Raw and ready folder IDs, their parents, the archive parent and every original file ID must be unique across both companies. A repeated ID fails with `CROSS_COMPANY_ALIAS`.
 
 ## Wrapper contract
 
@@ -46,7 +46,7 @@ The wrapper is operator-owned. It must live outside this repository, which the s
 - `dispatch`: `currentAuthority`, `graph`, `wordpressTeams`, `workflowSha256`.
 - `preflight`: `dependencies` and `download`. `download` must be supplied explicitly. Without it, the stage returns `PREFLIGHT_TRANSPORT_REQUIRED` and does not fall back to `fetch`.
 
-A missing member blocks only the stage that needs it.
+Each stage checks the key members it uses before doing any stage work, and a missing one returns `BLOCKED` with `PROVIDER_REQUIRED`. Any other missing member blocks only the stage that needs it.
 
 ## Result
 
@@ -65,7 +65,7 @@ Results carry uppercase codes, digests and company names only. Error text, URLs,
 
 ## Verification gates
 
-`verify` wraps the dispatch authority so that any provider effect is refused and counted. A nonzero count fails the stage with `VERIFY_EFFECT_ATTEMPTED`. Terminal replay therefore cannot repeat a draft, media upload, promotion, card or archive move.
+`verify` first requires every pair to be terminal: its job archived and its journey awaiting the editor. Otherwise it returns `BLOCKED` with `VERIFY_NOT_TERMINAL` before the composition runs, so no dispatch claim is written to D1. The stage then wraps the dispatch authority so that any provider effect is refused and counted. A nonzero count fails the stage with `VERIFY_EFFECT_ATTEMPTED`. Terminal replay therefore cannot repeat a draft, media upload, promotion, card or archive move.
 
 ## Remaining runtime inputs
 
@@ -75,5 +75,10 @@ These remain outside the repository and are required before any live pilot:
 - Signed grants, approval, execution, read-only and preflight authority receipts, signed by their independent keys.
 - The operator wrapper with real key material supplied from approved storage, scoped transports and the human decision callback.
 - Current authority providers and the preflight dependencies. These depend on the Gate B authority.
+
+Known test gaps:
+
+- The `preflight` success path has no test. The stage maps each company to its bound slot, but only the blocked paths run under test.
+- Result codes are sanitized from error text. A provider error made only of plain words can therefore appear in a result as an uppercase code.
 
 Not included: a `releaseStoppedOwner` stage, hosted D1 compatibility, publication or scheduling, and production scanner activation. Recovery maps are accepted by `dispatch` and `verify` through the config, but no stage creates them.
