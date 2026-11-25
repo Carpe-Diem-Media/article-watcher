@@ -9,6 +9,7 @@ import { createHash, type KeyObject } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { URL, fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { openLocalDatabase } from './external-e2e-database';
 import { createDispatchComposition, isTerminalReplay, type DispatchCompositionOptions } from './dispatch-provider';
 import { preparedArticleKey } from './article-pipeline';
@@ -103,11 +104,11 @@ export interface OperatorResult {
 class Blocked extends Error {}
 function block(code: string): never { throw new Blocked(code); }
 
-/** Key members each stage uses. Inventory and preflight take none from the wrapper. */
+/** Key members each stage uses. Inventory is the only stage that needs no public key. */
 const STAGE_KEYS: Record<OperatorStage, string[]> = {
   inventory: [],
   prepare: ['authority', 'editor', 'producer'],
-  preflight: [],
+  preflight: ['authority'],
   dispatch: ['approval', 'execution', 'evidence', 'producer', 'editor'],
   verify: ['approval', 'execution', 'evidence', 'producer', 'editor'],
 };
@@ -116,15 +117,35 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/**
- * Only uppercase codes leave this module. Free text from errors, URLs and paths is never echoed. Anything
- * that is not a plain code, such as a redacted provider message, becomes the stage-specific fallback.
- */
+/** Only recognized composition codes leave this module. Free-text provider errors use a generic fallback. */
+const KNOWN_CODES: ReadonlySet<string> = new Set([
+  'AUTHORITY_BINDING_INVALID', 'AUTHORITY_SCOPE_INVALID', 'AUTHORITY_STALE', 'COMPOSITION_BINDING_INVALID',
+  'CROSS_COMPANY_ALIAS', 'CURRENT_AUTHORITY_INVALID', 'CURRENT_AUTHORITY_MAX_AGE_INVALID',
+  'DISPATCH_APPROVAL_BINDING_INVALID', 'DISPATCH_APPROVAL_INVALID', 'DISPATCH_AUTHORITY_CHANGED',
+  'DISPATCH_CLAIM_INVALID', 'DISPATCH_COMPOSITION_INVALID', 'DISPATCH_ENTRY_CHANGED', 'DISPATCH_OWNERSHIP_BUSY',
+  'DISPATCH_PAIR_INVALID', 'DISPATCH_PROVIDER_FAILURE', 'DISPATCH_RESULTS_HELD', 'DISPATCH_SIGNING_KEYS_INVALID',
+  'DISPATCH_WORDPRESS_PAIR_BINDING_INVALID', 'EDITOR_BINDING_INVALID', 'EDITOR_JOURNAL_CONFLICT',
+  'EXECUTION_AUTHORIZATION_EXPIRED', 'EXECUTION_AUTHORIZATION_INVALID', 'EXECUTION_AUTHORIZATION_NOT_YET_VALID',
+  'HISTORICAL_DECISION_ONLY', 'IMMUTABLE_CHECKPOINT_CONFLICT', 'IMPORT_MEDIA_CHECKPOINT_INVALID',
+  'INDEPENDENT_TRUST_KEYS_REQUIRED', 'JOURNAL_BINDING_INVALID', 'JOURNAL_READBACK_CONFLICT',
+  'JOURNAL_SIGNER_CONFLICT', 'OWNERSHIP_CHANGED_DURING_RECOVERY', 'OWNERSHIP_HELD_EXPLICIT_RECOVERY_REQUIRED',
+  'OWNERSHIP_LOST', 'OWNERSHIP_RECOVERY_IN_PROGRESS', 'PAIR_AUTHORITY_REQUIRED', 'PAIR_BINDING_INVALID',
+  'PREVIOUS_WRITER_STILL_RUNNING', 'PRIVATE_DIRECTORY_REQUIRED', 'PRIVATE_FILE_INVALID',
+  'PRODUCER_EDITOR_PROOF_INVALID', 'PRODUCER_JOURNAL_BINDING_INVALID', 'PRODUCER_JOURNAL_INVALID',
+  'PRODUCER_KEY_MUST_BE_INDEPENDENT', 'PRODUCER_SCOPE_INVALID', 'READ_ONLY_AUTHORIZATION_INVALID',
+  'READ_ONLY_AUTHORIZATION_REQUIRED', 'READY_ARTICLE_MISSING', 'READY_IMAGE_PROVENANCE_INVALID',
+  'RECEIPT_PAYLOAD_INVALID', 'RECEIPT_SIGNATURE_INVALID', 'RECOVERY_AUTHORIZATION_INVALID',
+  'RECOVERY_AUTHORIZATION_REQUIRED', 'RECOVERY_BINDING_INVALID', 'RECOVERY_FOLDER_LOCATION_INVALID',
+  'RECOVERY_HISTORY_INVALID', 'RECOVERY_INSPECTION_UNAVAILABLE', 'RECOVERY_MANIFEST_INVALID',
+  'RECOVERY_MEDIA_BINDING_INVALID', 'RECOVERY_MEDIA_WAIVER_INVALID', 'RECOVERY_OUTCOME_UNVERIFIED',
+  'RECOVERY_PACKAGE_BINDING_INVALID', 'RECOVERY_PACKAGE_INCOMPLETE', 'RECOVERY_PACKAGE_INVENTORY_INVALID',
+  'RECOVERY_RAW_CONTENT_INVALID', 'RECOVERY_RAW_INVENTORY_INVALID', 'RECOVERY_READBACK_AMBIGUOUS',
+  'RECOVERY_READBACK_CHANGED', 'RECOVERY_READ_ONLY', 'SESSION_KEY_INVALID', 'SETUP_CHANGED',
+]);
+
 function codeOf(error: unknown, fallback = 'UNEXPECTED_FAILURE') {
   const message = error instanceof Error ? error.message : '';
-  if (/^[A-Z][A-Z0-9_]{2,80}$/.test(message)) return message;
-  if (/^[A-Za-z][A-Za-z ,'-]{2,80}$/.test(message)) return message.toUpperCase().replace(/[ ,'-]+/g, '_');
-  return fallback;
+  return KNOWN_CODES.has(message) ? message : fallback;
 }
 
 const companyOf = (setup: ReadySetup): Company =>
@@ -162,6 +183,17 @@ async function readReceiptMap(path: string | undefined): Promise<Record<string, 
 
 async function readText(path: string | undefined) {
   return readFile(required(path, 'STAGE_AUTHORITY_MISSING'), 'utf8').catch(() => block('STAGE_AUTHORITY_MISSING'));
+}
+
+/** Reject separately signed approvals whose complete ordered setup pair differs from the operator config. */
+function assertApprovalBinding(approval: string, setups: [ReadySetup, ReadySetup]) {
+  let entries: unknown;
+  try { entries = JSON.parse(approval); } catch { return block('APPROVAL_SETUP_MISMATCH'); }
+  if (!Array.isArray(entries) || entries.length !== setups.length) block('APPROVAL_SETUP_MISMATCH');
+  setups.forEach((setup, index) => {
+    const entry = entries[index];
+    if (!isRecord(entry) || !isDeepStrictEqual(entry.setup, setup)) block('APPROVAL_SETUP_MISMATCH');
+  });
 }
 
 async function loadConfig(path: string): Promise<OperatorConfig> {
@@ -275,6 +307,7 @@ async function preflightStage(config: OperatorConfig, setups: [ReadySetup, Ready
   // The download function is passed explicitly so the staging default fetch can never run implicitly.
   const download = required(preflight.download, 'PREFLIGHT_TRANSPORT_REQUIRED');
   const approval = await readText(config.receipts.approval);
+  assertApprovalBinding(approval, setups);
   const authority = await readJson(required(config.receipts.preflightAuthority, 'STAGE_AUTHORITY_MISSING'),
     { missing: 'STAGE_AUTHORITY_MISSING', invalid: 'STAGE_AUTHORITY_INVALID' });
   if (!isRecord(authority)) block('STAGE_AUTHORITY_INVALID');
@@ -300,6 +333,7 @@ async function dispatchStage(stage: 'dispatch' | 'verify', context: OperatorCont
   const keys = required(providers.keys, 'PROVIDER_REQUIRED');
   const readOnly = stage === 'verify';
   const approval = await readText(config.receipts.approval);
+  assertApprovalBinding(approval, setups);
   const approvalReceipt = await readReceipt(config.receipts.approvalReceipt);
   const executionReceipt = await readReceipt(config.receipts.executionReceipt);
   const readOnlyReceipt = readOnly ? await readReceipt(config.receipts.readOnlyReceipt) : undefined;
@@ -355,9 +389,9 @@ export async function runOperatorStage(stage: string | undefined, configPath: st
     const config = await loadConfig(configPath);
     const setups = await loadSetups(config);
     if (stageName === 'inventory') {
-      // Inventory reads only the approved binding. It needs no D1, no READY package and no provider.
+      // Inventory validates local bindings only. It does not discover remote resources or contact providers.
       const companies: OperatorCompanyResult[] = setups.map(setup => ({
-        company: companyOf(setup), status: 'BOUND', destinationDigest: digest(setup.destination) }));
+        company: companyOf(setup), status: 'LOCAL_BINDING_VALID', destinationDigest: digest(setup.destination) }));
       return { schema: OPERATOR_RESULT_SCHEMA, stage: stageName, status: 'PASS', companies, issues: [] };
     }
     const createProviders = await loadWrapper(config.wrapper, options);

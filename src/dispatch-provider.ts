@@ -618,15 +618,20 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
 
   const run = async () => {
     const keys = entries.map(keyFor);
-    await current({});
     const states = await Promise.all(entries.map(entry => isTerminalReplay(options.db, keyFor(entry))));
     const terminalReplay = states.every(Boolean);
     const now = options.now();
     if (!Number.isSafeInteger(now) || now < attempt.validFrom) fail('EXECUTION_AUTHORIZATION_NOT_YET_VALID');
-    if (now >= attempt.expiresAt) {
+    // Verify supplies a receipt on every invocation. Authenticate it before any provider read, even while the
+    // historical execution authorization remains active. Only terminal pairs may use read-only replay.
+    if (options.readOnlyReceipt) {
+      if (!terminalReplay) fail('READ_ONLY_AUTHORIZATION_INVALID');
+      validateReadOnly(options, entries, approvalDigest, attempt);
+    } else if (now >= attempt.expiresAt) {
       if (!terminalReplay) fail('EXECUTION_AUTHORIZATION_EXPIRED');
       validateReadOnly(options, entries, approvalDigest, attempt);
     }
+    await current({});
     const recoveryChecks = new Map<string, Awaited<ReturnType<typeof validateRecovery>>>();
     let result: Awaited<ReturnType<typeof dispatchReadyPair>>;
     try {
@@ -644,7 +649,7 @@ export function createDispatchComposition(options: DispatchCompositionOptions) {
               attempt: structuredClone(attempt), ...(key ? { key } : {}), ...(effect ? { effect } : {}),
               ...(key ? { entry: byKey.get(key)! } : {}) }, key ? byKey.get(key) : undefined);
             if (key) recoveryChecks.get(key)?.check();
-            if (!effect && terminalReplay && options.now() >= attempt.expiresAt)
+            if (!effect && terminalReplay && (options.readOnlyReceipt || options.now() >= attempt.expiresAt))
               validateReadOnly(options, entries, approvalDigest, attempt);
           },
           producer: async key => {

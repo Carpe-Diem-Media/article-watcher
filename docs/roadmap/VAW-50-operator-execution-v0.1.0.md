@@ -24,7 +24,7 @@ A stage prints one JSON line and exits `0` only for `PASS`. Any other status exi
 | `dispatch` | config, approval, approval receipt, execution receipt, optional recovery maps | existing D1, dispatch providers | drafts, media, ACF, Teams card, archive move | provider effects |
 | `verify` | config, approval, receipts, read-only receipt | existing D1, dispatch providers | no D1 rows and no provider state | terminal replay only; blocks unless every pair is terminal, and any attempted effect fails |
 
-`inventory` reads only the approved binding. It does not open D1 and does not require a READY package or a provider. `prepare` is the only stage that creates D1 state. Every later stage requires an existing private checkpoint.
+`inventory` validates only the configured company pair and its local destination bindings. It does not discover remote resources, contact a provider, open D1 or require a READY package. It returns `LOCAL_BINDING_VALID` for each company. `prepare` is the only stage that creates D1 state. Every later stage requires an existing private checkpoint.
 
 ## Config
 
@@ -61,11 +61,11 @@ Each stage checks the key members it uses before doing any stage work, and a mis
 - `HELD`: the composition reported a held outcome.
 - `PASS`: every company reached its stage result.
 
-Results carry uppercase codes, digests and company names only. Error text, URLs, paths and secrets are not echoed.
+Results carry recognized uppercase codes, digests and company names only. Unknown provider errors use the stage's generic fallback. Error text, URLs, paths and secrets are not echoed.
 
 ## Verification gates
 
-`verify` first requires every pair to be terminal: its job archived and its journey awaiting the editor. Otherwise it returns `BLOCKED` with `VERIFY_NOT_TERMINAL` before the composition runs, so no dispatch claim is written to D1. The stage then wraps the dispatch authority so that any provider effect is refused and counted. A nonzero count fails the stage with `VERIFY_EFFECT_ATTEMPTED`. Terminal replay therefore cannot repeat a draft, media upload, promotion, card or archive move.
+`verify` first requires every pair to be terminal: its job archived and its journey awaiting the editor. Otherwise it returns `BLOCKED` with `VERIFY_NOT_TERMINAL` before the composition runs, so no dispatch claim is written to D1. It authenticates the read-only receipt on every invocation before the first provider read, even while the execution authorization remains active. The stage wraps the dispatch authority so that any provider effect is refused and counted. A nonzero count fails the stage with `VERIFY_EFFECT_ATTEMPTED`. Terminal replay therefore cannot repeat a draft, media upload, promotion, card or archive move.
 
 ## Remaining runtime inputs
 
@@ -76,9 +76,6 @@ These remain outside the repository and are required before any live pilot:
 - The operator wrapper with real key material supplied from approved storage, scoped transports and the human decision callback.
 - Current authority providers and the preflight dependencies. These depend on the Gate B authority.
 
-Known test gaps:
-
-- The `preflight` success path has no test. The stage maps each company to its bound slot, but only the blocked paths run under test.
-- Result codes are sanitized from error text. A provider error made only of plain words can therefore appear in a result as an uppercase code.
+The offline operator suite runs inventory, preparation, signed preflight, dispatch and verification against one isolated Miniflare state and fictional provider transports. It checks that conflicting signed setup pairs stop before provider reads or dispatch claims, invalid read-only receipts stop before reads or effects, and unexpected provider text never appears in results. A CLI test imports an external fixture wrapper for a non-inventory stage and confirms that missing preflight dependencies fail closed. These tests do not contact live providers or establish production readiness.
 
 Not included: a `releaseStoppedOwner` stage, hosted D1 compatibility, publication or scheduling, and production scanner activation. Recovery maps are accepted by `dispatch` and `verify` through the config, but no stage creates them.
