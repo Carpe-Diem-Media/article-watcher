@@ -1,0 +1,28 @@
+schemaVersion: 1
+policyKey: fixed-sponsor-fixture
+revision: revision-1
+site:
+  siteKey: sponsor-routing-fixture
+  environment: isolated-test
+  origin: https://sponsor-routing.fixture.test
+  endpoint: https://sponsor-routing.fixture.test/wp-json/mcp/novamira
+  databaseFingerprint: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  uploadsFingerprint: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+categories:
+  - key: feature
+    termId: 82002
+    slug: sponsor-fixture-feature
+    taxonomy: category
+    parentId: 82001
+    parentKey: group
+    eligibility: assignment
+  - key: group
+    termId: 82001
+    slug: sponsor-fixture-group
+    taxonomy: category
+    parentId: 0
+    eligibility: hierarchy
+fixedSponsorRules:
+  - key: fictional-sponsor
+    company: fictional-sponsor-01
+    categoryKey: feature
