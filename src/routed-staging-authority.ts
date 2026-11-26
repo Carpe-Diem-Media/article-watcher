@@ -16,6 +16,7 @@ const roles = {
   setup: 'owner', campaign: 'source', policyApproval: 'policyReviewer', policyActivation: 'policyOperator',
   observation: 'observer', qualification: 'reviewer', editor: 'editor', producer: 'producer',
   ready: 'reviewer', historical: 'reviewer',
+  providerObservation: 'observer', initialPass: 'reviewer', finalPass: 'reviewer', peerDisposition: 'reviewer',
 } as const;
 type Purpose = keyof typeof roles;
 export type RoutedTrust = Readonly<Record<(typeof roles)[Purpose], KeyObject>>;
@@ -53,6 +54,13 @@ export function createRoutedStagingAuthority(host: {
   requireRouted(new Set(publicKeys).size === publicKeys.length, 'ROUTED_TRUST_ROLES_MUST_BE_DISTINCT');
   requireRouted(/^[a-f0-9]{40}$/.test(sourceSha) && databaseId.trim(), 'ROUTED_HOST_IDENTITY_INVALID');
 
+  function receiptPayload(purpose: Purpose, subject: unknown, issuedAt: number, expiresAt: number) {
+    const version = ['providerObservation', 'initialPass', 'finalPass', 'peerDisposition'].includes(purpose) ? 1 : 2;
+    return canonicalJson({
+      kind: `article-watcher-routed-${purpose}-v${version}`, sourceSha, databaseId, issuedAt, expiresAt, subject,
+    });
+  }
+
   async function authenticate(purpose: Purpose, receipt: SignedReceipt, subject: unknown, acceptedAt?: number) {
     requireRouted(receipt && isDeepStrictEqual(Object.keys(receipt).sort(), ['payload', 'signature']) &&
       typeof receipt.payload === 'string' && Buffer.byteLength(receipt.payload) <= 256_000 &&
@@ -63,9 +71,7 @@ export function createRoutedStagingAuthority(host: {
       verify(null, Buffer.from(receipt.payload), keys[roles[purpose]], signature), 'ROUTED_SIGNATURE_INVALID');
     const payload = JSON.parse(receipt.payload);
     const { issuedAt, expiresAt } = payload;
-    const expected = canonicalJson({
-      kind: 'article-watcher-routed-' + purpose + '-v2', sourceSha, databaseId, issuedAt, expiresAt, subject,
-    });
+    const expected = receiptPayload(purpose, subject, issuedAt, expiresAt);
     requireRouted(receipt.payload === expected, 'ROUTED_RECEIPT_BINDING_INVALID');
     const digest = hash(receipt.payload);
     requireRouted(await isCurrent(purpose, digest) === true, 'ROUTED_AUTHORITY_WITHDRAWN');
@@ -76,7 +82,7 @@ export function createRoutedStagingAuthority(host: {
     return { digest, issuedAt, expiresAt };
   }
 
-  async function admit(input: RoutedAdmission) {
+  async function admit(input: RoutedAdmission, acceptedAt?: number) {
     const job = structuredClone(input);
     const { setup, route, namespace, receipts } = job;
     const { decision } = route;
@@ -105,13 +111,13 @@ export function createRoutedStagingAuthority(host: {
     const binding = { key, setupDigest: routedStagingReceiptDigest(setup), routeDigest: routedStagingReceiptDigest(route),
       namespaceDigest: routedStagingReceiptDigest(namespace), profile: 'sponsored', mode: 'route-aware-v2' };
     const policySubject = { site, policy, fence: route.activeFence };
-    const approval = await authenticate('policyApproval', receipts.policyApproval, { site, policy });
+    const approval = await authenticate('policyApproval', receipts.policyApproval, { site, policy }, acceptedAt);
     await Promise.all([
-      authenticate('setup', receipts.setup, binding),
-      authenticate('policyActivation', receipts.policyActivation, { ...policySubject, approvalDigest: approval.digest }),
+      authenticate('setup', receipts.setup, binding, acceptedAt),
+      authenticate('policyActivation', receipts.policyActivation, { ...policySubject, approvalDigest: approval.digest }, acceptedAt),
       ...(decision.campaignId === undefined
         ? (requireRouted(!receipts.campaign, 'UNEXPECTED_CAMPAIGN_AUTHORITY'), [])
-        : [authenticate('campaign', receipts.campaign!, { ...binding, campaignId: decision.campaignId })]),
+        : [authenticate('campaign', receipts.campaign!, { ...binding, campaignId: decision.campaignId }, acceptedAt)]),
     ]);
     return { ...job, key, binding };
   }
@@ -130,6 +136,6 @@ export function createRoutedStagingAuthority(host: {
     };
   }
 
-  return { admit, authenticate, routeAuthority, now };
+  return { admit, authenticate, receiptPayload, routeAuthority, now };
 }
 export type RoutedStagingAuthority = ReturnType<typeof createRoutedStagingAuthority>;

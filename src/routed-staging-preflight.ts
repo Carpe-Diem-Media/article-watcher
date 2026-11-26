@@ -1,10 +1,12 @@
 /** Node-only supervised verification. No preparation or dispatch entry point is installed. */
 import { createHash } from 'node:crypto';
+import { createRoutedPassStore } from './routed-pass-store';
 import { isDeepStrictEqual } from 'node:util';
 import { RoutePackages } from './routing/route-package';
 import type { RoutingPolicies } from './routing/lifecycle';
 import type { IntakeDependencies } from './routing/intake';
 import { isDigest, sameSite } from './routing/policy';
+import { preparedArticleKey } from './article-pipeline';
 import { buildArticleHtml, parseAdvertorial } from './article-content';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
 import {
@@ -24,6 +26,8 @@ export interface RoutedQualificationJob extends RoutedAdmission {
     scannerExclusion: string;
   };
   observationReceipt: SignedReceipt;
+  /** Required by A2.1. A1 diagnostics continue to use their original receipt kind. */
+  observedAt?: number;
 }
 
 interface ReadyEvidence {
@@ -46,6 +50,32 @@ export interface RoutedReadyPreflight {
   qualification: RoutedQualification;
   packages: readonly [ReadyEvidence, ReadyEvidence];
   approval: SignedReceipt;
+}
+
+type PassInput = {
+  phase: 'initialPass'; input: RoutedQualification;
+} | {
+  phase: 'finalPass'; input: RoutedReadyPreflight; initialDigest: string;
+};
+
+type PassEnvelope = {
+  phase: PassInput['phase'];
+  evidence: string;
+  completedAt: number;
+  resultDigest: string;
+  receipt: SignedReceipt;
+};
+
+export interface RoutedSingletonRenewal {
+  scope: string;
+  job: RoutedQualificationJob;
+  peer: { state: 'ready' } | { state: 'archived'; terminalReadbackDigest: string };
+  peerReceipt: SignedReceipt;
+}
+
+/** Both phases share one immutable pair scope irrespective of caller ordering. */
+export function routedPassScope(jobs: RoutedQualification['jobs']) {
+  return digest(jobs.map(({ setup, route, namespace }) => digest({ setup, route, namespace })).sort());
 }
 
 function validatePair(jobs: RoutedQualification['jobs']) {
@@ -98,42 +128,61 @@ export function createRoutedStagingPreflight(host: {
   wordpress(job: RoutedAdmission): Pick<ReturnType<typeof createRoutedWordPressReader>, 'inspectDraft'>;
   /** Independent journal read. The signed checkpoint must match its exact contents. */
   journal(key: string): Promise<ProducerCheckpoint | null>;
+  /** Private, independently reviewed offline host configuration. Never read from proof input. */
+  durablePass?: { directory: string; sign(payload: string): Promise<string> };
 }) {
   const { authority, db, policies, intake, graph, wordpress, journal } = host;
+  const durable = host.durablePass && { ...host.durablePass };
+  const store = durable && createRoutedPassStore(durable.directory);
+
+  type Timing = { explicit: true; at?: number };
+  type Admitted = Awaited<ReturnType<RoutedStagingAuthority['admit']>>;
+
+  async function observe(job: RoutedQualificationJob, admitted: Admitted, timing?: Timing) {
+    const references = Object.values(job.observation);
+    requireRouted(isDeepStrictEqual(Object.keys(job.observation).sort(), ['isolation', 'permissions', 'provider', 'scannerExclusion']) &&
+      references.every(value => typeof value === 'string' && value.trim()), 'ROUTED_OBSERVATION_INCOMPLETE');
+    const binding = { ...admitted.binding, namespace: job.namespace, observation: job.observation };
+    const observedAt = job.observedAt;
+    if (timing) requireRouted(typeof observedAt === 'number' && Number.isSafeInteger(observedAt) && observedAt > 0,
+      'ROUTED_OBSERVATION_TIME_REQUIRED');
+    const evidence = await authority.authenticate(timing ? 'providerObservation' : 'observation', job.observationReceipt,
+      timing ? { ...binding, observedAt } : binding, timing?.at);
+    const providerTime = timing ? observedAt! : evidence.issuedAt;
+    requireRouted(providerTime <= evidence.issuedAt && (timing?.at ?? authority.now()) - providerTime <= 60_000,
+      'ROUTED_OBSERVATION_STALE');
+    return { ...evidence, providerTime };
+  }
 
   function routing(job: RoutedAdmission) {
     return new RoutePackages(db, policies(structuredClone(job)), intake(structuredClone(job)), authority.routeAuthority(job));
   }
 
-  async function common(input: RoutedQualification) {
+  async function common(input: RoutedQualification, timing?: Timing) {
     validatePair(input.jobs);
     const jobs = await Promise.all(input.jobs.map(async job => {
-      const admitted = await authority.admit(job);
-      const references = Object.values(job.observation);
-      requireRouted(isDeepStrictEqual(Object.keys(job.observation).sort(), ['isolation', 'permissions', 'provider', 'scannerExclusion']) &&
-        references.every(value => typeof value === 'string' && value.trim()), 'ROUTED_OBSERVATION_INCOMPLETE');
-      const evidence = await authority.authenticate('observation', job.observationReceipt, {
-        ...admitted.binding, namespace: job.namespace, observation: job.observation,
-      });
-      requireRouted(authority.now() - evidence.issuedAt <= 60_000, 'ROUTED_OBSERVATION_STALE');
-      return { job, admitted, subject: { ...admitted.binding, observationDigest: evidence.digest } };
+      const admitted = await authority.admit(job, timing?.at);
+      const evidence = await observe(job, admitted, timing);
+      return { job, admitted, evidence, subject: { ...admitted.binding, observationDigest: evidence.digest } };
     }));
-    const approval = await authority.authenticate('qualification', input.approval, jobs.map(job => job.subject));
+    const approval = await authority.authenticate('qualification', input.approval, jobs.map(job => job.subject), timing?.at);
+    if (timing) requireRouted(jobs.every(({ evidence }) => evidence.issuedAt <= approval.issuedAt &&
+      (timing.at ?? authority.now()) - evidence.providerTime <= 60_000), 'ROUTED_QUALIFICATION_CHRONOLOGY_INVALID');
     return { jobs, approval };
   }
 
-  async function inspect(input: RoutedQualification) {
-    const { jobs, approval } = await common(input);
+  async function inspect(input: RoutedQualification, timing?: Timing) {
+    const { jobs, approval } = await common(input, timing);
     const reads = await Promise.allSettled(jobs.map(async ({ job }) => {
       await routing(job).qualify(job.setup, job.route, job.namespace);
       await verifyRoutedGraph(job.setup, job.namespace, null, graph(structuredClone(job)));
     }));
     requireRouted(reads.every(read => read.status === 'fulfilled'), 'ROUTED_NAMESPACE_QUALIFICATION_BLOCKED');
-    requireRouted((await common(input)).approval.digest === approval.digest, 'ROUTED_QUALIFICATION_CHANGED');
+    requireRouted((await common(input, timing)).approval.digest === approval.digest, 'ROUTED_QUALIFICATION_CHANGED');
     return approval.digest;
   }
 
-  async function readySubject(evidence: ReadyEvidence, admitted: Awaited<ReturnType<RoutedStagingAuthority['admit']>>) {
+  async function readySubject(evidence: ReadyEvidence, admitted: Admitted, at?: number) {
     const { setup, route, key, binding } = admitted;
     const { checkpoint, manifestDigest, contractDigest, rowDigest, ctaDigest } = evidence;
     requireRouted([manifestDigest, contractDigest, rowDigest, ctaDigest, checkpoint.intakeDigest].every(isDigest) &&
@@ -155,15 +204,16 @@ export function createRoutedStagingPreflight(host: {
     // The producer signs the completed checkpoint and exact editor receipt. The editor signed before production.
     const producer = await authority.authenticate('producer', evidence.producer, {
       ...subject, checkpointDigest: digest(checkpoint), editorDigest: hash(evidence.editor.payload),
-    });
+    }, at);
     await authority.authenticate('editor', evidence.editor, { ...binding, human: true, decision }, producer.issuedAt);
-    return subject;
+    return { subject, producer };
   }
 
-  async function final(input: RoutedReadyPreflight, selectedKey?: string) {
+  async function authenticateReady(input: RoutedReadyPreflight, timing?: Timing) {
     requireRouted(Array.isArray(input.packages) && input.packages.length === 2, 'ROUTED_READY_PAIR_REQUIRED');
-    const { jobs, approval } = await common(input.qualification);
-    const subjects = await Promise.all(jobs.map(({ admitted }, index) => readySubject(input.packages[index], admitted)));
+    const { jobs, approval } = await common(input.qualification, timing);
+    const packages = await Promise.all(jobs.map(({ admitted }, index) => readySubject(input.packages[index], admitted, timing?.at)));
+    const subjects = packages.map(item => item.subject);
     const inventories = input.packages.map(({ inventory, checkpoint }, index) => {
       const { setup } = jobs[index].admitted;
       const { artifacts, folder, rawFolder } = inventory;
@@ -183,7 +233,9 @@ export function createRoutedStagingPreflight(host: {
       return inventory;
     });
     const subject = { qualificationDigest: approval.digest, packages: subjects, inventories };
-    const ready = await authority.authenticate('ready', input.approval, subject);
+    const ready = await authority.authenticate('ready', input.approval, subject, timing?.at);
+    if (timing) requireRouted(approval.issuedAt <= ready.issuedAt &&
+      packages.every(item => item.producer.issuedAt <= ready.issuedAt), 'ROUTED_READY_CHRONOLOGY_INVALID');
     // Include prepared identities in the independent common attestation. On singleton recheck
     // the other folder may have moved. Its recorded inventory is authenticated by the receipt.
     const ids = jobs.flatMap(({ job, admitted }, i) => {
@@ -195,34 +247,190 @@ export function createRoutedStagingPreflight(host: {
     const infrastructure = new Set(jobs.map(({ job }) =>
       JSON.stringify([job.setup.destination.tenant, job.setup.destination.drive, job.namespace.rootId])));
     requireRouted(new Set(ids).size === ids.length && ids.every(id => !infrastructure.has(id)), 'ROUTED_READY_IDENTITY_COLLISION');
-    const selected = jobs.filter(({ admitted }) => selectedKey === undefined || admitted.key === selectedKey);
-    requireRouted(selected.length > 0, 'ROUTED_SINGLETON_NOT_QUALIFIED');
-    const reads = await Promise.allSettled(selected.map(async ({ job, admitted }) => {
-      const index = jobs.findIndex(({ admitted: entry }) => entry.key === admitted.key);
-      const evidence = input.packages[index];
-      const { setup, key, route } = admitted;
-      const row = await readStagingReadyRow(db, key);
-      const checkpoint = await journal(key);
-      requireRouted(row?.state === 'ready' && checkpoint && isDeepStrictEqual(checkpoint, evidence.checkpoint),
-        'ROUTED_READY_CHECKPOINT_REQUIRED');
-      const snapshot = await verifyRoutedGraph(setup, job.namespace, inventories[index], graph(structuredClone(job)));
-      const { article } = await verifyRoutedReadyPackage(setup, evidence, row, checkpoint, route, snapshot);
-      const parsed = parseAdvertorial(article.text);
-      const observed = await wordpress(structuredClone(job)).inspectDraft({
-        site: route.decision.site, packageKey: key, manifestDigest: evidence.manifestDigest,
-        categoryIds: [route.decision.child.termId], title: parsed.headline, excerpt: parsed.summary,
-        content: buildArticleHtml(parsed), focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
-      });
-      requireRouted(sameSite(observed.site, route.decision.site) && observed.complete && observed.matches.length === 0,
-        'ROUTED_EXISTING_OR_UNCERTAIN_DRAFT');
-      await routing(job).qualify(setup, route, job.namespace, checkpoint);
-      requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, key), row) &&
-        isDeepStrictEqual(await journal(key), checkpoint), 'ROUTED_READY_CHECKPOINT_CHANGED');
-    }));
+    return { jobs, ready };
+  }
+
+  async function checkReadyJob(job: RoutedAdmission, admitted: Admitted, evidence: ReadyEvidence) {
+    const { setup, key, route } = admitted;
+    const row = await readStagingReadyRow(db, key);
+    const checkpoint = await journal(key);
+    requireRouted(row?.state === 'ready' && checkpoint && isDeepStrictEqual(checkpoint, evidence.checkpoint),
+      'ROUTED_READY_CHECKPOINT_REQUIRED');
+    const snapshot = await verifyRoutedGraph(setup, job.namespace, evidence.inventory, graph(structuredClone(job)));
+    const { article } = await verifyRoutedReadyPackage(setup, evidence, row, checkpoint, route, snapshot);
+    const parsed = parseAdvertorial(article.text);
+    const observed = await wordpress(structuredClone(job)).inspectDraft({
+      site: route.decision.site, packageKey: key, manifestDigest: evidence.manifestDigest,
+      categoryIds: [route.decision.child.termId], title: parsed.headline, excerpt: parsed.summary,
+      content: buildArticleHtml(parsed), focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
+    });
+    requireRouted(sameSite(observed.site, route.decision.site) && observed.complete && observed.matches.length === 0,
+      'ROUTED_EXISTING_OR_UNCERTAIN_DRAFT');
+    await routing(job).qualify(setup, route, job.namespace, checkpoint);
+    requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, key), row) &&
+      isDeepStrictEqual(await journal(key), checkpoint), 'ROUTED_READY_CHECKPOINT_CHANGED');
+  }
+
+  async function final(input: RoutedReadyPreflight, selectedKey?: string, timing?: Timing) {
+    const { jobs, ready } = await authenticateReady(input, timing);
+    const selected = jobs.flatMap(({ job, admitted }, index) =>
+      selectedKey === undefined || admitted.key === selectedKey ? [{ job, admitted, evidence: input.packages[index] }] : []);
+    requireRouted(selected.length > 0, 'ROUTED_SELECTED_JOB_UNKNOWN');
+    const reads = await Promise.allSettled(selected.map(({ job, admitted, evidence }) => checkReadyJob(job, admitted, evidence)));
     requireRouted(reads.every(read => read.status === 'fulfilled'), 'ROUTED_READY_JOB_BLOCKED');
-    await common(input.qualification);
-    await authority.authenticate('ready', input.approval, subject);
+    await authenticateReady(input, timing);
     return ready.digest;
+  }
+
+  async function verifyPass(record: PassEnvelope, scope: string, initial?: Awaited<ReturnType<typeof readInitial>>) {
+    const { receipt, completedAt, resultDigest, phase, evidence } = record;
+    requireRouted(isDeepStrictEqual(Object.keys(record).sort(), ['completedAt', 'evidence', 'phase', 'receipt', 'resultDigest']) &&
+      typeof evidence === 'string', 'ROUTED_PASS_FILE_INVALID');
+    const issuedAt = JSON.parse(receipt.payload).issuedAt;
+    requireRouted(Number.isSafeInteger(completedAt) && completedAt > 0 && completedAt <= issuedAt &&
+      issuedAt - completedAt <= 60_000 && isDigest(resultDigest), 'ROUTED_PASS_CHRONOLOGY_INVALID');
+    const authenticated = await authority.authenticate(phase, receipt,
+      { scope, result: 'PASS', completedAt, resultDigest, evidenceDigest: hash(evidence) }, issuedAt);
+    requireRouted(authenticated.expiresAt === issuedAt + 60_000, 'ROUTED_PASS_CHRONOLOGY_INVALID');
+    const payload: PassInput = JSON.parse(evidence);
+    requireRouted(JSON.stringify(payload) === evidence && payload.phase === phase, 'ROUTED_PASS_FILE_INVALID');
+    const timing = { explicit: true, at: completedAt } as const;
+    if (payload.phase === 'initialPass') {
+      requireRouted(scope === routedPassScope(payload.input.jobs), 'ROUTED_PASS_SCOPE_INVALID');
+      requireRouted((await common(payload.input, timing)).approval.digest === resultDigest, 'ROUTED_PASS_RESULT_INVALID');
+    } else {
+      requireRouted(initial && payload.initialDigest === initial.digest, 'ROUTED_INITIAL_PASS_REQUIRED');
+      assertRenewedPair(payload.input, initial);
+      requireRouted((await authenticateReady(payload.input, timing)).ready.digest === resultDigest, 'ROUTED_PASS_RESULT_INVALID');
+    }
+    return { digest: authenticated.digest, completedAt, payload };
+  }
+
+  async function readInitial(scope: string): Promise<{ digest: string; completedAt: number; input: RoutedQualification }> {
+    const record = await store?.read(scope, 'initialPass') as PassEnvelope | undefined;
+    requireRouted(record?.phase === 'initialPass', 'ROUTED_INITIAL_PASS_REQUIRED');
+    const accepted = await verifyPass(record, scope);
+    requireRouted(accepted.payload.phase === 'initialPass', 'ROUTED_INITIAL_PASS_REQUIRED');
+    return { digest: accepted.digest, completedAt: accepted.completedAt, input: accepted.payload.input };
+  }
+
+  function assertRenewedPair(input: RoutedReadyPreflight, initial: Awaited<ReturnType<typeof readInitial>>) {
+    requireRouted(input.qualification.jobs.length === 2 &&
+      input.qualification.jobs.every((job, i) => {
+        const original = initial.input.jobs[i];
+        return isDeepStrictEqual(job.setup, original.setup) && isDeepStrictEqual(job.route, original.route) &&
+          isDeepStrictEqual(job.namespace, original.namespace) && job.observedAt! >= initial.completedAt &&
+          job.observationReceipt.payload !== original.observationReceipt.payload;
+      }), 'ROUTED_RENEWED_PAIR_REQUIRED');
+  }
+
+  async function assertCurrent(input: RoutedQualification | RoutedReadyPreflight) {
+    const timing = { explicit: true } as const;
+    const ready = 'packages' in input ? input : undefined;
+    const qualification = 'qualification' in input ? input.qualification : input;
+    if (ready) await authenticateReady(ready, timing);
+    else await common(qualification, timing);
+    // Asynchronous withdrawal checks can cross expiry even after an earlier receipt was verified.
+    const now = authority.now();
+    const receipts = qualification.jobs.flatMap(job => [...Object.values(job.receipts), job.observationReceipt]);
+    receipts.push(qualification.approval);
+    if (ready) receipts.push(ready.approval, ...ready.packages.map(item => item.producer));
+    requireRouted(qualification.jobs.every(job => now - job.observedAt! <= 60_000) &&
+      receipts.every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_AUTHORITY_STALE');
+  }
+
+  async function recordPass(input: PassInput, scope: string, initial?: Awaited<ReturnType<typeof readInitial>>) {
+    requireRouted(store && durable, 'ROUTED_PASS_STORE_REQUIRED');
+    const evidence = JSON.stringify(input);
+    async function accept(existing: unknown) {
+      const record = existing as PassEnvelope | undefined;
+      requireRouted(record?.phase === input.phase && record.evidence === evidence, 'ROUTED_PASS_CONFLICT');
+      return (await verifyPass(record, scope, initial)).digest;
+    }
+    const existing = await store.read(scope, input.phase);
+    if (existing !== undefined) return accept(existing);
+    const timing = { explicit: true } as const;
+    if (input.phase === 'finalPass') {
+      requireRouted(initial && initial.digest === input.initialDigest, 'ROUTED_INITIAL_PASS_REQUIRED');
+      assertRenewedPair(input.input, initial);
+    }
+    const resultDigest = input.phase === 'initialPass'
+      ? await inspect(input.input, timing) : await final(input.input, undefined, timing);
+    await assertCurrent(input.input);
+    const completedAt = authority.now();
+    // A1's setup and checkpoint digests use their original JSON bytes. Keep those bytes intact
+    // inside the canonical, signed envelope instead of reserializing nested evidence.
+    const issuedAt = authority.now();
+    const payload = authority.receiptPayload(input.phase,
+      { scope, result: 'PASS', completedAt, resultDigest, evidenceDigest: hash(evidence) }, issuedAt, issuedAt + 60_000);
+    const receipt = { payload, signature: await durable.sign(payload) };
+    const record: PassEnvelope = { phase: input.phase, evidence, completedAt, resultDigest, receipt };
+    await verifyPass(record, scope, initial);
+    if (initial) requireRouted((await readInitial(scope)).digest === initial.digest, 'ROUTED_INITIAL_PASS_REQUIRED');
+    await assertCurrent(input.input);
+    await store.create(scope, input.phase, record);
+    return accept(await store.read(scope, input.phase));
+  }
+
+  async function renew(input: RoutedSingletonRenewal) {
+    const { scope, job, peer, peerReceipt } = input;
+    const initial = await readInitial(scope);
+    const record = await store?.read(scope, 'finalPass') as PassEnvelope | undefined;
+    requireRouted(record?.phase === 'finalPass', 'ROUTED_FINAL_PASS_REQUIRED');
+    const accepted = await verifyPass(record, scope, initial);
+    requireRouted(accepted.payload.phase === 'finalPass', 'ROUTED_FINAL_PASS_REQUIRED');
+    const approved = accepted.payload.input;
+    const admitted = await authority.admit(job);
+    const index = approved.qualification.jobs.findIndex(prior =>
+      prior.setup.company === job.setup.company && prior.setup.job === job.setup.job);
+    requireRouted(index !== -1, 'ROUTED_SELECTED_JOB_UNKNOWN');
+    const previous = approved.qualification.jobs[index];
+    requireRouted(isDeepStrictEqual(job.setup, previous.setup) && isDeepStrictEqual(job.route, previous.route) &&
+      isDeepStrictEqual(job.namespace, previous.namespace), 'ROUTED_SELECTED_SUBJECT_CHANGED');
+    const peerJob = approved.qualification.jobs[1 - index];
+    const peerPackage = approved.packages[1 - index];
+    const peerKey = preparedArticleKey(peerJob.setup.company, peerJob.setup.job);
+    const peerRow = await readStagingReadyRow(db, peerKey);
+    requireRouted(peerRow && peerRow.manifest_digest === peerPackage.manifestDigest &&
+      peerRow.manifest === peerPackage.checkpoint.manifest && peerRow.intake_digest === peerPackage.checkpoint.intakeDigest &&
+      ((peer.state === 'ready' && peerRow.state === 'ready' && Object.keys(peer).length === 1) ||
+        (peer.state === 'archived' && peerRow.state === 'awaiting_editor' && Object.keys(peer).length === 2 &&
+          isDigest(peer.terminalReadbackDigest))), 'ROUTED_PEER_DISPOSITION_INVALID');
+    if (peer.state === 'archived') {
+      const terminal = JSON.parse(peerRow.evidence);
+      requireRouted(terminal.routeDecisionDigest === peerJob.route.decisionDigest &&
+        isDeepStrictEqual(terminal.categoryIds, [peerJob.route.decision.child.termId]) &&
+        Number.isSafeInteger(terminal.postId) && terminal.postId > 0, 'ROUTED_PEER_DISPOSITION_INVALID');
+    } else {
+      requireRouted(hash(JSON.stringify({ job_key: peerRow.job_key, intake_digest: peerRow.intake_digest, state: peerRow.state,
+        manifest: peerRow.manifest, manifest_digest: peerRow.manifest_digest, evidence: peerRow.evidence })) === peerPackage.rowDigest, 'ROUTED_PEER_DISPOSITION_INVALID');
+    }
+    const peerSubject = { scope, finalPassDigest: accepted.digest, key: peerKey, manifestDigest: peerRow.manifest_digest,
+      folderId: peerJob.setup.ready.id, parent: peer.state === 'archived' ? peerJob.setup.destination.archiveParent : peerJob.setup.ready.parent,
+      rowDigest: digest(peerRow), disposition: peer };
+
+    async function current() {
+      const disposition = await authority.authenticate('peerDisposition', peerReceipt, peerSubject);
+      requireRouted(disposition.issuedAt >= accepted.completedAt, 'ROUTED_PEER_DISPOSITION_INVALID');
+      await authority.admit(job);
+      const observation = await observe(job, admitted, { explicit: true });
+      const now = authority.now();
+      requireRouted(observation.providerTime >= accepted.completedAt &&
+        job.observationReceipt.payload !== previous.observationReceipt.payload &&
+        now < disposition.expiresAt && now < observation.expiresAt &&
+        Object.values(job.receipts).every(receipt => now < JSON.parse(receipt.payload).expiresAt),
+      'ROUTED_RENEWAL_STALE');
+      return digest({ scope, finalPassDigest: accepted.digest, key: admitted.key, observationDigest: observation.digest,
+        dispositionDigest: disposition.digest });
+    }
+
+    await current();
+    await checkReadyJob(job, admitted, approved.packages[index]);
+    requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, peerKey), peerRow), 'ROUTED_PEER_DISPOSITION_CHANGED');
+    const currentInitial = await readInitial(scope);
+    requireRouted((await verifyPass(record, scope, currentInitial)).digest === accepted.digest &&
+      isDeepStrictEqual(await store?.read(scope, 'finalPass'), record), 'ROUTED_FINAL_PASS_CHANGED');
+    return current();
   }
 
   async function result(run: () => Promise<string>) {
@@ -243,6 +451,23 @@ export function createRoutedStagingPreflight(host: {
       key: string; qualificationDigest: string; readyDigest: string; terminalReadbackDigest: string;
     }) {
       return result(async () => (await authority.authenticate('historical', structuredClone(receipt), structuredClone(subject))).digest);
+    },
+    recordQualification(input: RoutedQualification) {
+      return result(async () => {
+        const checked = structuredClone(input);
+        return recordPass({ phase: 'initialPass', input: checked }, routedPassScope(checked.jobs));
+      });
+    },
+    recordReady(input: RoutedReadyPreflight) {
+      return result(async () => {
+        const checked = structuredClone(input);
+        const scope = routedPassScope(checked.qualification.jobs);
+        const initial = await readInitial(scope);
+        return recordPass({ phase: 'finalPass', input: checked, initialDigest: initial.digest }, scope, initial);
+      });
+    },
+    renewSingleton(input: RoutedSingletonRenewal) {
+      return result(() => renew(structuredClone(input)));
     },
     execute(): never { throw new Error('ROUTED_PROVIDER_WRITES_DISABLED'); },
   };
