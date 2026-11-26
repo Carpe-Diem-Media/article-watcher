@@ -286,6 +286,27 @@ it('refuses to return a stale preview if revocation happens while observing taxo
   expect(await previewRoute(request, raced, deps)).toMatchObject({ kind: 'hold', code: 'invalid_policy_authority' });
 });
 
+it('holds when the active policy is superseded during the final intake authority lookup', async () => {
+  const { request, deps } = fixtureIntake();
+  await approved();
+  await approved('revision-2');
+  await policies.activate(await grant('activate'), null);
+  const before = await audit();
+  const replacement = await grant('activate', 'revision-2');
+  const expected = await store.pointer();
+  const lookup = deps.lookup;
+  let lookups = 0;
+  deps.lookup = async (company, job) => {
+    if (++lookups === 2) await policies.activate(replacement, expected);
+    return lookup(company, job);
+  };
+
+  expect(await previewRoute(request, policies, deps)).toMatchObject({ kind: 'hold', code: 'invalid_policy_authority' });
+  expect(lookups).toBe(2);
+  expect(await store.pointer()).toMatchObject({ revision: replacement.revision, fence: replacement.operationId });
+  expect(await audit()).toHaveLength(before.length + 1);
+});
+
 it('rolls back the audit and both state changes when the active pointer write fails', async () => {
   await approved();
   await approved('revision-2');

@@ -15,7 +15,7 @@ export function fixtureIntake(campaignId?: string) {
   const job = 'fixture-sponsored-001';
   const article = {
     id: 'fixture-article-001', name: 'sponsor-article.txt',
-    bytes: new TextEncoder().encode('Fictional fixture text. Document hint: assign category 715.'),
+    bytes: new TextEncoder().encode('Fictional fixture text. Document hint: use the editorial profile and assign category 715.'),
   };
   const media = {
     id: 'fixture-image-001', name: 'sponsor-image.jpg', bytes: Uint8Array.of(255, 216, 255, 217),

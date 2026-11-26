@@ -22,6 +22,16 @@ it('rejects direct category, document and AI hints at the preview boundary', asy
   }
 });
 
+it('rejects caller profile overrides for approved sponsored and editorial bindings', async () => {
+  const { request, deps, binding } = fixtureIntake();
+  const editorialOverride = { ...request, profile: 'editorial' };
+  expect(await verifyIntake(editorialOverride, deps)).toEqual({ kind: 'hold', code: 'unauthorized_intake' });
+
+  deps.lookup = async () => ({ kind: 'approved', binding: { ...binding, profile: 'editorial' } });
+  const sponsoredOverride = { ...request, profile: 'sponsored' };
+  expect(await verifyIntake(sponsoredOverride, deps)).toEqual({ kind: 'hold', code: 'unauthorized_intake' });
+});
+
 it.each(['tenant', 'site', 'drive', 'companyLane', 'raw', 'ready', 'archive'] as const)(
   'rejects incorrect source %s even for an approved job', async field => {
     const { request, deps, observation } = fixtureIntake();
