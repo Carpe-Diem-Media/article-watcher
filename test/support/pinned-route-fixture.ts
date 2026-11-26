@@ -128,6 +128,7 @@ export async function createPinnedRouteFixture() {
     afterReadyCreate?: (name: string) => Promise<void> | void;
     afterUploadSession?: (name: string) => Promise<void> | void;
     afterMediaUpload?: () => Promise<void> | void;
+    beforeMediaAttachment?: () => Promise<void> | void;
     beforeProviderMutation?: (effect: Effect) => Promise<void> | void;
     afterProviderMutation?: (effect: Effect) => Promise<void> | void;
     onTaxonomyRead?: (phase: typeof routePhase) => void;
@@ -254,19 +255,10 @@ export async function createPinnedRouteFixture() {
     draftState[0].mediaVerified = true;
     return asset.id;
   };
-  const uploadAndAttach = async (args: Parameters<BoundProviders['writes']['attachImage']>,
-    beforeAttachment?: () => Promise<void>) => {
-    const [, postId, sourceId, , filename, bytes] = args;
-    if (postId !== expectedPost || sourceId !== articleKey + ':featured' || filename !== job + '.featured.png' || hash(bytes) !== hash(imageBytes))
-      throw new Error('Fixture media provenance mismatch');
-    const asset = assetFor(expectedAttachment + assets.length);
-    assets.push(asset);
-    if (hooks.afterMediaUpload) {
-      await hooks.afterMediaUpload();
-      await beforeAttachment?.();
-    }
-    return attach(asset);
-  };
+  const matchesMediaBinding = (binding: RouteMediaBinding) => binding.postId === expectedPost &&
+    binding.packageKey === articleKey && binding.manifestDigest === draftState[0]?.manifestDigest &&
+    isDeepStrictEqual(binding.site, site) && binding.sourceId === image.id && binding.sourceETag === originals[1].etag &&
+    binding.sha256 === hash(imageBytes);
   const provider: BoundProviders & {
     inspectRouteMedia(binding: RouteMediaBinding): Promise<RouteMediaReadback>;
   } = {
@@ -303,7 +295,7 @@ export async function createPinnedRouteFixture() {
           attachmentId: null, contentVerified: true, mediaVerified: false, promotionVerified: false });
         return expectedPost;
       },
-      attachImage: (...args) => uploadAndAttach(args),
+      attachImage: async () => { throw new Error('Routed fixture requires separate upload and attachment'); },
       writePromotion: async (_client, postId, sourceId, etag, spec, attachmentId) => {
         effects.promotion++;
         if (postId !== expectedPost || sourceId !== articleKey || etag !== draftState[0].manifestDigest ||
@@ -324,15 +316,28 @@ export async function createPinnedRouteFixture() {
     inspectRoute: async (): Promise<RouteDraftReadback> => ({ site, matches: structuredClone(draftState) }),
     inspectRouteMedia: async binding => ({ binding: structuredClone(binding), complete: mediaInventoryComplete,
       matches: structuredClone(assets) }),
-    attachExistingMedia: async (binding, assetId) => {
+    uploadRouteMedia: async (binding, name, bytes, guard) => {
+      await hooks.beforeProviderMutation?.('media');
+      await guard();
+      if (!matchesMediaBinding(binding) || name !== job + '.featured.png' || hash(bytes) !== binding.sha256 ||
+          !mediaInventoryComplete || assets.length || draftState[0]?.attachmentId !== null)
+        throw new Error('Fixture conditional upload failed');
+      const asset = assetFor(expectedAttachment);
+      assets.push(asset);
+      await hooks.afterMediaUpload?.();
+      return asset.id;
+    },
+    attachExistingMedia: async (binding, assetId, guard) => {
+      await hooks.beforeMediaAttachment?.();
+      await guard();
       const asset = assets.find(asset => asset.id === assetId);
-      if (!asset || assets.length !== 1 || asset.featured || draftState[0]?.attachmentId !== null ||
+      if (!asset || !mediaInventoryComplete || assets.length !== 1 || asset.featured || draftState[0]?.attachmentId !== null ||
           asset.parentPostId !== null && asset.parentPostId !== expectedPost ||
-          binding.postId !== expectedPost || binding.packageKey !== articleKey ||
-          binding.manifestDigest !== draftState[0]?.manifestDigest || !isDeepStrictEqual(binding.site, site) ||
+          !matchesMediaBinding(binding) ||
           binding.sourceId !== asset.sourceId || binding.sourceETag !== asset.sourceETag || binding.sha256 !== asset.sha256)
         throw new Error('Fixture existing asset binding changed');
       attach(asset);
+      await hooks.afterProviderMutation?.('media');
     },
     inspect: async () => ({ draft: draftState.length ? {
       postId: expectedPost, attachmentId: draftState[0].attachmentId,
@@ -380,8 +385,6 @@ export async function createPinnedRouteFixture() {
           inspectRouteMedia: binding => provider.inspectRouteMedia(binding), writes: {
           createDraft: async (...args) => { await hooks.beforeProviderMutation?.('draft'); await guard('draft');
             const result = await writeFns.createDraft(...args); await hooks.afterProviderMutation?.('draft'); return result; },
-          attachImage: async (...args) => { await hooks.beforeProviderMutation?.('media'); await guard('media');
-            const result = await uploadAndAttach(args, () => guard('media')); await hooks.afterProviderMutation?.('media'); return result; },
           writePromotion: async (...args) => { await hooks.beforeProviderMutation?.('promotion'); await guard('promotion');
             const result = await writeFns.writePromotion(...args); await hooks.afterProviderMutation?.('promotion'); return result; },
           notify: async (...args) => { await hooks.beforeProviderMutation?.('teams'); await guard('teams');

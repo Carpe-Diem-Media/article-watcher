@@ -227,6 +227,54 @@ it('permits one upload on authoritative scoped absence after a failed pre-upload
   expect(f.effects()).toEqual(complete);
 });
 
+it.each(['matching asset', 'incomplete inventory'])('blocks a recovered upload when %s appears just before the final guard', async change => {
+  const f = await fixture();
+  await f.prepare();
+  f.hooks.beforeProviderMutation = effect => { if (effect === 'media') throw new Error('Upload never dispatched'); };
+  await f.dispatch();
+  expect(f.uploads()).toEqual([]);
+  let existing: ReturnType<Fixture['uploads']> | undefined;
+  f.hooks.beforeProviderMutation = async effect => {
+    if (effect !== 'media' || existing) return;
+    expect((await snapshot(f)).events.some(event => event.stage === 'dispatch:recovered')).toBe(true);
+    if (change === 'matching asset') f.addMatchingMedia();
+    else f.makeMediaInventoryIncomplete();
+    existing = f.uploads();
+  };
+  const outcome = await f.dispatch(recovery(f));
+  expect(existing).toHaveLength(change === 'matching asset' ? 1 : 0);
+  expect(f.uploads()).toEqual(existing);
+  expect(outcome).toMatchObject([{ status: 'rejected' }]);
+  const after = await snapshot(f);
+  expect(after.events.some(event => event.stage === 'import:media_complete' &&
+    JSON.parse(event.evidence).error?.includes('Definitive routed media absence required before upload'))).toBe(true);
+  expect(f.providerState().draft?.attachmentId).toBeNull();
+  expect(f.effects()).toEqual(draftOnly);
+  expect(after.journey?.state).toBe('ready');
+});
+
+it.each(['existing', 'newly uploaded'])('blocks ambiguous %s media at the final attachment guard', async path => {
+  const f = await fixture();
+  let dispatch: () => ReturnType<Fixture['dispatch']>;
+  if (path === 'existing') {
+    await interruptUpload(f);
+    const attachExistingMediaId = f.uploads()[0].id;
+    dispatch = () => f.dispatch(recovery(f, { attachExistingMediaId }));
+  } else {
+    await f.prepare();
+    dispatch = () => f.dispatch();
+  }
+  f.hooks.beforeMediaAttachment = () => { f.addMatchingMedia(); };
+  expect(await dispatch()).toMatchObject([{ status: 'rejected' }]);
+  const reason = path === 'existing' ? 'Approved existing media identity changed before attachment' :
+    'Newly uploaded media identity changed before attachment';
+  expect((await snapshot(f)).events.some(event => event.stage === 'import:media_complete' &&
+    JSON.parse(event.evidence).error?.includes(reason))).toBe(true);
+  expect(f.uploads()).toMatchObject([{ featured: false, parentPostId: null }, { featured: false, parentPostId: null }]);
+  expect(f.providerState().draft?.attachmentId).toBeNull();
+  expect(f.effects()).toEqual(draftOnly);
+});
+
 it('requires the stopped-writer grant again at the recovered media request', async () => {
   const f = await fixture();
   await f.prepare();

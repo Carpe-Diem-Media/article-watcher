@@ -102,8 +102,10 @@ export interface BoundProviders {
   /** Complete exact-key draft listing at the independently verified WordPress installation. */
   inspectRoute?(): Promise<RouteDraftReadback>;
   inspectRouteMedia?(binding: RouteMediaBinding): Promise<RouteMediaReadback>;
-  /** Conditionally attach the already verified asset to the bound post. Never upload or replace. */
-  attachExistingMedia?(binding: RouteMediaBinding, assetId: number): Promise<void>;
+  /** Await the guard immediately before a create-only upload conditional on scoped absence. Return the created ID. */
+  uploadRouteMedia?(binding: RouteMediaBinding, name: string, bytes: Uint8Array, guard: () => Promise<void>): Promise<number>;
+  /** Await the guard immediately before attaching this exact asset to the bound post, without uploading or replacing media. */
+  attachExistingMedia?(binding: RouteMediaBinding, assetId: number, guard: () => Promise<void>): Promise<void>;
   /** Authenticate an editor-owned change to this exact archived draft. */
   confirmEditorialCategories?(evidence: {
     postId: number; packageKey: string; manifestDigest: string; accepted: readonly number[]; current: readonly number[];
@@ -125,7 +127,7 @@ export interface Dependencies {
   /** Authenticate one explicit recovery decision and return only its permitted outcomes. */
   recover?(context: { approval: string; attempt: Attempt; entry: Entry; key: string; claim: string;
     snapshot: DispatchRecoverySnapshot; snapshotDigest: string; manifest: Readonly<Record<string, unknown>>;
-    provider: Omit<BoundProviders, 'attachExistingMedia'> }): Promise<DispatchRecoveryPlan>;
+    provider: Omit<BoundProviders, 'uploadRouteMedia' | 'attachExistingMedia'> }): Promise<DispatchRecoveryPlan>;
   /** Recheck the active stopped-writer recovery owner immediately before D1 repair. */
   assertRecoveryOwner?(key: string): Promise<void>;
   routing?: RoutePackages;
@@ -240,7 +242,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       await assertOwner();
       if (route && recoveryPlan) await deps.assertRecoveryOwner!(key);
     };
-    let guard: (effect: Effect) => Promise<void> = unavailable;
+    let guard: (effect: Effect, verifyEvidence?: () => Promise<void>) => Promise<void> = unavailable;
     const provider = await deps.bind(structuredClone(entry), effect => guard(effect));
     const d = setup.destination;
     const category = route?.decision.child.termId ?? d.category;
@@ -266,10 +268,15 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       if (!editorial) requireMatch(isDeepStrictEqual(draft.categoryIds, [category]), 'Draft category differs from the pinned singleton');
       return draft;
     };
-    const observeRecoveryMedia = async (manifest: Manifest, draft: DispatchInspection['draft']): Promise<RouteMediaEvidence | undefined> => {
+    const routeMediaBinding = (manifest: Manifest, postId: number | null) => {
       if (!route || !('sourceId' in manifest.featured)) return;
       const { sourceId, sourceETag, sha256 } = manifest.featured;
-      const binding = { site: route.decision.site, packageKey: key, manifestDigest, postId: draft?.postId ?? null, sourceId, sourceETag, sha256 };
+      return { site: route.decision.site, packageKey: key, manifestDigest, postId, sourceId, sourceETag, sha256 };
+    };
+    const observeRecoveryMedia = async (manifest: Manifest, draft: DispatchInspection['draft']): Promise<RouteMediaEvidence | undefined> => {
+      const binding = routeMediaBinding(manifest, draft?.postId ?? null);
+      if (!binding) return;
+      const { sourceId, sourceETag, sha256 } = binding;
       const uncertain = { binding, kind: 'uncertain' as const };
       const inventory = await provider.inspectRouteMedia?.(structuredClone(binding)).catch(() => null);
       if (!inventory || inventory.complete !== true || !isDeepStrictEqual(inventory.binding, binding) ||
@@ -392,19 +399,40 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           if (route) await observeDraft(postId);
           return postId;
         }),
-        attachImage: async (...args) => {
-          let media: RouteMediaEvidence | undefined;
-          if (route && recoveryPlan) {
-            media = await observeRecoveryMedia(verified.manifest, await observeDraft(args[1]) ?? null);
-            requireMatch(media && hash(args[5]) === media.binding.sha256, 'Recovery media bytes differ from approval');
-            checkMediaContinuation(recoveryPlan, media);
+        attachImage: async (...args): Promise<number> => {
+          if (!route) {
+            await guard('media');
+            return provider.writes.attachImage(...args);
           }
-          await guard('media');
-          if (media?.kind !== 'unattached') return provider.writes.attachImage(...args);
-          await provider.attachExistingMedia!(media.binding, media.assetId);
-          const attached = await observeRecoveryMedia(verified.manifest, await observeDraft(args[1]) ?? null);
-          requireMatch(attached?.kind === 'attached' && attached.assetId === media.assetId,
-            'Existing media attachment could not be verified');
+          const [, postId, fileId, etag, name, bytes] = args;
+          const manifest = verified.manifest;
+          const binding = routeMediaBinding(manifest, postId);
+          requireMatch(binding && fileId === key + ':featured' && etag === manifestDigest &&
+            'name' in manifest.featured && name === manifest.featured.name && hash(bytes) === binding.sha256,
+          'Routed media request differs from approved source');
+          const attach = provider.attachExistingMedia;
+          requireMatch(attach, 'Routed media requires conditional attachment');
+          const observe = async () => observeRecoveryMedia(manifest, await observeDraft(postId) ?? null);
+          const approvedAsset = recoveryPlan?.attachExistingMediaId;
+          let assetId: number;
+          if (approvedAsset !== undefined) {
+            assetId = approvedAsset;
+          } else {
+            requireMatch(provider.uploadRouteMedia, 'Routed media requires a conditional upload');
+            assetId = await provider.uploadRouteMedia(structuredClone(binding), name, bytes.slice(), () => guard('media', async () => {
+              requireMatch((await observe())?.kind === 'absent', 'Definitive routed media absence required before upload');
+            }));
+            requireMatch(Number.isSafeInteger(assetId) && assetId > 0, 'Invalid routed upload identity');
+          }
+          await attach(structuredClone(binding), assetId, () => guard('media', async () => {
+            const media = await observe();
+            requireMatch(media?.kind === 'unattached' && media.assetId === assetId,
+              approvedAsset === undefined ? 'Newly uploaded media identity changed before attachment' :
+                'Approved existing media identity changed before attachment');
+          }));
+          const attached = await observe();
+          requireMatch(attached?.kind === 'attached' && attached.assetId === assetId,
+            'Routed media attachment could not be verified');
           return attached.assetId;
         },
         writePromotion: async (...args) => {
@@ -461,7 +489,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       });
 
     const preflight = async (terminal: boolean, archived = terminal, phase?: PinnedPhase,
-      recheck?: () => Promise<void>) => {
+      recheck?: () => Promise<void>): Promise<{ row: Row; manifest: Manifest }> => {
       const readOnly = terminal || phase === 'reconcile';
       await authorize(key, undefined, readOnly);
       const [row, journal, raw] = await Promise.all([readRow(), deps.producer(key), provider.folder(setup.raw.id)]);
@@ -553,7 +581,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       recoverySnapshotValue = snapshot;
       requireMatch(snapshot.claim === claim && snapshot.events.filter(event => event.stage === CLAIM).length === 1,
         'Dispatch recovery claim changed or is duplicated');
-      const { attachExistingMedia: _attach, ...recoveryProvider } = provider;
+      const { attachExistingMedia: _attach, uploadRouteMedia: _upload, ...recoveryProvider } = provider;
       recoveryPlan = structuredClone(await deps.recover({ approval, attempt: structuredClone(attempt), entry: structuredClone(entry), key,
         claim, snapshot: structuredClone(snapshot), snapshotDigest: dispatchRecoverySnapshotDigest(snapshot),
         manifest: structuredClone(verified.manifest) as unknown as Readonly<Record<string, unknown>>, provider: recoveryProvider }));
@@ -843,8 +871,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       if (route) await observeDraft();
     }
     const installGuard = (ownership: string) => {
-      guard = async effect => {
+      guard = async (effect, verifyEvidence) => {
         const authorizeEffect = async () => {
+          if (verifyEvidence) await verifyEvidence();
           if (recoveryPlan) requireMatch(recoveryPlan.remainingEffects.includes(effect),
             'Recovery decision does not permit this remaining effect');
           requireMatch(await readClaim() === ownership && deps.now() < attempt.expiresAt,
