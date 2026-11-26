@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { importPreparedArticle, preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
 import { EditorialPreparation, evaluatePublication, type Submission } from './editorial-preparation';
 import { copyTransformInputs, type Binding, type TransformInputs, type TransformOptions } from './editorial-transform';
+import { canonicalJson } from './routing/canonical';
+import type { PackageRoute, RoutePreparation } from './routing/route-package';
 import type { ClientConfig, Env } from './index';
 
 const encode = (value: string) => new TextEncoder().encode(value);
@@ -33,8 +35,7 @@ export function canonicalIntakeSnapshot(
   return { originals, selected, requested, contractDigest };
 }
 type Artifact = { name: string; sha256: string };
-interface Manifest {
-  version: 1;
+interface ManifestBase {
   revision: string;
   contractDigest: string;
   company: string;
@@ -46,6 +47,18 @@ interface Manifest {
   approval: { actor: string; binding: Binding };
   publication: { requested: string | null; exception: string | null };
 }
+export type Manifest = ManifestBase & ({ version: 1; route?: never } | {
+  version: 2;
+  route: PackageRoute;
+  routeDecisionDigest: string;
+});
+
+export type RouteJourneyOptions = {
+  route: PackageRoute;
+  prepare?: RoutePreparation;
+  beforeImport?: () => Promise<void>;
+  beforeHandoff?: (job: ArticleJob, manifest: Manifest) => Promise<void>;
+};
 
 type ApprovedCheckpoint = { manifest: string | null; manifest_digest: string | null };
 
@@ -81,14 +94,22 @@ export class LocalArticleJourney {
 
   constructor(private readonly env: Env, private readonly client: ClientConfig, private readonly jobId: string,
     private readonly store: LocalPackageStore, private readonly importer: PipelineDependencies,
-    private readonly wordpress: LocalWordPress, inputs: TransformInputs) {
+    private readonly wordpress: LocalWordPress, inputs: TransformInputs,
+    private readonly routeOptions?: RouteJourneyOptions) {
     this.client = { ...client };
     this.inputs = copyTransformInputs(inputs);
     const { company_slug: company, wp_site_url: site, novamira_mcp_url: endpoint, default_category_id: category } = this.client;
     if (!Number.isSafeInteger(category) || category <= 1) throw new Error('Missing approved WordPress category');
     this.key = preparedArticleKey(company, jobId);
     // Credentials can rotate without invalidating the reviewed business destination.
-    this.contractDigest = hash(JSON.stringify({ inputs: this.inputs, destination: { site, endpoint, category } }));
+    const route = routeOptions?.route;
+    if (routeOptions && (!route || category !== route.decision.child.termId))
+      throw new Error('WordPress category does not match pinned route');
+    const digestPayload = routeOptions ? {
+      version: 2, inputs: this.inputs, destination: { site, endpoint, category },
+      routeDecisionDigest: routeOptions.route.decisionDigest,
+    } : { inputs: this.inputs, destination: { site, endpoint, category } };
+    this.contractDigest = hash(routeOptions ? canonicalJson(digestPayload) : JSON.stringify(digestPayload));
     const suffix = `${company}/${jobId}`;
     this.raw = `00-raw-unedited/${suffix}`;
     this.ready = `01-ready-for-wp/${suffix}`;
@@ -116,6 +137,8 @@ export class LocalArticleJourney {
     trustedPreparation?: {
       beforeReady(checkpoint: { intakeDigest: string; manifest: string; decision: ReviewDecision }): Promise<void>;
     }) {
+    if (this.routeOptions && !this.routeOptions.prepare)
+      throw new Error('Route-aware preparation requires the pinned route transaction');
     if (source.jobId !== this.jobId || source.companyId !== this.client.company_slug)
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
@@ -132,10 +155,13 @@ export class LocalArticleJourney {
     });
     const intake = canonicalIntakeSnapshot(originals, source.featured, source.plannedPublishAt, this.contractDigest);
     const revision = hash(JSON.stringify(intake));
-    const claim = await this.db.prepare(
+    const routeRun = this.routeOptions?.prepare;
+    const inserted = routeRun ? await routeRun.begin(revision, JSON.stringify({
+      ...intake, route: routeRun.route, admissionMode: 'route-aware-v2',
+    })) : Boolean((await this.db.prepare(
       "INSERT OR IGNORE INTO local_article_journeys VALUES (?, ?, 'received', NULL, NULL, ?)",
-    ).bind(this.key, revision, JSON.stringify(intake)).run();
-    if (!claim.meta.changes) {
+    ).bind(this.key, revision, JSON.stringify(intake)).run()).meta.changes);
+    if (!inserted) {
       const row = await this.row();
       if (row.intake_digest !== revision) throw new Error('Existing job has a different intake revision or authority contract; reconciliation required');
       if (row.state === 'ready') await this.release(row);
@@ -162,14 +188,17 @@ export class LocalArticleJourney {
       const binding: Binding = transformed?.binding ?? {
         companyId: source.companyId, jobId: source.jobId, revision: proposal.revision,
         attempt: 1, candidateHash: hash(candidate.canonical.text), reportHash: hash(reportText),
+        ...(this.routeOptions && { routeDecisionDigest: this.routeOptions.route.decisionDigest, admissionMode: 'route-aware-v2' as const }),
       };
       await this.transition('received', 'awaiting_review', { binding, history });
+      await this.routeOptions?.prepare?.verify('approval');
       const decision = await review(structuredClone(binding), candidate.canonical.text, reportText);
       if (deterministic && (Object.keys(decision.binding).length !== Object.keys(binding).length ||
           !Object.entries(binding).every(([key, value]) => decision.binding[key as keyof Binding] === value) ||
           !decision.actor.trim() || !decision.reason.trim() ||
           !options.authorize({ ...binding, actor: decision.actor, action: decision.action })))
         throw new Error('Deterministic preparation requires exact authorized review');
+      await routeRun?.verify('approval', undefined, decision);
       if (decision.action === 'reject') {
         const rejectedHistory = deterministic ? history
           : preparation.rejectTransform(decision.binding, decision.actor, decision.reason).history;
@@ -178,6 +207,7 @@ export class LocalArticleJourney {
       }
 
       const write = async (name: string, bytes: Uint8Array): Promise<Artifact> => {
+        await this.routeOptions?.prepare?.verify('stage');
         await this.store.put(this.ready, name, bytes);
         return { name, sha256: hash(bytes) };
       };
@@ -197,19 +227,28 @@ export class LocalArticleJourney {
       const report = await write('preparation.json', encode(reportText));
       const result = deterministic ?? preparation.approveTransform(decision.binding, decision.actor, decision.reason);
       if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
-      const manifest: Manifest = {
-        version: 1, revision: decision.binding.revision, contractDigest: this.contractDigest,
+      const commonManifest = {
+        revision: decision.binding.revision, contractDigest: this.contractDigest,
         company: source.companyId, job: source.jobId, originals, article, featured, report,
         approval: { actor: decision.actor, binding: decision.binding },
         publication: { requested: result.publication.plannedPublishAt ?? null, exception: result.publication.exception },
       };
+      const manifest: Manifest = this.routeOptions
+        ? { version: 2, ...commonManifest, route: this.routeOptions.route,
+          routeDecisionDigest: this.routeOptions.route.decisionDigest }
+        : { version: 1, ...commonManifest };
       const serialized = JSON.stringify(manifest);
-      await trustedPreparation?.beforeReady({ intakeDigest: revision, manifest: serialized, decision: structuredClone(decision) });
-      const saved = await this.db.prepare(`UPDATE local_article_journeys
-        SET state = 'ready', manifest = ?, manifest_digest = ?, evidence = ?
-        WHERE job_key = ? AND state = 'awaiting_review'`)
-        .bind(serialized, hash(serialized), JSON.stringify({ decision, manifestDigest: hash(serialized) }), this.key).run();
-      if (!saved.meta.changes) throw new Error('Review state changed before release');
+      const checkpoint = { intakeDigest: revision, manifest: serialized, decision: structuredClone(decision) };
+      if (routeRun) await routeRun.verify('pin', checkpoint);
+      await trustedPreparation?.beforeReady(checkpoint);
+      if (routeRun) await routeRun.commit(checkpoint);
+      else {
+        const saved = await this.db.prepare(`UPDATE local_article_journeys
+          SET state = 'ready', manifest = ?, manifest_digest = ?, evidence = ?
+          WHERE job_key = ? AND state = 'awaiting_review'`)
+          .bind(serialized, hash(serialized), JSON.stringify({ decision, manifestDigest: hash(serialized) }), this.key).run();
+        if (!saved.meta.changes) throw new Error('Review state changed before release');
+      }
       await this.release(await this.row());
       return 'ready';
     } catch (error) {
@@ -221,13 +260,17 @@ export class LocalArticleJourney {
   }
 
   private async release(row: Journey) {
+    if (this.routeOptions && !this.routeOptions.prepare)
+      throw new Error('Route-aware release requires the pinned route transaction');
     const { manifest, manifest_digest: digest } = row;
     if (!manifest || !digest) throw new Error('Missing durable package approval');
     this.approvedManifest(row);
     if (await this.store.location(this.ready, this.archive) === 'archived') return;
     try {
+      await this.routeOptions?.prepare?.verify('release', this.releaseCheckpoint(row));
       await this.store.putInExistingFolder(this.ready, 'manifest.json', encode(manifest));
       await this.readPackage(this.ready, row);
+      await this.routeOptions?.prepare?.verify('release', this.releaseCheckpoint(row));
       await this.store.putInExistingFolder(this.ready, 'READY', encode(digest));
     } catch (error) {
       if (await this.store.location(this.ready, this.archive) === 'ready') throw error;
@@ -235,13 +278,26 @@ export class LocalArticleJourney {
     }
   }
 
+  private releaseCheckpoint(row: Journey) {
+    if (!row.manifest || !row.manifest_digest) throw new Error('Missing trusted release checkpoint');
+    return { intakeDigest: row.intake_digest, manifest: row.manifest,
+      decision: JSON.parse(row.evidence).decision as ReviewDecision };
+  }
+
   private approvedManifest(row: ApprovedCheckpoint): Manifest {
     if (!row.manifest || hash(row.manifest) !== row.manifest_digest) throw new Error('Unapproved manifest');
     const manifest: Manifest = JSON.parse(row.manifest);
-    if (manifest.version !== 1 || manifest.company !== this.client.company_slug || manifest.job !== this.jobId ||
+    const expectedVersion = this.routeOptions ? 2 : 1;
+    if (manifest.version !== expectedVersion || manifest.company !== this.client.company_slug || manifest.job !== this.jobId ||
+        (!this.routeOptions && Object.hasOwn(manifest, 'route')) ||
         manifest.approval.binding.revision !== manifest.revision ||
         manifest.approval.binding.candidateHash !== manifest.article.sha256)
       throw new Error('Manifest does not match the approved job and article');
+    if (this.routeOptions && (manifest.version !== 2 || JSON.stringify(manifest.route) !== JSON.stringify(this.routeOptions.route) ||
+        manifest.routeDecisionDigest !== this.routeOptions.route.decisionDigest ||
+        manifest.approval.binding.routeDecisionDigest !== this.routeOptions.route.decisionDigest ||
+        manifest.approval.binding.admissionMode !== 'route-aware-v2'))
+      throw new Error('Manifest does not match the pinned route');
     if (manifest.contractDigest !== this.contractDigest)
       throw new Error('Approved inputs or WordPress destination changed; reconciliation required');
     return manifest;
@@ -289,6 +345,7 @@ export class LocalArticleJourney {
 
   /** Commit an independently journaled approval after its first D1 commit failed. */
   async recoverTrustedReady(checkpoint: { intakeDigest: string; manifest: string; decision: ReviewDecision }) {
+    if (this.routeOptions) throw new Error('Route-aware recovery requires the pinned route transaction');
     const current = await this.row();
     if (!['needs_attention', 'awaiting_review'].includes(current.state) || current.intake_digest !== checkpoint.intakeDigest ||
         current.manifest !== null || current.manifest_digest !== null)
@@ -318,6 +375,11 @@ export class LocalArticleJourney {
     if (row.state !== 'ready') throw new Error('Job has no approved Ready package');
     const folder = await this.store.location(this.ready, this.archive) === 'archived' ? this.archive : this.ready;
     const { manifest, article, image } = await this.readReleasedPackage(folder, row);
+    if (manifest.version === 2) {
+      if (!this.routeOptions?.beforeImport || !this.routeOptions.beforeHandoff)
+        throw new Error('Route-aware draft handoff requires its route guards');
+      await this.routeOptions.beforeImport();
+    }
     const job = await importPreparedArticle(this.env, this.client, {
       key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
       featuredImageWaived: 'waiver' in manifest.featured && Boolean(manifest.featured.waiver.trim()),
@@ -335,9 +397,30 @@ export class LocalArticleJourney {
       },
     }, this.importer);
     if (job.status === 'archived') {
-      await this.db.prepare(`UPDATE local_article_journeys SET state = 'awaiting_editor', evidence = ?
-        WHERE job_key = ? AND state = 'ready'`)
-        .bind(JSON.stringify({ postId: job.wp_post_id }), this.key).run();
+      await this.routeOptions?.beforeHandoff?.(job, manifest);
+      const terminalEvidence = JSON.stringify({ postId: job.wp_post_id,
+        routeDecisionDigest: this.routeOptions?.route.decisionDigest,
+        ...(this.routeOptions && { categoryIds: [this.routeOptions.route.decision.child.termId] }),
+      });
+      if (this.routeOptions) {
+        const digest = row.manifest_digest!;
+        const result = await this.db.prepare(`UPDATE local_article_journeys SET state = 'awaiting_editor', evidence = ?
+          WHERE job_key = ? AND state = 'ready' AND manifest_digest = ? AND intake_digest = ? AND evidence = ?
+            AND EXISTS (SELECT 1 FROM routing_job_pins AS pin
+              JOIN routing_policy_versions AS policy
+                ON policy.site_key = pin.site_key AND policy.environment = pin.environment
+                AND policy.revision = pin.policy_revision AND policy.digest = pin.policy_digest
+              WHERE pin.job_key = ? AND pin.manifest_digest = ? AND pin.decision_digest = ?
+                AND json_extract(pin.route, '$.decisionDigest') = ?
+                AND policy.state IN ('active', 'superseded')) RETURNING job_key`)
+          .bind(terminalEvidence, this.key, digest, row.intake_digest, row.evidence, this.key, digest,
+            this.routeOptions.route.decisionDigest, this.routeOptions.route.decisionDigest).first<string>('job_key');
+        if (result !== this.key) throw new Error('Pinned route changed before editorial handoff');
+      } else {
+        await this.db.prepare(`UPDATE local_article_journeys SET state = 'awaiting_editor', evidence = ?
+          WHERE job_key = ? AND state = 'ready'`)
+          .bind(JSON.stringify({ postId: job.wp_post_id }), this.key).run();
+      }
     }
     return job;
   }
@@ -349,6 +432,7 @@ export class LocalArticleJourney {
   }
 
   async schedule(session: string, postId: number, at: string, now: number) {
+    if (this.routeOptions) throw new Error('Route-aware packages end at verified draft handoff');
     const { job, postId: expected } = await this.archivedDraft();
     const actor = postId === expected ? await this.wordpress.authorize(session, this.client.company_slug, postId) : null;
     if (!actor) throw new Error('Editor is not authorized for this post');
@@ -365,6 +449,7 @@ export class LocalArticleJourney {
   }
 
   async reconcilePublication() {
+    if (this.routeOptions) throw new Error('Route-aware packages end at verified draft handoff');
     const row = await this.row();
     if (row.state !== 'schedule_requested' && row.state !== 'scheduled')
       throw new Error('No authorized schedule to reconcile');

@@ -106,7 +106,7 @@ export async function verifyIntake(
   }
 }
 
-function bindingIdentity(binding: IntakeBinding): string {
+export function bindingIdentity(binding: IntakeBinding): string {
   const originals = [...binding.originals].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   return canonicalJson({ ...binding, originals });
 }

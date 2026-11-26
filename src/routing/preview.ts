@@ -1,11 +1,11 @@
 import { canonicalJson, sha256 } from './canonical';
 import { categoryRegistry, type Category } from './category-registry';
-import { isCurrentIntake, verifyIntake, type IntakeDependencies, type PreviewRequest } from './intake';
+import { bindingIdentity, isCurrentIntake, verifyIntake, type IntakeDependencies, type PreviewRequest } from './intake';
 import type { RoutingPolicies } from './lifecycle';
 import { resolveFixedSponsor } from './fixed-sponsor';
 import { isKey, sameSite, type RoutingSite } from './policy';
 
-interface RouteDecision extends PreviewRequest {
+export interface RouteDecision extends PreviewRequest {
   profile: 'sponsored';
   admissionMode: 'route-aware-v2';
   campaignId?: string;
@@ -20,7 +20,7 @@ type HoldCode = 'unknown_company' | 'unauthorized_intake' | 'missing_active_poli
   'ambiguous_rules' | 'invalid_campaign_evidence' | 'invalid_taxonomy' | 'taxonomy_drift' | 'invalid_policy_authority';
 
 export type RoutePreview =
-  | { kind: 'resolved'; decision: RouteDecision; categoryIds: [number]; decisionId: string; decisionDigest: string }
+  | { kind: 'resolved'; decision: RouteDecision; categoryIds: [number]; decisionId: string; decisionDigest: string; activeFence: string; intakeAuthorityDigest: string }
   | { kind: 'hold'; stage: 'route_preview'; company?: string; job?: string; code: HoldCode };
 
 /** Read-only decision preview. No job checkpoint, pin, or provider mutation is created. */
@@ -62,11 +62,12 @@ export async function previewRoute(
     };
     const decisionDigest = await sha256(canonicalJson(decision));
     const decisionId = await sha256(canonicalJson([binding.company, binding.job, decisionDigest]));
+    const intakeAuthorityDigest = await sha256(bindingIdentity(binding));
     await policies.assertActiveAuthority(version);
     if (!(await isCurrentIntake(binding, intake))) return hold('unauthorized_intake');
     // The final local fence keeps a replaced or revoked policy out of this advisory result.
     if (await policies.matchesActivePointer(version)) {
-      return { kind: 'resolved', categoryIds: [child.termId], decision, decisionId, decisionDigest };
+      return { kind: 'resolved', categoryIds: [child.termId], decision, decisionId, decisionDigest, activeFence: version.fence, intakeAuthorityDigest };
     }
   } catch {
     // Withhold the decision when active policy evidence or readback cannot be verified.

@@ -5,6 +5,7 @@ import { preparedArticleKey } from './article-pipeline';
 import { canonicalEditorialRevision, type Submission } from './editorial-preparation';
 import type { Binding, TransformInputs } from './editorial-transform';
 import { LocalArticleJourney, type LocalPackageStore, type ReviewDecision } from './local-article-journey';
+import { selectPackageMode, type PackageRoute, type RoutePackages, type RoutePreparation } from './routing/route-package';
 import type { Env } from './index';
 
 const hash = (input: string | Uint8Array) => createHash('sha256').update(input).digest('hex');
@@ -17,6 +18,7 @@ interface Original extends OriginalMetadata { sha256: string }
 
 export interface ReadySetup {
   decision: string;
+  admissionMode?: 'legacy-v1' | 'route-aware-v2';
   sourceSha: string;
   operator: string;
   databaseId: string;
@@ -76,12 +78,14 @@ export interface ProducerDependencies {
   storage: PreparationStorage;
   /** A durable scoped lock and journal. No expiry takeover while an earlier owner can still write. */
   exclusive<T>(key: string, work: (session: ProducerSession) => Promise<T>): Promise<T>;
+  routing?: RoutePackages;
 }
 
 class BoundPreparationStore implements LocalPackageStore {
   constructor(private readonly setup: ReadySetup, private readonly storage: PreparationStorage,
     private readonly session: ProducerSession,
-    private readonly approvedCheckpoint: () => Promise<ProducerCheckpoint>) {}
+    private readonly approvedCheckpoint: () => Promise<ProducerCheckpoint>,
+    private readonly routeRun?: RoutePreparation) {}
 
   private async folder(expected: FolderIdentity) {
     const current = await this.storage.folder(this.setup, expected.id);
@@ -140,8 +144,17 @@ class BoundPreparationStore implements LocalPackageStore {
     };
     if (await matches()) return;
     await this.session.assertOwner();
+    const assertMutationOwner = async () => {
+      await this.session.assertOwner();
+      if (this.routeRun) {
+        if (name === 'manifest.json' || name === 'READY')
+          await this.routeRun.verify('release', await this.approvedCheckpoint());
+        else await this.routeRun.verify('stage');
+      }
+    };
+    if (this.routeRun) await assertMutationOwner();
     try {
-      await this.storage.createReadyFile(this.setup, name, bytes, () => this.session.assertOwner());
+      await this.storage.createReadyFile(this.setup, name, bytes, assertMutationOwner);
     } catch (error) {
       if (error instanceof DefinitiveReadyCreateError) throw error;
       await this.folder(this.setup.ready);
@@ -209,9 +222,10 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         !/^[a-f0-9]{64}$/.test(file.sha256)))
     throw new Error('Invalid approved RAW inventory');
   await deps.verifySetup(structuredClone(setup));
+  const packageMode = await selectPackageMode(setup, deps.routing);
   const setupDigest = jsonDigest(setup);
 
-  return deps.exclusive(key, async session => {
+  const run = async (session: ProducerSession, routeRun?: RoutePreparation) => {
     const readRow = () => deps.db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?').bind(key)
       .first<{ job_key: string; intake_digest: string; state: string; manifest: string; manifest_digest: string; evidence: string }>();
     const verifyRow = (row: Awaited<ReturnType<typeof readRow>>, checkpoint: ProducerCheckpoint | null) => {
@@ -229,7 +243,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       if (!checkpoint) throw new Error('Missing producer evidence');
       return checkpoint;
     };
-    const store = new BoundPreparationStore(setup, deps.storage, session, approvedCheckpoint);
+    const store = new BoundPreparationStore(setup, deps.storage, session, approvedCheckpoint, routeRun);
     const [article, ...media] = await store.snapshot();
     const source = { companyId: setup.company, jobId: setup.job, article, media,
       featured: setup.featured, plannedPublishAt: setup.plannedPublishAt };
@@ -248,7 +262,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
     // The journey needs only D1 during prepare. Every import callback is disabled.
     const journey = new LocalArticleJourney({ watcher_state: deps.db } as Env, {
       company_slug: setup.company, company_name: setup.company, wp_site_url: destination.wpOrigin,
-      novamira_mcp_url: destination.wpEndpoint, default_category_id: destination.category,
+      novamira_mcp_url: destination.wpEndpoint, default_category_id: routeRun?.route.decision.child.termId ?? destination.category,
       wp_auth_header: '', style_notes: null,
     }, setup.job, store, {
       graphToken: unavailable, extract: unavailable, format: unavailable, createDraft: unavailable,
@@ -256,7 +270,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
     }, {
       findDraft: unavailable, verifyDraft: unavailable, authorize: unavailable, schedule: unavailable,
       observe: unavailable, verifyPublished: unavailable,
-    }, setup.inputs);
+    }, setup.inputs, routeRun && { route: routeRun.route, prepare: routeRun });
 
     // The immutable producer checkpoint precedes the D1 READY commit. If that
     // commit failed, recover only the still-empty D1 fields from the exact
@@ -296,7 +310,13 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       }
       await store.snapshot();
       await session.assertOwner();
-      await journey.recoverTrustedReady(recorded);
+      if (routeRun) {
+        const checkpoint = { intakeDigest: recorded.intakeDigest, manifest: recorded.manifest, decision: recorded.decision };
+        await routeRun.verify('pin', checkpoint);
+        await routeRun.commit(checkpoint);
+      } else {
+        await journey.recoverTrustedReady(recorded);
+      }
       existing = await readRow();
       verifyRow(existing, recorded);
     }
@@ -343,5 +363,10 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       databaseId: setup.databaseId, rowDigest: jsonDigest(row), manifestDigest: row.manifest_digest,
       originals: setup.originals, readyFolderId: ready.id,
     };
+  };
+  return deps.exclusive(key, async session => {
+    if (packageMode === 'legacy-v1') return run(session);
+    if (!deps.routing) throw new Error('Route-aware setup requires routing services');
+    return deps.routing.withPreparation(setup, () => session.assertOwner(), routeRun => run(session, routeRun));
   });
 }
