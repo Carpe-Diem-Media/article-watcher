@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { preparedArticleKey } from '../src/article-pipeline';
 import { canonicalJson } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
+import type { ReadySetup } from '../src/trusted-ready';
 import type { RoutedGraphNamespace } from '../src/staging-preflight';
 import { createRoutedStagingAuthority, routedStagingReceiptDigest as digest, type RoutedTrust } from '../src/routed-staging-authority';
 import { createRoutedStagingPreflight, type RoutedQualificationJob, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
@@ -23,23 +24,22 @@ const roles: Record<string, keyof RoutedTrust> = {
 };
 const pairs = new Map(Object.values(roles).map(role => [role, generateKeyPairSync('ed25519')]));
 const keys = Object.fromEntries([...pairs].map(([role, pair]) => [role, pair.publicKey])) as RoutedTrust;
-function receipt(kind: string, subject: unknown, role = roles[kind], expiresAt = time + 30_000) {
-  const payload = canonicalJson({ kind: `article-watcher-routed-${kind}-v1`, sourceSha: fixtures[0].setup.sourceSha,
+function receipt(kind: string, subject: unknown, role = roles[kind], expiresAt = time + 30_000, version = 2) {
+  const payload = canonicalJson({ kind: `article-watcher-routed-${kind}-v${version}`, sourceSha: fixtures[0].setup.sourceSha,
     databaseId: fixtures[0].setup.databaseId, issuedAt: time - 10, expiresAt, subject });
   return { payload, signature: sign(null, Buffer.from(payload), pairs.get(role)!.privateKey).toString('base64') };
 }
 
-function binding(job: Pick<RoutedQualificationJob, 'setup' | 'route'>) {
+function binding(job: Pick<RoutedQualificationJob, 'setup' | 'route' | 'namespace'>) {
   return { key: preparedArticleKey(job.setup.company, job.setup.job), setupDigest: digest(job.setup), routeDigest: digest(job.route),
-    profile: 'sponsored', mode: 'route-aware-v2' };
+    profile: 'sponsored', mode: 'route-aware-v2', namespaceDigest: digest(job.namespace) };
 }
 
-const namespace: RoutedGraphNamespace = {
-  rootId: 'fixture-routed-root',
-  lanes: { '00-raw-unedited': 'fixture-company-root', '01-ready-for-wp': 'fixture-ready-root',
-    '02-drafts-created': 'fixture-archive-root' },
-  downloadOrigins: ['https://approved-transfer.test'],
-};
+function graphNamespace(setup: ReadySetup): RoutedGraphNamespace {
+  return { layout: 'company-first-v1', rootId: 'fixture-routed-root', companyId: 'fixture-company-folder-' + setup.company,
+    lanes: { '00-raw-unedited': setup.raw.parent, '01-ready-for-wp': setup.ready.parent, '02-drafts-created': setup.destination.archiveParent },
+    downloadOrigins: ['https://approved-transfer.test'] };
+}
 
 type GraphFault = { path: string; change(value: unknown): unknown };
 let fault: GraphFault | undefined;
@@ -49,8 +49,8 @@ function graphTransport(fixture: Fixture) {
   const { setup, provider } = fixture;
   const d = setup.destination;
   const drive = '/v1.0/drives/' + d.drive;
+  const namespace = graphNamespace(setup);
   const lanes = Object.entries(namespace.lanes);
-  const parents = [setup.raw.parent, setup.ready.parent, d.archiveParent];
   const root = { id: namespace.rootId, name: 'promosie-artikels', eTag: 'root-etag', folder: {},
     parentReference: { driveId: d.drive } };
   const folder = (id: string, name: string, parent: string, eTag = 'fixture-folder-etag') =>
@@ -64,8 +64,8 @@ function graphTransport(fixture: Fixture) {
     if (path === '/v1.0/sites/' + d.site + '/drive') return respond({ id: d.drive });
     if (path === drive + '/root:/automated-workflow/promosie-artikels' || path === drive + '/items/' + root.id) return respond(root);
     const id = path.slice((drive + '/items/').length).split('/')[0];
-    const laneFolders = lanes.map(([name, lane]) => folder(lane, name, root.id));
-    const companyFolders = parents.map((parent, i) => folder(parent, setup.company, lanes[i][1]));
+    const laneFolders = lanes.map(([name, lane]) => folder(lane, name, namespace.companyId));
+    const companyFolders = fixtures.map(({ setup: peer }) => folder(graphNamespace(peer).companyId, peer.company, root.id));
     const jobFolders = await Promise.all([setup.raw.id, setup.ready.id].map(async key => {
       const current = await provider.folder(key);
       return folder(current.id, current.name, current.parent, current.etag);
@@ -117,7 +117,8 @@ beforeAll(async () => {
     const preview = await previewRoute({ company: setup.company, job: setup.job, sourceRevision: setup.editorialRevision }, policies, intake);
     if (preview.kind !== 'resolved') throw new Error(preview.code);
     const { kind: _kind, categoryIds: _ids, ...route } = preview;
-    const subject = binding({ setup, route });
+    const namespace = graphNamespace(setup);
+    const subject = binding({ setup, route, namespace });
     const { site, policy } = route.decision;
     const observation = { provider: 'fixture-provider', permissions: 'fixture-permissions',
       isolation: 'fixture-isolation', scannerExclusion: 'fixture-scanner' };
@@ -162,6 +163,12 @@ it.each([
     const payload = job.receipts.setup.payload.replace('{', '{"kind":"ambiguous",');
     job.receipts.setup = { payload, signature: sign(null, Buffer.from(payload), pairs.get('owner')!.privateKey).toString('base64') };
   }],
+  ['old stage-first receipt version', (job: RoutedQualificationJob) => {
+    job.receipts.setup = receipt('setup', binding(job), 'owner', time + 30_000, 1);
+  }],
+  ['cross-company swapped stage', (job: RoutedQualificationJob) => {
+    job.namespace.lanes['01-ready-for-wp'] = qualification.jobs[0].namespace.lanes['01-ready-for-wp'];
+  }],
   ['unknown receipt', (job: RoutedQualificationJob) => { job.receipts.setup = receipt('setup-v9', binding(job), 'owner'); }],
   ['wrong key', (job: RoutedQualificationJob) => { job.receipts.setup = receipt('setup', binding(job), 'editor'); }],
   ['expired receipt', (job: RoutedQualificationJob) => { job.receipts.setup = receipt('setup', binding(job), 'owner', time - 1); }],
@@ -190,7 +197,7 @@ it('blocks withdrawn and stale observation authority', async () => {
 });
 
 it('blocks initial qualification on hierarchy, aliases, pagination and occupied READY', async () => {
-  const { setup } = qualification.jobs[1];
+  const { setup, namespace } = qualification.jobs[1];
   const itemPath = '/v1.0/drives/' + setup.destination.drive + '/items/';
   const alias = (name: string, parent: string, id = 'foreign-child') => ({
     id, name, folder: {}, eTag: 'other-revision', parentReference: { id: parent, driveId: setup.destination.drive },
@@ -204,11 +211,13 @@ it('blocks initial qualification on hierarchy, aliases, pagination and occupied 
       change: value => ({ ...(value as object), id: 'unapproved-root' }) },
     { path: itemPath + namespace.lanes['00-raw-unedited'],
       change: value => ({ ...(value as object), name: 'unapproved-lane' }) },
-    append(namespace.lanes['01-ready-for-wp'], setup.company),
+    append(namespace.rootId, setup.company),
+    append(namespace.rootId, setup.company.toUpperCase()),
+    append(namespace.companyId, '01-READY-FOR-WP'),
     append(setup.raw.parent, setup.job),
     append(setup.destination.archiveParent, 'different-name', setup.ready.id),
     { path: itemPath + setup.ready.parent, change: value => ({ ...(value as object),
-      parentReference: { id: 'unapproved-lane', driveId: setup.destination.drive } }) },
+      parentReference: { id: qualification.jobs[0].namespace.companyId, driveId: setup.destination.drive } }) },
     { path: itemPath + setup.ready.id, change: value => ({ ...(value as object),
       parentReference: { id: setup.ready.parent, driveId: 'foreign-drive' } }) },
     { path: itemPath + setup.raw.parent + '/children', change: value => ({
@@ -218,12 +227,31 @@ it('blocks initial qualification on hierarchy, aliases, pagination and occupied 
     { path: itemPath + setup.ready.parent + '/children', change: value => ({ ...(value as object),
       '@odata.nextLink': 'https://graph.microsoft.com/v1.0/drives/foreign/items/another/children' }) },
   ];
+  checks.push({ path: itemPath + namespace.companyId, change: value => ({ ...(value as object),
+    parentReference: { id: 'other-root', driveId: setup.destination.drive } }) });
+  checks.push({ path: itemPath + namespace.rootId + '/children', change: () => ({
+    value: [alias('00-raw-unedited', namespace.rootId, setup.raw.parent)],
+  }) });
   for (const bad of checks) {
     fault = bad;
     try { expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'BLOCKED' }); }
     finally { fault = undefined; }
   }
   expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'PASS' });
+});
+
+it('blocks owner and reviewer namespace evidence that disagrees with independent company intake', async () => {
+  const input = structuredClone(qualification);
+  const job = input.jobs[1];
+  job.namespace.companyId = 'signed-but-different-company';
+  job.receipts.setup = receipt('setup', binding(job));
+  job.observationReceipt = receipt('observation', { ...binding(job), namespace: job.namespace, observation: job.observation });
+  input.approval = receipt('qualification', input.jobs.map(item => ({
+    ...binding(item), observationDigest: hash(item.observationReceipt.payload),
+  })));
+  const { preflight, graph } = compose();
+  expect(await preflight.qualify(input)).toMatchObject({ status: 'BLOCKED' });
+  expect(graph.mock.calls.some(([candidate]) => candidate.setup.company === job.setup.company)).toBe(false);
 });
 
 it('blocks an out-of-scope signed transfer without forwarding Graph credentials', async () => {

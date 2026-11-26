@@ -13,11 +13,10 @@ import {
 import type { SignedReceipt } from './trusted-ready-provider';
 import type { ProducerCheckpoint } from './trusted-ready';
 import { verifyRoutedGraph, verifyRoutedReadyPackage, readStagingReadyRow,
-  type RoutedGraphNamespace, type RoutedReadyInventory } from './staging-preflight';
+  type RoutedReadyInventory } from './staging-preflight';
 
 const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 export interface RoutedQualificationJob extends RoutedAdmission {
-  namespace: RoutedGraphNamespace;
   observation: {
     provider: string;
     permissions: string;
@@ -53,27 +52,26 @@ function validatePair(jobs: RoutedQualification['jobs']) {
   requireRouted(jobs.length === 2 && jobs[0].setup.company !== jobs[1].setup.company &&
     jobs[0].setup.destination.category !== jobs[1].setup.destination.category, 'ROUTED_DISTINCT_JOBS_REQUIRED');
   const ids = new Set<string>();
-  const namespaces = new Map<string, RoutedGraphNamespace>();
+  const roots = new Map<string, string>();
   const infrastructure = new Set<string>();
   for (const { setup, namespace } of jobs) {
     const { tenant, drive, archiveParent, site, team, channel, mode } = setup.destination;
     requireRouted([tenant, drive, site, team, channel, setup.operator, setup.editor, setup.decision].every(
       value => typeof value === 'string' && value.trim()) && mode === 'workflows-webhook', 'ROUTED_DESTINATION_INVALID');
     const scope = JSON.stringify([tenant, drive]);
-    const prior = namespaces.get(scope);
+    const prior = roots.get(scope);
     const lanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
     requireRouted(Object.keys(namespace.lanes).length === lanes.length && Array.isArray(namespace.downloadOrigins) &&
       namespace.downloadOrigins.every(origin => typeof origin === 'string' && origin.startsWith('https://') &&
         new URL(origin).origin === origin) && new Set(namespace.downloadOrigins).size === namespace.downloadOrigins.length,
     'ROUTED_NAMESPACE_INVALID');
-    const approvedIds = [namespace.rootId, ...lanes.map(lane => namespace.lanes[lane])];
-    requireRouted(approvedIds.every(id => typeof id === 'string' && id.trim()) &&
-      new Set(approvedIds).size === approvedIds.length &&
-      (!prior || prior.rootId === namespace.rootId && isDeepStrictEqual(prior.lanes, namespace.lanes)),
-    'ROUTED_NAMESPACE_INVALID');
-    namespaces.set(scope, namespace);
-    for (const id of approvedIds) infrastructure.add(JSON.stringify([tenant, drive, id]));
-    for (const id of [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
+    requireRouted(namespace.layout === 'company-first-v1' && typeof namespace.rootId === 'string' &&
+      namespace.rootId.trim() && (!prior || prior === namespace.rootId) &&
+      namespace.lanes[lanes[0]] === setup.raw.parent && namespace.lanes[lanes[1]] === setup.ready.parent &&
+      namespace.lanes[lanes[2]] === archiveParent, 'ROUTED_NAMESPACE_INVALID');
+    roots.set(scope, namespace.rootId);
+    infrastructure.add(JSON.stringify([tenant, drive, namespace.rootId]));
+    for (const id of [namespace.companyId, setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
       ...setup.originals.map(file => file.id)]) {
       const scope = JSON.stringify([tenant, drive, id]);
       requireRouted(typeof id === 'string' && id.trim() && !ids.has(scope), 'ROUTED_GRAPH_IDENTITY_COLLISION');
@@ -127,7 +125,7 @@ export function createRoutedStagingPreflight(host: {
   async function inspect(input: RoutedQualification) {
     const { jobs, approval } = await common(input);
     const reads = await Promise.allSettled(jobs.map(async ({ job }) => {
-      await routing(job).qualify(job.setup, job.route);
+      await routing(job).qualify(job.setup, job.route, job.namespace);
       await verifyRoutedGraph(job.setup, job.namespace, null, graph(structuredClone(job)));
     }));
     requireRouted(reads.every(read => read.status === 'fulfilled'), 'ROUTED_NAMESPACE_QUALIFICATION_BLOCKED');
@@ -188,14 +186,14 @@ export function createRoutedStagingPreflight(host: {
     const ready = await authority.authenticate('ready', input.approval, subject);
     // Include prepared identities in the independent common attestation. On singleton recheck
     // the other folder may have moved. Its recorded inventory is authenticated by the receipt.
-    const ids = jobs.flatMap(({ admitted }, i) => {
+    const ids = jobs.flatMap(({ job, admitted }, i) => {
       const { setup } = admitted;
       const { tenant, drive, archiveParent } = setup.destination;
-      return [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
+      return [job.namespace.companyId, setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
         ...setup.originals.map(({ id }) => id), ...inventories[i].artifacts.map(file => file.id)].map(id => JSON.stringify([tenant, drive, id]));
     });
-    const infrastructure = new Set(jobs.flatMap(({ job }) => [job.namespace.rootId, ...Object.values(job.namespace.lanes)]
-      .map(id => JSON.stringify([job.setup.destination.tenant, job.setup.destination.drive, id]))));
+    const infrastructure = new Set(jobs.map(({ job }) =>
+      JSON.stringify([job.setup.destination.tenant, job.setup.destination.drive, job.namespace.rootId])));
     requireRouted(new Set(ids).size === ids.length && ids.every(id => !infrastructure.has(id)), 'ROUTED_READY_IDENTITY_COLLISION');
     const selected = jobs.filter(({ admitted }) => selectedKey === undefined || admitted.key === selectedKey);
     requireRouted(selected.length > 0, 'ROUTED_SINGLETON_NOT_QUALIFIED');
@@ -217,7 +215,7 @@ export function createRoutedStagingPreflight(host: {
       });
       requireRouted(sameSite(observed.site, route.decision.site) && observed.complete && observed.matches.length === 0,
         'ROUTED_EXISTING_OR_UNCERTAIN_DRAFT');
-      await routing(job).qualify(setup, route, checkpoint);
+      await routing(job).qualify(setup, route, job.namespace, checkpoint);
       requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, key), row) &&
         isDeepStrictEqual(await journal(key), checkpoint), 'ROUTED_READY_CHECKPOINT_CHANGED');
     }));

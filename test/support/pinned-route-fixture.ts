@@ -96,10 +96,12 @@ export async function createPinnedRouteFixture(options?: {
   const featured = { sourceId: image.id };
   const submission = { companyId: company, jobId: job, article, media: [image], featured };
   const sourceRevision = canonicalEditorialRevision(submission);
+  const companyId = 'fixture-company-folder-' + company;
   const location = {
     tenant, site: spSite, drive,
-    companyLane: { id: raw.parent, parent: 'fixture-company-root' },
-    raw, ready, archive: { id: archiveParent, parent: 'fixture-archive-root' },
+    companyLane: options ? { id: companyId, parent: 'fixture-routed-root' } :
+      { id: raw.parent, parent: 'fixture-company-root' },
+    raw, ready, archive: { id: archiveParent, parent: options ? companyId : 'fixture-archive-root' },
   };
   const intakeBinding = {
     company, job, sourceRevision, reference: 'fixture-intake-approval', authorityRevision: 'fixture-intake-v1',

@@ -6,6 +6,10 @@ This note records how that roadmap relates to Plane VAW-27 and VAW-28 and to the
 
 Keep each blueprint version as a separate source artifact. This v0.3.0 copy is the owner-supplied file. Earlier v0.1.0 and v0.2.0 decisions remain in the VAW-27 Plane history. The standalone v0.2.0 architecture document was not available during the VAW-28A review, so this note does not claim to reproduce it.
 
+## VAW-27 SharePoint lane amendment (26 November 2026)
+
+For new routed sponsored packages, the owner approved a company-first physical namespace under `automated-workflow/promosie-artikels`. Each company folder contains `00-raw-unedited`, `01-ready-for-wp`, and `02-drafts-created`. The [VAW-39 read-only amendment](VAW-39-routed-singleton-read-only-v0.1.0.md#company-first-namespace-amendment-v020) specifies identity checks and versioned evidence. The approval covers this layout decision only. Historical pilot records, existing folders and the rest of the VAW-27 proposal retain their separate authority.
+
 ## Authority and completed scope
 
 - **VAW-27** records read-only architecture findings and proposed multi-company package and review lanes. Its v0.2.0 comments clarify the RAW → READY → DRAFT → REVIEW/SCHEDULE direction and the late-date exception policy. The issue says its proposals do not authorize live changes.

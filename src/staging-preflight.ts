@@ -243,7 +243,10 @@ class GraphRead {
   }
 }
 
-export type RoutedGraphNamespace = { rootId: string; lanes: Record<Lane, string>; downloadOrigins: string[] };
+export type RoutedGraphNamespace = {
+  layout: 'company-first-v1'; rootId: string; companyId: string;
+  lanes: Record<Lane, string>; downloadOrigins: string[];
+};
 type RoutedFolderRevision = { id: string; parent: string; name: string; etag: string };
 export type RoutedReadyInventory = {
   rawFolder: RoutedFolderRevision;
@@ -258,7 +261,8 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
   const d = destination;
   const origins = [...namespace.downloadOrigins];
   check(setup.admissionMode === 'route-aware-v2' && transport.tenant === d.tenant &&
-    namespace.rootId && lanes.every(lane => typeof namespace.lanes[lane] === 'string' && namespace.lanes[lane].length > 0) &&
+    namespace.layout === 'company-first-v1' && namespace.rootId && namespace.companyId &&
+    lanes.every(lane => typeof namespace.lanes[lane] === 'string' && namespace.lanes[lane].length > 0) &&
     origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin), 'ROUTED_GRAPH_BINDING_INVALID');
   const bindsFolder = (observed: RoutedFolderRevision, expected: typeof ready) =>
     observed.id === expected.id && observed.parent === expected.parent && observed.name === job &&
@@ -299,13 +303,14 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
     check(root.id === namespace.rootId && root.name === 'promosie-artikels' && root.eTag &&
       root.folder && !root.file && root.parentReference?.driveId === d.drive, 'GRAPH_ROOT_MISMATCH');
     const rootChildren = await children(root.id);
+    const companyFolder = await uniqueFolder(rootChildren, namespace.companyId, company, root.id);
+    const companyStages = await children(companyFolder.id);
     const jobFolders: Item[] = [];
     for (const [index, lane] of lanes.entries()) {
-      const laneId = namespace.lanes[lane];
-      await uniqueFolder(rootChildren, laneId, lane, root.id);
-      const companyId = parents[index];
-      await uniqueFolder(await children(laneId), companyId, company, laneId);
-      const siblings = await children(companyId);
+      const stageId = namespace.lanes[lane];
+      const stage = await uniqueFolder(companyStages, stageId, lane, companyFolder.id);
+      check(stageId === parents[index], 'GRAPH_COMPANY_PARENT_MISMATCH');
+      const siblings = await children(stage.id);
       const expected = jobs[index];
       if (expected) jobFolders.push(await uniqueFolder(siblings, expected.id, job, expected.parent));
       else check(siblings.every(item => item.id !== ready.id && item.id !== raw.id && item.name.toLowerCase() !== job.toLowerCase()),

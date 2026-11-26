@@ -7,13 +7,15 @@ const json = (value: unknown) => Response.json(value);
 
 function fixture(change?: (items: Map<string, any>, children: Map<string, any[]>) => void) {
   const job = 'e2e-routed-test';
-  const ids = { rawCompany: 'co-raw', readyCompany: 'co-ready', archiveCompany: 'co-archive', raw: 'raw-job', ready: 'ready-job' };
+  const ids = { company: 'company-id', rawCompany: 'co-raw', readyCompany: 'co-ready', archiveCompany: 'co-archive', raw: 'raw-job', ready: 'ready-job' };
   const setup = {
     admissionMode: 'route-aware-v2', company: 'Example Co', job,
     raw: { id: ids.raw, parent: ids.rawCompany }, ready: { id: ids.ready, parent: ids.readyCompany }, originals: [],
     destination: { tenant: 'tenant', site: 'site', drive: 'drive', archiveParent: ids.archiveCompany },
   } as unknown as ReadySetup;
-  const namespace: RoutedGraphNamespace = { rootId: sharePoint.root, lanes: { ...sharePoint.lanes }, downloadOrigins: ['https://files.example'] };
+  const namespace: RoutedGraphNamespace = { layout: 'company-first-v1', rootId: sharePoint.root, companyId: ids.company,
+    lanes: { '00-raw-unedited': ids.rawCompany, '01-ready-for-wp': ids.readyCompany, '02-drafts-created': ids.archiveCompany },
+    downloadOrigins: ['https://files.example'] };
   const items = new Map<string, any>();
   const children = new Map<string, any[]>();
   const folder = (id: string, name: string, parent: string) => {
@@ -22,14 +24,11 @@ function fixture(change?: (items: Map<string, any>, children: Map<string, any[]>
   };
   items.set(sharePoint.root, { id: sharePoint.root, name: 'promosie-artikels', eTag: 'root-r1', folder: {}, parentReference: { driveId: 'drive' } });
   children.set(sharePoint.root, []);
-  for (const [lane, laneId] of Object.entries(sharePoint.lanes)) {
-    folder(laneId, lane, sharePoint.root);
-    children.get(sharePoint.root)!.push(items.get(laneId));
-  }
-  for (const [lane, companyId] of [[sharePoint.lanes['00-raw-unedited'], ids.rawCompany],
-    [sharePoint.lanes['01-ready-for-wp'], ids.readyCompany], [sharePoint.lanes['02-drafts-created'], ids.archiveCompany]]) {
-    folder(companyId, 'Example Co', lane);
-    children.get(lane)!.push(items.get(companyId));
+  folder(ids.company, 'Example Co', sharePoint.root);
+  children.get(sharePoint.root)!.push(items.get(ids.company));
+  for (const [lane, stageId] of Object.entries(namespace.lanes)) {
+    folder(stageId, lane, ids.company);
+    children.get(ids.company)!.push(items.get(stageId));
   }
   folder(ids.raw, job, ids.rawCompany);
   folder(ids.ready, job, ids.readyCompany);
@@ -65,11 +64,17 @@ it.each(['wrong-parent', 'foreign-parent'])('rejects a folder with a %s binding'
   await expect(verifyRoutedGraph(f.setup, f.namespace, null, f.transport)).rejects.toThrow('GRAPH_FOLDER_IDENTITY_MISMATCH');
 });
 
-it('rejects a case alias sibling for a company folder', async () => {
-  const f = fixture((_items, children) => children.get(sharePoint.lanes['00-raw-unedited'])!.push({
-    id: 'alias', name: 'example co', folder: {}, parentReference: { id: sharePoint.lanes['00-raw-unedited'], driveId: 'drive' },
+it('rejects a case alias sibling for a stage folder', async () => {
+  const f = fixture((_items, children) => children.get('company-id')!.push({
+    id: 'alias', name: '00-RAW-UNEDITED', folder: {}, parentReference: { id: 'company-id', driveId: 'drive' },
   }));
   await expect(verifyRoutedGraph(f.setup, f.namespace, null, f.transport)).rejects.toThrow('GRAPH_FOLDER_MISSING_OR_COLLISION');
+});
+
+it('rejects the previous lane-first layout', async () => {
+  const f = fixture();
+  const oldLayout = { ...f.namespace, layout: 'lane-first-v1' } as unknown as RoutedGraphNamespace;
+  await expect(verifyRoutedGraph(f.setup, oldLayout, null, f.transport)).rejects.toThrow('ROUTED_GRAPH_BINDING_INVALID');
 });
 
 it('rejects pagination that escapes the requested collection', async () => {

@@ -5,6 +5,7 @@ import { canonicalJson } from './routing/canonical';
 import { isDigest, isKey } from './routing/policy';
 import { preparedArticleKey } from './article-pipeline';
 import type { PackageRoute, RoutePackageAuthority } from './routing/route-package';
+import type { RoutedGraphNamespace } from './staging-preflight';
 import type { ReadySetup } from './trusted-ready';
 import type { SignedReceipt } from './trusted-ready-provider';
 
@@ -20,6 +21,7 @@ type Purpose = keyof typeof roles;
 export type RoutedTrust = Readonly<Record<(typeof roles)[Purpose], KeyObject>>;
 export type RoutedAdmission = {
   setup: ReadySetup;
+  namespace: RoutedGraphNamespace;
   route: PackageRoute;
   receipts: {
     setup: SignedReceipt;
@@ -62,7 +64,7 @@ export function createRoutedStagingAuthority(host: {
     const payload = JSON.parse(receipt.payload);
     const { issuedAt, expiresAt } = payload;
     const expected = canonicalJson({
-      kind: 'article-watcher-routed-' + purpose + '-v1', sourceSha, databaseId, issuedAt, expiresAt, subject,
+      kind: 'article-watcher-routed-' + purpose + '-v2', sourceSha, databaseId, issuedAt, expiresAt, subject,
     });
     requireRouted(receipt.payload === expected, 'ROUTED_RECEIPT_BINDING_INVALID');
     const digest = hash(receipt.payload);
@@ -76,13 +78,16 @@ export function createRoutedStagingAuthority(host: {
 
   async function admit(input: RoutedAdmission) {
     const job = structuredClone(input);
-    const { setup, route, receipts } = job;
+    const { setup, route, namespace, receipts } = job;
     const { decision } = route;
     const { site, policy, child } = decision;
     const d = setup.destination;
     const origin = new URL(d.wpOrigin);
     const key = preparedArticleKey(setup.company, setup.job);
-    requireRouted(setup.admissionMode === 'route-aware-v2' && decision.admissionMode === 'route-aware-v2' &&
+    requireRouted(namespace.layout === 'company-first-v1' && typeof namespace.rootId === 'string' && namespace.rootId.trim() &&
+      typeof namespace.companyId === 'string' && namespace.companyId.trim() &&
+      namespace.lanes['00-raw-unedited'] === setup.raw.parent && namespace.lanes['01-ready-for-wp'] === setup.ready.parent &&
+      namespace.lanes['02-drafts-created'] === d.archiveParent && setup.admissionMode === 'route-aware-v2' && decision.admissionMode === 'route-aware-v2' &&
       decision.profile === 'sponsored' && setup.sourceSha === sourceSha && setup.databaseId === databaseId &&
       isKey(setup.company) && isKey(setup.job) && decision.company === setup.company && decision.job === setup.job &&
       isDigest(setup.editorialRevision) && decision.sourceRevision === setup.editorialRevision &&
@@ -98,7 +103,7 @@ export function createRoutedStagingAuthority(host: {
       setup.originals.every(file => file.parent === setup.raw.id && file.etag && isDigest(file.sha256)),
     'ROUTED_SETUP_INVALID');
     const binding = { key, setupDigest: routedStagingReceiptDigest(setup), routeDigest: routedStagingReceiptDigest(route),
-      profile: 'sponsored', mode: 'route-aware-v2' };
+      namespaceDigest: routedStagingReceiptDigest(namespace), profile: 'sponsored', mode: 'route-aware-v2' };
     const policySubject = { site, policy, fence: route.activeFence };
     const approval = await authenticate('policyApproval', receipts.policyApproval, { site, policy });
     await Promise.all([

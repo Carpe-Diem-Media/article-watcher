@@ -170,10 +170,11 @@ export class RoutePackages {
       requireRoute(await this.policies.matchesRouteFence(binding.revision, binding.digest, activeFence, historical),
         'Route policy fence or eligibility changed');
     }
+    return location;
   }
 
   /** Check current intake, policy and taxonomy without acquiring a writer or releasing READY. */
-  async qualify(setup: ReadySetup, route: PackageRoute, checkpoint?: Checkpoint) {
+  async qualify(setup: ReadySetup, route: PackageRoute, namespace: { rootId: string; companyId: string }, checkpoint?: Checkpoint) {
     if (checkpoint) {
       const digest = await sha256(checkpoint.manifest);
       const row = await this.row(keyFor(setup));
@@ -181,7 +182,10 @@ export class RoutePackages {
         row.intake_digest === checkpoint.intakeDigest && row.evidence === readyEvidence(checkpoint, digest) &&
         isDeepStrictEqual(await this.readPinned(setup, digest), route), 'READY qualification pin mismatch');
     }
-    await this.verifyRoute(setup, route, 'qualification', !!checkpoint, checkpoint);
+    const location = await this.verifyRoute(setup, route, 'qualification', !!checkpoint, checkpoint);
+    requireRoute(location.companyLane.id === namespace.companyId &&
+      location.companyLane.parent === namespace.rootId && location.archive.parent === namespace.companyId,
+    'Route and setup company namespace differ');
   }
 
   async readPinned(setup: ReadySetup, digest: string): Promise<PackageRoute> {
