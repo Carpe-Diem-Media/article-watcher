@@ -27,6 +27,7 @@ const roles: Record<string, keyof RoutedTrust> = {
   observation: 'observer', providerObservation: 'observer', peerDisposition: 'reviewer', qualification: 'reviewer', editor: 'editor', producer: 'producer', ready: 'reviewer',
 };
 const pairs = new Map(Object.values(roles).map(role => [role, generateKeyPairSync('ed25519')]));
+const acceptanceKeys = generateKeyPairSync('ed25519');
 const keys = Object.fromEntries([...pairs].map(([role, pair]) => [role, pair.publicKey])) as RoutedTrust;
 function receipt(kind: string, subject: unknown, role = roles[kind], expiresAt = time + 30_000, version = 2, issuedAt = time - 10) {
   const payload = canonicalJson({ kind: `article-watcher-routed-${kind}-v${version}`, sourceSha: fixtures[0].setup.sourceSha,
@@ -125,9 +126,9 @@ async function withPassStore(run: (directory: string) => Promise<void>) {
   try { await run(directory); } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (proof: string) => Promise<void>) {
+function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (proof: string) => Promise<void>, beforeJournal?: (key: string) => Promise<void>) {
   const [first] = fixtures;
-  const authority = createRoutedStagingAuthority({ keys, sourceSha: first.setup.sourceSha, databaseId: first.setup.databaseId,
+  const authority = createRoutedStagingAuthority({ keys, acceptanceKey: acceptanceKeys.publicKey, sourceSha: first.setup.sourceSha, databaseId: first.setup.databaseId,
     now: () => now, isCurrent: async (_, proof) => {
       await beforeWithdrawalCheck?.(proof);
       return proof !== withdrawn;
@@ -142,12 +143,16 @@ function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (p
   const signPass = vi.fn(async (payload: string) =>
     sign(null, Buffer.from(payload), pairs.get('reviewer')!.privateKey).toString('base64'));
   const preflight = createRoutedStagingPreflight({ authority, db, graph,
-    durablePass: directory ? { directory, sign: signPass } : undefined,
+    durablePass: directory ? { directory, sign: signPass, acceptanceKey: acceptanceKeys.privateKey,
+      areCurrent: async refs => refs.every(ref => ref.digest !== withdrawn) } : undefined,
     wordpress: job => ({ inspectDraft: async () => ({ site: job.route.decision.site, complete: true,
       observedAt: new Date().toISOString(), readId: 'fixture-draft-read', readAuthority: 'fixture-draft-observation', matches: [],
     }) }),
     policies: job => find(job.setup.company).policies, intake: job => find(job.setup.company).intake,
-    journal: async key => fixtures.find(fixture => preparedArticleKey(fixture.setup.company, fixture.setup.job) === key)?.getCheckpoint() ?? null,
+    journal: async key => {
+      await beforeJournal?.(key);
+      return fixtures.find(fixture => preparedArticleKey(fixture.setup.company, fixture.setup.job) === key)?.getCheckpoint() ?? null;
+    },
   });
   return { authority, preflight, graph, signPass };
 }
@@ -419,11 +424,17 @@ it('records one exclusive initial PASS and reuses exact evidence after restart',
     expect((await readdir(directory)).sort()).toEqual([`${scope}.initialPass.json`, `${scope}.initialPass.json.accepted`]);
     const file = join(directory, `${scope}.initialPass.json`);
     const original = await readFile(file, 'utf8');
+    const seal = JSON.parse(await readFile(file + '.accepted', 'utf8'));
+    const acceptedIdentity = hash(seal.payload);
+    expect(attempts.find(result => result.status === 'PASS')).toMatchObject({
+      acceptedIdentity, kind: 'newAcceptance',
+    });
+    expect(acceptedIdentity).not.toBe(hash(JSON.parse(original).receipt.payload));
     now += 120_000;
     const reopened = compose(false, directory);
     try {
       expect(await reopened.preflight.recordQualification(input)).toMatchObject({
-        status: 'PASS', evidenceDigest: hash(JSON.parse(original).receipt.payload),
+        status: 'PASS', kind: 'historicalReuse', evidenceDigest: acceptedIdentity,
       });
       expect(reopened.graph).not.toHaveBeenCalled();
       expect(reopened.signPass).not.toHaveBeenCalled();
@@ -497,7 +508,13 @@ it.each(['truncated', 'unsigned', 'noncanonical', 'tampered evidence', 'wrong ro
         canonicalJson({ status: 'PASS' }) : damage === 'noncanonical' ? original + '\n' : canonicalJson(envelope);
       await writeFile(file, corrupted);
       if (!['truncated', 'noncanonical'].includes(damage)) {
-        await writeFile(file + '.accepted', canonicalJson({ recordDigest: digest(JSON.parse(corrupted)), acceptedAt: time }));
+        const signedSeal = JSON.parse(await readFile(file + '.accepted', 'utf8'));
+        const sealPayload = JSON.parse(signedSeal.payload);
+        sealPayload.subject.pendingRecordDigest = digest(JSON.parse(corrupted));
+        const payload = canonicalJson(sealPayload);
+        await writeFile(file + '.accepted', canonicalJson({
+          payload, signature: sign(null, Buffer.from(payload), acceptanceKeys.privateKey).toString('base64'),
+        }));
       }
       const restarted = compose(false, directory);
       expect(await restarted.preflight.recordQualification(input)).toMatchObject({ status: 'BLOCKED' });
@@ -588,6 +605,87 @@ it.each(['supersession', 'revocation', 'intake row'] as const)('holds initial PA
     fixtures = originalFixtures;
     qualification = originalQualification;
   }
+});
+
+
+it('rejects a fabricated seal over a genuinely signed pending record after failed local verification', async () => {
+  await withPassStore(async directory => {
+    const input = timedQualification();
+    const file = join(directory, `${routedPassScope(input.jobs)}.initialPass.json`);
+    const guard = vi.spyOn(fixtures[1].policies, 'matchesRouteFence');
+    const candidate = compose(false, directory);
+    candidate.signPass.mockImplementationOnce(async payload => {
+      guard.mockResolvedValue(false);
+      return sign(null, Buffer.from(payload), pairs.get('reviewer')!.privateKey).toString('base64');
+    });
+    try { expect(await candidate.preflight.recordQualification(input)).toMatchObject({ status: 'BLOCKED' }); }
+    finally { guard.mockRestore(); }
+    const envelope = JSON.parse(await readFile(file, 'utf8'));
+    await writeFile(file + '.accepted', canonicalJson({ recordDigest: digest(envelope), acceptedAt: time }), { mode: 0o600 });
+    expect(await compose(false, directory).preflight.recordQualification(input)).toMatchObject({ status: 'BLOCKED' });
+  });
+});
+
+it.each(['wrong role', 'missing', 'tampered time', 'copied record', 'other phase', 'other scope', 'wrong candidate',
+  'wrong D1', 'interrupted'] as const)('rejects %s acceptance after restart', async attack => {
+  await withPassStore(async directory => withPassStore(async other => {
+    const input = timedQualification();
+    const scope = routedPassScope(input.jobs);
+    const path = join(directory, `${scope}.initialPass.json.accepted`);
+    const first = await compose(false, directory).preflight.recordQualification(input);
+    expect(first).toMatchObject({ status: 'PASS', kind: 'newAcceptance' });
+    if (first.status !== 'PASS') throw new Error(first.code);
+    expect(first.resultDigest).not.toBe(first.approvalDigest);
+    expect(first.verifiedEvidenceDigest).not.toBe(first.inputDigest);
+    const receipt = JSON.parse(await readFile(path, 'utf8'));
+    const parsed = JSON.parse(receipt.payload);
+    if (attack === 'missing') await rm(path);
+    else if (attack === 'interrupted') await writeFile(path, '{"payload":');
+    else if (attack === 'copied record') {
+      expect(await compose(false, other).preflight.recordQualification(timedQualification(time - 1)))
+        .toMatchObject({ status: 'PASS' });
+      await writeFile(path, await readFile(join(other, `${scope}.initialPass.json.accepted`)));
+    } else {
+      if (attack === 'tampered time') { parsed.issuedAt++; parsed.expiresAt++; }
+      if (attack === 'other phase') parsed.subject.phase = 'finalPass';
+      if (attack === 'other scope') parsed.subject.scope = 'a'.repeat(64);
+      if (attack === 'wrong candidate') parsed.sourceSha = 'b'.repeat(40);
+      if (attack === 'wrong D1') parsed.databaseId = 'wrong-db';
+      const payload = canonicalJson(parsed);
+      const key = attack === 'wrong role' ? pairs.get('reviewer')!.privateKey : acceptanceKeys.privateKey;
+      await writeFile(path, canonicalJson({ payload, signature: attack === 'tampered time' ? receipt.signature :
+        sign(null, Buffer.from(payload), key).toString('base64') }));
+    }
+    const restarted = compose(false, directory);
+    now = time + 10;
+    try {
+      expect(await restarted.preflight.recordQualification(input)).toMatchObject({ status: 'BLOCKED' });
+      expect(restarted.signPass).not.toHaveBeenCalled();
+      expect(restarted.graph).not.toHaveBeenCalled();
+    } finally { now = time; }
+  }));
+});
+
+it('rejects a withdrawn authenticated acceptance on exact historical reuse', async () => {
+  await withPassStore(async directory => {
+    const input = timedQualification();
+    const accepted = await compose(false, directory).preflight.recordQualification(input);
+    if (accepted.status !== 'PASS') throw new Error(accepted.code);
+    withdrawn = accepted.acceptedIdentity;
+    try {
+      expect(await compose(false, directory).preflight.recordQualification(input))
+        .toMatchObject({ status: 'BLOCKED', code: 'ROUTED_AUTHORITY_WITHDRAWN' });
+    } finally { withdrawn = ''; }
+  });
+});
+
+it('rechecks setup withdrawal after the last initial journal callback', async () => {
+  await withPassStore(async directory => {
+    const input = timedQualification();
+    const candidate = compose(false, directory, undefined, async () => { withdrawn = hash(input.jobs[1].receipts.setup.payload); });
+    try { expect(await candidate.preflight.recordQualification(input)).toMatchObject({ status: 'BLOCKED', code: 'ROUTED_AUTHORITY_WITHDRAWN' }); }
+    finally { withdrawn = ''; }
+  });
 });
 
 it('checks both exact durable packages, then rechecks only the selected singleton after the other moves', async () => withPassStore(async directory => withPassStore(async lateDirectory => {
@@ -792,10 +890,46 @@ it('checks both exact durable packages, then rechecks only the selected singleto
       `${scope}.initialPass.json`, `${scope}.initialPass.json.accepted`]);
   } finally { await updateRow(selectedKey, selectedRow.evidence); }
   expect(await late.preflight.recordReady(durableReady)).toMatchObject({ status: 'BLOCKED', code: 'ROUTED_PASS_UNSETTLED' });
+  await withPassStore(async fresh => {
+    for (const suffix of ['', '.accepted']) {
+      const name = `${scope}.initialPass.json${suffix}`;
+      await writeFile(join(fresh, name), await readFile(join(directory, name)), { mode: 0o600 });
+    }
+    let armed = false;
+    const oldSignature = compose(false, fresh, undefined, async () => {
+      if (armed) withdrawn = initialPassDigest;
+    });
+    oldSignature.signPass.mockImplementationOnce(async payload => {
+      armed = true;
+      return sign(null, Buffer.from(payload), pairs.get('reviewer')!.privateKey).toString('base64');
+    });
+    try {
+      expect(await oldSignature.preflight.recordReady(durableReady))
+        .toMatchObject({ status: 'BLOCKED', code: 'ROUTED_AUTHORITY_WITHDRAWN' });
+      expect(await readdir(fresh)).not.toContain(`${scope}.finalPass.json.accepted`);
+      expect(await readStagingReadyRow(fixtures[0].db, selectedKey)).toEqual(selectedRow);
+    } finally { withdrawn = ''; }
+  });
   const accepted = await preflight.recordReady(durableReady);
   expect(accepted).toMatchObject({ status: 'PASS' });
   if (accepted.status !== 'PASS') throw new Error(accepted.code);
   const finalPassDigest = accepted.evidenceDigest;
+  const finalSealFile = join(directory, `${scope}.finalPass.json.accepted`);
+  const finalSeal = await readFile(finalSealFile, 'utf8');
+  const finalClaims = JSON.parse(JSON.parse(finalSeal).payload);
+  expect(finalClaims.subject.precedingAcceptance).toBe(initialPassDigest);
+  finalClaims.subject.precedingAcceptance = '0'.repeat(64);
+  const wrongPredecessor = canonicalJson(finalClaims);
+  await writeFile(finalSealFile, canonicalJson({
+    payload: wrongPredecessor,
+    signature: sign(null, Buffer.from(wrongPredecessor), acceptanceKeys.privateKey).toString('base64'),
+  }));
+  try {
+    expect(await compose(false, directory).preflight.recordReady(durableReady))
+      .toMatchObject({ status: 'BLOCKED', code: 'ROUTED_RECEIPT_BINDING_INVALID' });
+  } finally {
+    await writeFile(finalSealFile, finalSeal);
+  }
   now = time;
 
   const first = fixtures[0];
@@ -852,7 +986,7 @@ it('checks both exact durable packages, then rechecks only the selected singleto
     };
     const restarted = compose(false, directory);
     const initialEffects = fixtures.map(fixture => fixture.effects());
-    expect(await restarted.preflight.renewSingleton(renewal)).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+    expect(await restarted.preflight.renewSingleton(renewal)).toMatchObject({ status: 'PASS', kind: 'freshRenewal', writes: 'WRITES_DISABLED' });
     expect(restarted.graph.mock.calls.map(([job]) => job.setup.company)).toEqual([selected.setup.company]);
     expect(restarted.signPass).not.toHaveBeenCalled();
     expect(await restarted.preflight.renewSingleton({ ...renewal, peer: { state: 'ready' } }))
@@ -873,6 +1007,19 @@ it('checks both exact durable packages, then rechecks only the selected singleto
       });
       try { expect(await lateCurrent.preflight.renewSingleton(renewal)).toMatchObject({ status: 'BLOCKED' }); }
       finally { await updateRow(changed.job_key, changed.evidence); }
+    }
+    for (const proof of [finalPassDigest, hash(job.observationReceipt.payload), peerProof,
+      hash(job.receipts.setup.payload), hash(job.receipts.policyApproval.payload)]) {
+      let journalReads = 0;
+      const lateJournal = compose(false, directory, undefined, async () => {
+        if (++journalReads === 3) withdrawn = proof;
+      });
+      try {
+        expect(await lateJournal.preflight.renewSingleton(renewal))
+          .toMatchObject({ status: 'BLOCKED', code: 'ROUTED_AUTHORITY_WITHDRAWN' });
+        expect(journalReads).toBe(3);
+        expect(await readStagingReadyRow(fixtures[0].db, selectedKey)).toEqual(selectedRow);
+      } finally { withdrawn = ''; }
     }
     peerChecks = 0;
     const lateWithdrawal = compose(false, directory, async proof => {

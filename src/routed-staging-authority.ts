@@ -1,5 +1,5 @@
 /** Supervised routed receipts. Trust keys come from the independently reviewed host composition. */
-import { createHash, verify, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, sign, verify, type KeyObject } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from './routing/canonical';
 import { isDigest, isKey } from './routing/policy';
@@ -19,8 +19,9 @@ const roles = {
   providerObservation: 'observer', initialPass: 'reviewer', finalPass: 'reviewer', peerDisposition: 'reviewer',
   preparedEditor: 'editor', preparedProducer: 'producer',
 } as const;
-type Purpose = keyof typeof roles;
-export type RoutedTrust = Readonly<Record<(typeof roles)[Purpose], KeyObject>>;
+type Purpose = keyof typeof roles | 'passAcceptance';
+export type RoutedAuthorityRef = { purpose: Purpose; digest: string };
+export type RoutedTrust = Readonly<Record<(typeof roles)[keyof typeof roles], KeyObject>>;
 export type RoutedAdmission = {
   setup: ReadySetup;
   namespace: RoutedGraphNamespace;
@@ -39,24 +40,29 @@ export function requireRouted(value: unknown, code: string): asserts value {
 
 export function createRoutedStagingAuthority(host: {
   keys: RoutedTrust;
+  acceptanceKey?: KeyObject;
   sourceSha: string;
   databaseId: string;
   now(): number;
   /** Check withdrawal against an independent, current authority store. */
   isCurrent(role: Purpose, receiptDigest: string): Promise<boolean>;
 }) {
-  const { sourceSha, databaseId, now, isCurrent } = host;
+  const { sourceSha, databaseId, now, isCurrent, acceptanceKey } = host;
   const keys = { ...host.keys };
   const publicKeys = [...new Set(Object.values(roles))].map(role => {
     const key = keys[role];
     requireRouted(key?.type === 'public' && key.asymmetricKeyType === 'ed25519', 'ROUTED_TRUST_KEY_INVALID');
     return key.export({ type: 'spki', format: 'der' }).toString('base64');
   });
+  if (acceptanceKey) {
+    requireRouted(acceptanceKey.type === 'public' && acceptanceKey.asymmetricKeyType === 'ed25519', 'ROUTED_TRUST_KEY_INVALID');
+    publicKeys.push(acceptanceKey.export({ type: 'spki', format: 'der' }).toString('base64'));
+  }
   requireRouted(new Set(publicKeys).size === publicKeys.length, 'ROUTED_TRUST_ROLES_MUST_BE_DISTINCT');
   requireRouted(/^[a-f0-9]{40}$/.test(sourceSha) && databaseId.trim(), 'ROUTED_HOST_IDENTITY_INVALID');
 
   function receiptPayload(purpose: Purpose, subject: unknown, issuedAt: number, expiresAt: number) {
-    const version = ['providerObservation', 'initialPass', 'finalPass', 'peerDisposition', 'preparedEditor', 'preparedProducer'].includes(purpose) ? 1 : 2;
+    const version = ['providerObservation', 'initialPass', 'finalPass', 'peerDisposition', 'preparedEditor', 'preparedProducer', 'passAcceptance'].includes(purpose) ? 1 : 2;
     return canonicalJson({
       kind: `article-watcher-routed-${purpose}-v${version}`, sourceSha, databaseId, issuedAt, expiresAt, subject,
     });
@@ -71,9 +77,11 @@ export function createRoutedStagingAuthority(host: {
       typeof receipt.payload === 'string' && Buffer.byteLength(receipt.payload) <= 256_000 &&
       typeof receipt.signature === 'string' && /^[A-Za-z0-9+/]{86}==$/.test(receipt.signature),
     'ROUTED_RECEIPT_INVALID');
+    const key = purpose === 'passAcceptance' ? acceptanceKey : keys[roles[purpose]];
+    requireRouted(key, 'ROUTED_TRUST_KEY_INVALID');
     const signature = Buffer.from(receipt.signature, 'base64');
     requireRouted(signature.toString('base64') === receipt.signature &&
-      verify(null, Buffer.from(receipt.payload), keys[roles[purpose]], signature), 'ROUTED_SIGNATURE_INVALID');
+      verify(null, Buffer.from(receipt.payload), key, signature), 'ROUTED_SIGNATURE_INVALID');
     const payload = JSON.parse(receipt.payload);
     const { issuedAt, expiresAt } = payload;
     const expected = receiptPayload(purpose, subject, issuedAt, expiresAt);
@@ -141,6 +149,15 @@ export function createRoutedStagingAuthority(host: {
     };
   }
 
-  return { admit, assertCurrent, authenticate, receiptPayload, routeAuthority, now };
+  function bindAcceptanceSigner(key: KeyObject) {
+    requireRouted(acceptanceKey && key?.type === 'private' && key.asymmetricKeyType === 'ed25519' &&
+      createPublicKey(key).equals(acceptanceKey), 'ROUTED_ACCEPTANCE_KEY_INVALID');
+    return (subject: unknown, acceptedAt: number): SignedReceipt => {
+      const payload = receiptPayload('passAcceptance', subject, acceptedAt, acceptedAt + 60_000);
+      return { payload, signature: sign(null, Buffer.from(payload), key).toString('base64') };
+    };
+  }
+
+  return { admit, bindAcceptanceSigner, authenticate, receiptPayload, routeAuthority, now };
 }
 export type RoutedStagingAuthority = ReturnType<typeof createRoutedStagingAuthority>;
