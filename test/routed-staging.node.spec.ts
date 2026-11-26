@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { preparedArticleKey } from '../src/article-pipeline';
+import type { Effect } from '../src/ready-dispatch';
 import { canonicalJson } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
 import type { ReadySetup } from '../src/trusted-ready';
@@ -33,6 +34,19 @@ function receipt(kind: string, subject: unknown, role = roles[kind], expiresAt =
 function binding(job: Pick<RoutedQualificationJob, 'setup' | 'route' | 'namespace'>) {
   return { key: preparedArticleKey(job.setup.company, job.setup.job), setupDigest: digest(job.setup), routeDigest: digest(job.route),
     profile: 'sponsored', mode: 'route-aware-v2', namespaceDigest: digest(job.namespace) };
+}
+
+function qualifySigned(jobs: RoutedReadyPreflight['qualification']['jobs']) {
+  return { jobs, approval: receipt('qualification', jobs.map(job => ({
+    ...binding(job), observationDigest: hash(job.observationReceipt.payload),
+  }))) };
+}
+
+function signNamespace(job: RoutedQualificationJob) {
+  job.receipts.setup = receipt('setup', binding(job));
+  job.observationReceipt = receipt('observation', {
+    ...binding(job), namespace: job.namespace, observation: job.observation,
+  });
 }
 
 function graphNamespace(setup: ReadySetup): RoutedGraphNamespace {
@@ -127,9 +141,7 @@ beforeAll(async () => {
       receipts: { setup: receipt('setup', subject), policyApproval,
         policyActivation: receipt('policyActivation', { site, policy, fence: route.activeFence, approvalDigest: hash(policyApproval.payload) }) } };
   })) as [RoutedQualificationJob, RoutedQualificationJob];
-  qualification = { jobs, approval: receipt('qualification', jobs.map(job => ({
-    ...binding(job), observationDigest: hash(job.observationReceipt.payload),
-  }))) };
+  qualification = qualifySigned(jobs);
 });
 
 afterAll(async () => { await fixtures?.[0].close(); });
@@ -164,7 +176,8 @@ it.each([
     job.receipts.setup = { payload, signature: sign(null, Buffer.from(payload), pairs.get('owner')!.privateKey).toString('base64') };
   }],
   ['old stage-first receipt version', (job: RoutedQualificationJob) => {
-    job.receipts.setup = receipt('setup', binding(job), 'owner', time + 30_000, 1);
+    const { namespaceDigest: _namespace, ...oldSubject } = binding(job);
+    job.receipts.setup = receipt('setup', oldSubject, 'owner', time + 30_000, 1);
   }],
   ['cross-company swapped stage', (job: RoutedQualificationJob) => {
     job.namespace.lanes['01-ready-for-wp'] = qualification.jobs[0].namespace.lanes['01-ready-for-wp'];
@@ -178,12 +191,107 @@ it.each([
     job.namespace.downloadOrigins = ['https://different-transfer.test'];
   }],
   ['unsigned namespace', (job: RoutedQualificationJob) => { job.namespace.rootId = 'different-root'; }],
+  ['peer namespace substitution', (job: RoutedQualificationJob) => {
+    job.namespace = structuredClone(qualification.jobs[0].namespace);
+  }],
   ['shared folder', (job: RoutedQualificationJob) => { job.setup.ready.id = qualification.jobs[0].setup.ready.id; }],
   ['shared category', (job: RoutedQualificationJob) => { job.setup.destination.category = qualification.jobs[0].setup.destination.category; }],
 ] as const)('blocks common qualification on %s', async (_, change) => {
   const input = structuredClone(qualification);
   change(input.jobs[1]);
   expect(await compose().preflight.qualify(input)).toMatchObject({ status: 'BLOCKED' });
+});
+
+it.each([
+  ['company root', (job: RoutedQualificationJob) => { job.namespace.companyId = 'different-company-id'; }],
+  ['RAW stage', (job: RoutedQualificationJob) => {
+    job.setup.raw.parent = job.namespace.lanes['00-raw-unedited'] = 'different-raw-stage';
+  }],
+] as const)('rejects a changed %s under the original owner signature', async (_, change) => {
+  const job = structuredClone(qualification.jobs[1]);
+  change(job);
+  await expect(compose().authority.admit(job)).rejects.toThrow('ROUTED_RECEIPT_BINDING_INVALID');
+});
+
+it('rejects an owner-signed unknown namespace version', async () => {
+  const job = structuredClone(qualification.jobs[1]);
+  Object.assign(job.namespace, { layout: 'company-first-v9' });
+  signNamespace(job);
+  await expect(compose().authority.admit(job)).rejects.toThrow('ROUTED_SETUP_INVALID');
+});
+
+it('requires independent observation of the exact owner-approved namespace', async () => {
+  const jobs = structuredClone(qualification.jobs);
+  const job = jobs[1];
+  job.namespace.downloadOrigins = ['https://other-approved-transfer.test'];
+  job.receipts.setup = receipt('setup', binding(job));
+  const { preflight, graph } = compose();
+  expect(await preflight.qualify(qualifySigned(jobs))).toMatchObject({
+    status: 'BLOCKED', code: 'ROUTED_RECEIPT_BINDING_INVALID',
+  });
+  expect(graph).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['company root', (job: RoutedQualificationJob, peer: RoutedQualificationJob) => {
+    job.namespace.companyId = peer.namespace.companyId;
+  }],
+  ['RAW stage', (job: RoutedQualificationJob, peer: RoutedQualificationJob) => {
+    job.setup.raw.parent = job.namespace.lanes['00-raw-unedited'] = peer.setup.raw.parent;
+  }],
+  ['READY stage', (job: RoutedQualificationJob, peer: RoutedQualificationJob) => {
+    job.setup.ready.parent = job.namespace.lanes['01-ready-for-wp'] = peer.setup.ready.parent;
+  }],
+  ['archive stage', (job: RoutedQualificationJob, peer: RoutedQualificationJob) => {
+    job.setup.destination.archiveParent = job.namespace.lanes['02-drafts-created'] = peer.setup.destination.archiveParent;
+  }],
+  ['original item', (job: RoutedQualificationJob, peer: RoutedQualificationJob) => {
+    job.setup.originals[0].id = peer.setup.originals[0].id;
+  }],
+  ['workflow root reused as a job', (job: RoutedQualificationJob) => {
+    job.setup.ready.id = job.namespace.rootId;
+  }],
+] as const)('rejects a signed identity collision for %s before Graph reads', async (_, change) => {
+  const jobs = structuredClone(qualification.jobs);
+  change(jobs[1], jobs[0]);
+  signNamespace(jobs[1]);
+  const { preflight, graph } = compose();
+  expect(await preflight.qualify(qualifySigned(jobs))).toMatchObject({
+    status: 'BLOCKED', code: 'ROUTED_GRAPH_IDENTITY_COLLISION',
+  });
+  expect(graph).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['RAW job', 'raw', 'id'],
+  ['READY job', 'ready', 'id'],
+  ['RAW stage', 'raw', 'parent'],
+  ['READY stage', 'ready', 'parent'],
+  ['archive stage', 'archive', 'parent'],
+] as const)('rejects signed %s swaps against independent intake', async (_, field, property) => {
+  const jobs = structuredClone(qualification.jobs);
+  const [first, second] = jobs;
+  if (field === 'archive') {
+    const firstArchive = first.setup.destination.archiveParent;
+    first.setup.destination.archiveParent = first.namespace.lanes['02-drafts-created'] = second.setup.destination.archiveParent;
+    second.setup.destination.archiveParent = second.namespace.lanes['02-drafts-created'] = firstArchive;
+  } else {
+    [first.setup[field][property], second.setup[field][property]] = [second.setup[field][property], first.setup[field][property]];
+    if (property === 'parent') {
+      const stage = field === 'raw' ? '00-raw-unedited' : '01-ready-for-wp';
+      for (const job of jobs) job.namespace.lanes[stage] = job.setup[field].parent;
+    } else if (field === 'raw') {
+      for (const job of jobs) {
+        for (const original of job.setup.originals) original.parent = job.setup.raw.id;
+      }
+    }
+  }
+  for (const job of jobs) signNamespace(job);
+  const { preflight, graph } = compose();
+  expect(await preflight.qualify(qualifySigned(jobs))).toMatchObject({
+    status: 'BLOCKED', code: 'ROUTED_NAMESPACE_QUALIFICATION_BLOCKED',
+  });
+  expect(graph).not.toHaveBeenCalled();
 });
 
 it('blocks withdrawn and stale observation authority', async () => {
@@ -211,8 +319,13 @@ it('blocks initial qualification on hierarchy, aliases, pagination and occupied 
       change: value => ({ ...(value as object), id: 'unapproved-root' }) },
     { path: itemPath + namespace.lanes['00-raw-unedited'],
       change: value => ({ ...(value as object), name: 'unapproved-lane' }) },
+    { path: itemPath + namespace.companyId,
+      change: value => ({ ...(value as object), id: 'unapproved-company' }) },
+    { path: itemPath + setup.destination.archiveParent, change: value => ({ ...(value as object),
+      parentReference: { id: qualification.jobs[0].namespace.companyId, driveId: setup.destination.drive } }) },
     append(namespace.rootId, setup.company),
     append(namespace.rootId, setup.company.toUpperCase()),
+    append(namespace.companyId, '01-ready-for-wp'),
     append(namespace.companyId, '01-READY-FOR-WP'),
     append(setup.raw.parent, setup.job),
     append(setup.destination.archiveParent, 'different-name', setup.ready.id),
@@ -226,6 +339,8 @@ it('blocks initial qualification on hierarchy, aliases, pagination and occupied 
     { path: itemPath + setup.ready.id + '/children', change: () => ({ value: [alias('occupied', setup.ready.id)] }) },
     { path: itemPath + setup.ready.parent + '/children', change: value => ({ ...(value as object),
       '@odata.nextLink': 'https://graph.microsoft.com/v1.0/drives/foreign/items/another/children' }) },
+    { path: itemPath + setup.ready.parent + '/children', change: value => ({ ...(value as object),
+      '@odata.nextLink': 'https://graph.microsoft.com' + itemPath + setup.ready.parent + '/children' }) },
   ];
   checks.push({ path: itemPath + namespace.companyId, change: value => ({ ...(value as object),
     parentReference: { id: 'other-root', driveId: setup.destination.drive } }) });
@@ -244,13 +359,9 @@ it('blocks owner and reviewer namespace evidence that disagrees with independent
   const input = structuredClone(qualification);
   const job = input.jobs[1];
   job.namespace.companyId = 'signed-but-different-company';
-  job.receipts.setup = receipt('setup', binding(job));
-  job.observationReceipt = receipt('observation', { ...binding(job), namespace: job.namespace, observation: job.observation });
-  input.approval = receipt('qualification', input.jobs.map(item => ({
-    ...binding(item), observationDigest: hash(item.observationReceipt.payload),
-  })));
+  signNamespace(job);
   const { preflight, graph } = compose();
-  expect(await preflight.qualify(input)).toMatchObject({ status: 'BLOCKED' });
+  expect(await preflight.qualify(qualifySigned(input.jobs))).toMatchObject({ status: 'BLOCKED' });
   expect(graph.mock.calls.some(([candidate]) => candidate.setup.company === job.setup.company)).toBe(false);
 });
 
@@ -268,8 +379,40 @@ it('blocks an out-of-scope signed transfer without forwarding Graph credentials'
 
 it('checks both exact durable packages, then rechecks only the selected singleton after the other moves', async () => {
   const { preflight, graph } = compose();
+  const rawSnapshot = async (fixture: Fixture) => {
+    const folder = await fixture.provider.folder(fixture.setup.raw.id);
+    const files = await fixture.provider.files(folder.id);
+    const originals = await Promise.all(files.map(async file => ({
+      ...file, sha256: hash(await fixture.provider.read(file.id, file.size)),
+    })));
+    return { folder, originals };
+  };
+  const rawBefore = await Promise.all(fixtures.map(rawSnapshot));
   const packages = await Promise.all(fixtures.map(async (fixture, index) => {
-    const prepared = await fixture.prepare();
+    const { setup, producer: { storage } } = fixture;
+    const folders = vi.spyOn(storage, 'folder');
+    const readOriginal = vi.spyOn(storage, 'readOriginal');
+    const createReady = vi.spyOn(storage, 'createReadyFile');
+    let prepared: Awaited<ReturnType<Fixture['prepare']>>;
+    try {
+      prepared = await fixture.prepare();
+      expect(folders.mock.calls).toContainEqual([setup, setup.raw.id]);
+      expect(folders.mock.calls).toContainEqual([setup, setup.ready.id]);
+      for (const [approved, id] of folders.mock.calls) {
+        expect(approved).toEqual(setup);
+        expect([setup.raw.id, setup.ready.id]).toContain(id);
+      }
+      for (const source of setup.originals) {
+        expect(readOriginal.mock.calls).toContainEqual([setup, source.id, source.size]);
+      }
+      expect(createReady.mock.calls).toHaveLength(5);
+      for (const [approved] of createReady.mock.calls) expect(approved).toEqual(setup);
+      expect(prepared.readyFolderId).toBe(setup.ready.id);
+    } finally {
+      folders.mockRestore();
+      readOriginal.mockRestore();
+      createReady.mockRestore();
+    }
     const checkpoint = fixture.getCheckpoint()!;
     const { contractDigest } = JSON.parse(checkpoint.manifest);
     const ctaDigest = hash(JSON.stringify(['Shop', 'See the range.', 'https://example.com/range', 'Browse', 'featured', 'Visit the shop.']));
@@ -283,12 +426,28 @@ it('checks both exact durable packages, then rechecks only the selected singleto
       ({ id, name, parent, etag, size, sha256: hash(await fixture.provider.read(id, size)) })));
     return { evidence: { ...subject, checkpoint, editor, producer, inventory: { rawFolder, folder, artifacts } }, subject };
   }));
-  ready = { qualification, packages: [packages[0].evidence, packages[1].evidence],
-    approval: receipt('ready', { qualificationDigest: hash(qualification.approval.payload), packages: packages.map(item => item.subject),
-      inventories: packages.map(item => item.evidence.inventory) }) };
+  const signReady = (observed: RoutedReadyPreflight['packages']) => ({
+    qualification, packages: observed,
+    approval: receipt('ready', { qualificationDigest: hash(qualification.approval.payload),
+      packages: packages.map(item => item.subject), inventories: observed.map(item => item.inventory) }),
+  });
+  ready = signReady([packages[0].evidence, packages[1].evidence]);
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
   const selected = qualification.jobs[1];
   const selectedKey = binding(selected).key;
+  const peer = qualification.jobs[0];
+  for (const id of [ready.packages[0].inventory.artifacts[0].id, peer.namespace.rootId,
+    peer.namespace.companyId, peer.setup.destination.archiveParent]) {
+    const changed = structuredClone(ready.packages);
+    changed[1].inventory.artifacts[0].id = id;
+    const signed = signReady(changed);
+    graph.mockClear();
+    expect(await preflight.preflight(signed)).toMatchObject({ status: 'BLOCKED', code: 'ROUTED_READY_IDENTITY_COLLISION' });
+    expect(await preflight.recheckSingleton(signed, selectedKey)).toMatchObject({
+      status: 'BLOCKED', code: 'ROUTED_READY_IDENTITY_COLLISION',
+    });
+    expect(graph).not.toHaveBeenCalled();
+  }
   const graphPath = '/v1.0/drives/' + selected.setup.destination.drive + '/items/';
   const artifact = ready.packages[1].inventory.artifacts[0];
   type ListedItem = { id: string; eTag: string };
@@ -332,10 +491,9 @@ it('checks both exact durable packages, then rechecks only the selected singleto
     } finally { fault = undefined; }
   }
   // A stable provider revision change is admitted only through a fresh reviewer receipt.
-  const refreshed = structuredClone(ready);
-  refreshed.packages[1].inventory.artifacts[0].etag = changedArtifactRevision;
-  refreshed.approval = receipt('ready', { qualificationDigest: hash(qualification.approval.payload),
-    packages: packages.map(item => item.subject), inventories: refreshed.packages.map(item => item.inventory) });
+  const revised = structuredClone(ready.packages);
+  revised[1].inventory.artifacts[0].etag = changedArtifactRevision;
+  const refreshed = signReady(revised);
   fault = revisionChange;
   try {
     expect(await preflight.preflight(refreshed)).toMatchObject({ status: 'PASS' });
@@ -354,9 +512,30 @@ it('checks both exact durable packages, then rechecks only the selected singleto
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
   fixtures[1].setCheckpoint(ready.packages[1].checkpoint);
   const first = fixtures[0];
-  const key = binding(qualification.jobs[0]).key;
-  await first.db.prepare("UPDATE local_article_journeys SET state = 'awaiting_editor' WHERE job_key = ?").bind(key).run();
-  await first.provider.move(await first.provider.folder(first.setup.ready.id), first.setup.destination.archiveParent);
+  const preparedFolder = await first.provider.folder(first.setup.ready.id);
+  const move = vi.spyOn(first.provider, 'move');
+  const effects: Effect[] = [];
+  first.hooks.afterProviderMutation = effect => { effects.push(effect); };
+  try {
+    // Exercise the certified singleton dispatcher with separate fixture authority.
+    // The read-only composition above never grants these injected writes.
+    expect(await first.dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+    expect(effects).toEqual(['draft', 'media', 'promotion', 'teams', 'archive']);
+    expect(move).toHaveBeenCalledExactlyOnceWith(preparedFolder, first.setup.destination.archiveParent);
+  } finally {
+    move.mockRestore();
+    delete first.hooks.afterProviderMutation;
+  }
+  expect(await first.provider.folder(first.setup.ready.id)).toMatchObject({
+    id: preparedFolder.id, parent: first.setup.destination.archiveParent,
+  });
+  expect(first.providerState()).toMatchObject({
+    draft: { status: 'draft', mediaVerified: true, promotionVerified: true }, cards: 1, archived: true,
+  });
+  expect(await first.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?')
+    .bind(binding(peer).key).first('state')).toBe('awaiting_editor');
+  expect(await Promise.all(fixtures.map(rawSnapshot))).toEqual(rawBefore);
+  expect(fixtures[1].effects()).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0, archive: 0 });
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
   graph.mockClear();
   expect(await preflight.recheckSingleton(ready, binding(qualification.jobs[1]).key)).toMatchObject({ status: 'PASS' });
