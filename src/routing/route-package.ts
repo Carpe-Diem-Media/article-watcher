@@ -35,7 +35,7 @@ export interface RoutePackageAuthority {
   mode(setup: ReadySetup): Promise<PackageMode | null>;
   /** Verify the exact current grants, scope, approval and permitted phase. */
   authorize(request: {
-    phase: PreparationPhase | PinnedPhase | 'intake' | 'recover-owner' | 'retire';
+    phase: PreparationPhase | PinnedPhase | 'intake' | 'recover-owner' | 'retire' | 'qualification';
     setup: ReadySetup;
     route: PackageRoute;
     checkpoint?: Checkpoint;
@@ -118,7 +118,7 @@ export class RoutePackages {
   }
 
   private async verifyRoute(setup: ReadySetup, route: PackageRoute,
-    phase: PreparationPhase | PinnedPhase | 'intake', historical: boolean, checkpoint?: Checkpoint,
+    phase: PreparationPhase | PinnedPhase | 'intake' | 'qualification', historical: boolean, checkpoint?: Checkpoint,
     recheck?: () => Promise<void>, candidateApproval?: ReviewDecision) {
     requireRoute(await this.mode(setup) === 'route-aware-v2', 'Route-aware admission is required');
     const { decision, decisionId, decisionDigest, activeFence } = route;
@@ -170,6 +170,18 @@ export class RoutePackages {
       requireRoute(await this.policies.matchesRouteFence(binding.revision, binding.digest, activeFence, historical),
         'Route policy fence or eligibility changed');
     }
+  }
+
+  /** Check current intake, policy and taxonomy without acquiring a writer or releasing READY. */
+  async qualify(setup: ReadySetup, route: PackageRoute, checkpoint?: Checkpoint) {
+    if (checkpoint) {
+      const digest = await sha256(checkpoint.manifest);
+      const row = await this.row(keyFor(setup));
+      requireRoute(row?.state === 'ready' && row.manifest === checkpoint.manifest &&
+        row.intake_digest === checkpoint.intakeDigest && row.evidence === readyEvidence(checkpoint, digest) &&
+        isDeepStrictEqual(await this.readPinned(setup, digest), route), 'READY qualification pin mismatch');
+    }
+    await this.verifyRoute(setup, route, 'qualification', !!checkpoint, checkpoint);
   }
 
   async readPinned(setup: ReadySetup, digest: string): Promise<PackageRoute> {

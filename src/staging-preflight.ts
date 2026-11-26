@@ -9,6 +9,8 @@ import { LocalArticleJourney } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ClientConfig, Env } from './index';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
+import type { PackageRoute } from './routing/route-package';
+import type { BoundProviders } from './ready-dispatch';
 
 const graphOrigin = 'https://graph.microsoft.com';
 const maxPages = 20;
@@ -242,6 +244,67 @@ class GraphRead {
   }
 }
 
+/** Fixed Graph GETs for the supervised routed verifier. No credentials or default fetch. */
+export function bindRoutedGraphRead(setup: ReadySetup, transport: {
+  tenant: string;
+  request: typeof fetch;
+  download: typeof fetch;
+  downloadOrigins: readonly string[];
+}): Pick<BoundProviders, 'folder' | 'files' | 'read'> {
+  const { destination, raw, ready } = structuredClone(setup);
+  const { request, download, tenant } = transport;
+  const origins = [...transport.downloadOrigins];
+  check(setup.admissionMode === 'route-aware-v2' && tenant === destination.tenant &&
+    origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin),
+  'ROUTED_GRAPH_BINDING_INVALID');
+  const reader = new GraphRead(request);
+  const drive = '/v1.0/drives/' + segment(destination.drive);
+  const item = (id: string) => drive + '/items/' + segment(id);
+  const parents = new Map([[raw.id, raw.parent], [ready.id, ready.parent]]);
+  const files = new Map<string, { id: string; parent: string; etag: string; size: number; name: string }>();
+  return {
+    async folder(id) {
+      check(parents.has(id), 'ROUTED_GRAPH_FOLDER_OUTSIDE_SCOPE');
+      const linked = await reader.object<{ id: string }>('/v1.0/sites/' + segment(destination.site) + '/drive');
+      check(linked.id === destination.drive, 'GRAPH_SITE_DRIVE_MISMATCH');
+      const value = await reader.object<Item>(item(id));
+      check(value.id === id && value.parentReference && value.parentReference.id === parents.get(id) &&
+        value.parentReference.driveId === destination.drive && value.folder && !value.file && value.eTag,
+      'GRAPH_FOLDER_IDENTITY_MISMATCH');
+      return { id, name: value.name, parent: value.parentReference.id, etag: value.eTag };
+    },
+    async files(id) {
+      check(parents.has(id), 'ROUTED_GRAPH_FOLDER_OUTSIDE_SCOPE');
+      const values = await reader.list<Item>(item(id) + '/children');
+      check(values.length <= 16, 'ROUTED_GRAPH_FILE_LIMIT');
+      for (const [key, scoped] of files) if (scoped.parent === id) files.delete(key);
+      return values.map(value => {
+        check(value.parentReference?.id === id && value.parentReference.driveId === destination.drive &&
+          value.file && !value.folder && value.eTag && typeof value.size === 'number' &&
+          Number.isSafeInteger(value.size) && value.size > 0 && value.size <= maxFileBytes &&
+          !files.has(value.id), 'ROUTED_GRAPH_FILE_OUTSIDE_SCOPE');
+        const scoped = { id: value.id, parent: id, etag: value.eTag, size: value.size, name: value.name };
+        files.set(value.id, scoped);
+        return { ...scoped, kind: 'file' as const };
+      });
+    },
+    async read(id, limit) {
+      const scoped = files.get(id);
+      check(scoped && scoped.size === limit, 'ROUTED_GRAPH_FILE_OUTSIDE_SCOPE');
+      async function checkMetadata() {
+        const value = await reader.object<Item>(item(id));
+        check(value.id === id && value.parentReference?.id === scoped!.parent &&
+          value.parentReference.driveId === destination.drive && value.file && !value.folder &&
+          value.eTag === scoped!.etag && value.name === scoped!.name && value.size === scoped!.size, 'GRAPH_FILE_IDENTITY_STALE');
+      }
+      await checkMetadata();
+      const bytes = await reader.bytes(item(id) + '/content', limit, origins, download);
+      await checkMetadata();
+      return bytes;
+    },
+  };
+}
+
 function approvedEntries(bytes: string, authority: Authority, databaseId: string): Target[] {
   check(sha.test(authority.digest) && sha256(bytes) === authority.digest &&
     authority.decision && authority.operator, 'APPROVAL_DIGEST_MISMATCH');
@@ -362,7 +425,7 @@ async function verifyGraph(target: Target, deps: Dependencies, download: typeof 
     ({ id: item.id, parent: item.parentReference!.id, revision: /^[a-z0-9{},"._-]{1,160}$/i.test(item.eTag) ? item.eTag : sha256(item.eTag) })) };
 }
 
-async function approvedReady(target: Target, key: string, deps: Dependencies) {
+async function approvedReady(target: Pick<Target, 'setup' | 'manifestDigest' | 'rowDigest'>, key: string, deps: Pick<Dependencies, 'readyRow' | 'producer'>) {
   const { setup, manifestDigest, rowDigest } = target;
   const [row, journal] = await Promise.all([deps.readyRow(key), deps.producer(key)]);
   check(row && journal && row.state === 'ready', 'NOT_PREPARED');
@@ -376,8 +439,8 @@ async function approvedReady(target: Target, key: string, deps: Dependencies) {
   return { row, journal };
 }
 
-async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof approvedReady>>,
-  snap: Awaited<ReturnType<typeof verifyGraph>>) {
+async function verifyReady(target: Pick<Target, 'setup' | 'ctaDigest'>, approved: Awaited<ReturnType<typeof approvedReady>>,
+  snap: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>, route?: PackageRoute) {
   const { setup } = target;
   const { row, journal } = approved;
   const d = setup.destination;
@@ -394,7 +457,7 @@ async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof a
   }, { graphToken: unavailable, extract: unavailable, format: unavailable, createDraft: unavailable,
     attachImage: unavailable, writePromotion: unavailable, notify: unavailable },
   { findDraft: unavailable, verifyDraft: unavailable, authorize: unavailable, schedule: unavailable,
-    observe: unavailable, verifyPublished: unavailable }, setup.inputs);
+    observe: unavailable, verifyPublished: unavailable }, setup.inputs, route && { route });
   const { manifest, article, image } = await journey.verifyReleasedPackage('ready', row);
   const decision = journal.decision;
   check(JSON.stringify(manifest) === row.manifest &&
@@ -419,6 +482,18 @@ async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof a
   check(promo.kind === 'structured' && (promo.value.image !== 'featured' || image), 'READY_CTA_INVALID');
   const { heading, body, url, buttonLabel, image: policy, closingText } = promo.value;
   check(sha256(JSON.stringify([heading, body, url, buttonLabel, policy, closingText])) === target.ctaDigest, 'READY_CTA_MISMATCH');
+  return { manifest, article };
+}
+
+/** The common routed preflight also independently authenticates this journal and its route pin. */
+export async function verifyRoutedReadyPackage(setup: ReadySetup,
+  evidence: Pick<Target, 'manifestDigest' | 'rowDigest' | 'ctaDigest'>,
+  row: ReadyRow, journal: ProducerCheckpoint, route: PackageRoute,
+  snapshot: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>) {
+  const target = { setup, ...evidence };
+  const approved = await approvedReady(target, preparedArticleKey(setup.company, setup.job),
+    { readyRow: async () => row, producer: async () => journal });
+  return verifyReady(target, approved, snapshot, route);
 }
 
 /** A SELECT-only reader for an already-open isolated pilot database. */

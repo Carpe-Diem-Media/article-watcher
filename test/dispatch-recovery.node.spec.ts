@@ -213,8 +213,13 @@ it('rejects an absent card for notification_unknown and leaves all checkpoints u
     f.providerByCompany.get('company-1')!.inspect = vi.fn(async () => ({ draft: {
       postId: 1001, attachmentId: 2001, mediaVerified: true, promotionVerified: true,
     }, notification: { count: 0 } }));
-    f.deps.recover = vi.fn(async () => ({ recoveryAttemptId: 'recover-company-1', observedPostId: 1001,
-      observedAttachmentId: 2001, promotionVerified: true, remainingEffects: ['archive'] }));
+    const recoverPeer = f.deps.recover;
+    // The pair preflights concurrently. Keep the peer valid so this test observes
+    // the missing-card guard for the job whose read-back was changed.
+    f.deps.recover = vi.fn(async context => context.key === key
+      ? { recoveryAttemptId: 'recover-company-1', observedPostId: 1001,
+        observedAttachmentId: 2001, promotionVerified: true, remainingEffects: ['archive'] }
+      : recoverPeer(context));
     await expect(dispatchReadyPair(f.approval, f.authorization, f.deps as never)).rejects.toThrow('Unknown Teams delivery');
     expect(dispatchRecoverySnapshotDigest(await readDispatchRecoverySnapshot(f.db, key)))
       .toBe(dispatchRecoverySnapshotDigest(before));

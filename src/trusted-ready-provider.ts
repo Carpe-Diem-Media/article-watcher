@@ -216,6 +216,8 @@ export function composeTrustedReady(options: {
   if (!isDeepStrictEqual(options.authority.setup, setup) || options.databaseId !== setup.databaseId)
     fail('COMPOSITION_BINDING_INVALID');
   const pair = structuredClone(options.pair);
+  if (pair.some(value => value.admissionMode !== undefined && value.admissionMode !== 'legacy-v1'))
+    fail('ROUTED_PROVIDER_WRITES_DISABLED');
   if (pair.length !== 2 || pair[0].company !== 'company-1' || pair[1].company !== 'company-2' ||
       !pair.some(value => isDeepStrictEqual(value, setup))) fail('PAIR_BINDING_INVALID');
   const ids = pair.flatMap(value => [value.raw.id, value.raw.parent, value.ready.id, value.ready.parent,

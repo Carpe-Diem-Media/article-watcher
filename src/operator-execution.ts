@@ -234,6 +234,7 @@ async function loadSetups(config: OperatorConfig): Promise<[ReadySetup, ReadySet
   });
   try {
     for (const setup of setups) {
+      if (setup.admissionMode !== undefined && setup.admissionMode !== 'legacy-v1') block('ROUTED_PROVIDER_WRITES_DISABLED');
       if (setup.databaseId !== config.databaseId) block('DATABASE_BINDING_INVALID');
       if (setup.sourceSha !== config.sourceSha) block('SOURCE_SHA_MISMATCH');
       if (setup.destination.wpEndpoint !== config.wordpressEndpoint ||
