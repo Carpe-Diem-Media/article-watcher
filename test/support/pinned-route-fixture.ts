@@ -6,6 +6,7 @@ import { unstable_splitSqlQuery } from 'wrangler';
 import { canonicalEditorialRevision } from '../../src/editorial-preparation';
 import { buildArticleHtml, parseAdvertorial } from '../../src/article-content';
 import { dispatchReadyPair, type Attempt, type BoundProviders, type Effect, type Entry, type RouteDraftReadback } from '../../src/ready-dispatch';
+import { preparedArticleKey } from '../../src/article-pipeline';
 import { rawImage, ctaLines } from '../../src/synthetic-e2e-fixture';
 import { prepareTrustedReady, type ProducerCheckpoint, type ProducerDependencies, type ProducerSession, type ReadySetup } from '../../src/trusted-ready';
 import { RoutePackages, type RoutePackageAuthority } from '../../src/routing/route-package';
@@ -306,19 +307,22 @@ export async function createPinnedRouteFixture() {
     },
   };
 
-  const execution: Omit<Attempt, 'approvalDigest'> = {
-    id: 'fixture-attempt', operator: setup.operator, sourceSha: 'b'.repeat(40), keys: [articleKey], validFrom: 0,
+  const execution: Omit<Attempt, 'approvalDigest' | 'keys'> = {
+    id: 'fixture-attempt', operator: setup.operator, sourceSha: 'b'.repeat(40), validFrom: 0,
     expiresAt: Date.parse('2026-11-27T00:00:00Z'), effects: ['draft', 'media', 'promotion', 'teams', 'archive'],
   };
   let approval = '';
   let prepared: Awaited<ReturnType<typeof prepareTrustedReady>> | null = null;
-  const dispatch = async (overrides: Partial<Parameters<typeof dispatchReadyPair>[2]> = {}) => {
+  const dispatch = async (overrides: Partial<Parameters<typeof dispatchReadyPair>[2]> = {},
+    editEntry?: (entry: Entry) => void) => {
     if (!prepared) throw new Error('Prepare fixture first');
-    const entry: Entry = { setup, manifestDigest: prepared.manifestDigest, rowDigest: prepared.rowDigest,
+    const entry: Entry = { setup: structuredClone(setup), manifestDigest: prepared.manifestDigest, rowDigest: prepared.rowDigest,
       ctaDigest: hash(JSON.stringify(['Shop', 'See the range.', 'https://example.com/range', 'Browse', 'featured', 'Visit the shop.'])),
       teamsCredentialReference: 'fixture-teams-credential-ref' };
+    editEntry?.(entry);
     approval = JSON.stringify([entry]);
-    const authorization: Attempt = { ...execution, approvalDigest: hash(approval) };
+    const authorization: Attempt = { ...execution, approvalDigest: hash(approval),
+      keys: [preparedArticleKey(entry.setup.company, entry.setup.job)] };
     const dependencies: Parameters<typeof dispatchReadyPair>[2] = {
       db, databaseId, sourceSha: execution.sourceSha, now: () => Date.parse('2026-11-25T12:00:00Z'),
       routing,

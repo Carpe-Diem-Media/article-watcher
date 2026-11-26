@@ -269,6 +269,20 @@ it('rejects a crafted v1 journal for v2 and a missing pin before effects', async
   expect(f.effects()).toEqual(zeroEffects);
 });
 
+it('rejects a mismatched dispatch company, job or approved manifest digest before claiming the pin', async () => {
+  const f = await fixture();
+  await f.prepare();
+  const before = await events(f);
+  await expect(f.dispatch({}, entry => { entry.setup.company = 'different-company'; }))
+    .rejects.toThrow('admission authority');
+  await expect(f.dispatch({}, entry => { entry.setup.job = 'different-job'; }))
+    .rejects.toThrow('admission authority');
+  await expect(f.dispatch({}, entry => { entry.manifestDigest = '0'.repeat(64); }))
+    .rejects.toThrow('pinned READY checkpoint');
+  expect((await events(f)).results).toEqual(before.results);
+  expect(f.effects()).toEqual(zeroEffects);
+});
+
 it.each(['missing mode', 'swapped mode', 'numeric category'] as const)('refuses %s on routed setup admission', async problem => {
   const f = await fixture();
   if (problem === 'missing mode') delete f.setup.admissionMode;
