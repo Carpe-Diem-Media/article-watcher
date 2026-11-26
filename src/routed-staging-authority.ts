@@ -17,6 +17,7 @@ const roles = {
   observation: 'observer', qualification: 'reviewer', editor: 'editor', producer: 'producer',
   ready: 'reviewer', historical: 'reviewer',
   providerObservation: 'observer', initialPass: 'reviewer', finalPass: 'reviewer', peerDisposition: 'reviewer',
+  preparedEditor: 'editor', preparedProducer: 'producer',
 } as const;
 type Purpose = keyof typeof roles;
 export type RoutedTrust = Readonly<Record<(typeof roles)[Purpose], KeyObject>>;
@@ -55,10 +56,14 @@ export function createRoutedStagingAuthority(host: {
   requireRouted(/^[a-f0-9]{40}$/.test(sourceSha) && databaseId.trim(), 'ROUTED_HOST_IDENTITY_INVALID');
 
   function receiptPayload(purpose: Purpose, subject: unknown, issuedAt: number, expiresAt: number) {
-    const version = ['providerObservation', 'initialPass', 'finalPass', 'peerDisposition'].includes(purpose) ? 1 : 2;
+    const version = ['providerObservation', 'initialPass', 'finalPass', 'peerDisposition', 'preparedEditor', 'preparedProducer'].includes(purpose) ? 1 : 2;
     return canonicalJson({
       kind: `article-watcher-routed-${purpose}-v${version}`, sourceSha, databaseId, issuedAt, expiresAt, subject,
     });
+  }
+
+  async function assertCurrent(purpose: Purpose, digest: string) {
+    requireRouted(await isCurrent(purpose, digest) === true, 'ROUTED_AUTHORITY_WITHDRAWN');
   }
 
   async function authenticate(purpose: Purpose, receipt: SignedReceipt, subject: unknown, acceptedAt?: number) {
@@ -74,7 +79,7 @@ export function createRoutedStagingAuthority(host: {
     const expected = receiptPayload(purpose, subject, issuedAt, expiresAt);
     requireRouted(receipt.payload === expected, 'ROUTED_RECEIPT_BINDING_INVALID');
     const digest = hash(receipt.payload);
-    requireRouted(await isCurrent(purpose, digest) === true, 'ROUTED_AUTHORITY_WITHDRAWN');
+    await assertCurrent(purpose, digest);
     const wallTime = now();
     const time = acceptedAt ?? wallTime;
     requireRouted([wallTime, time, issuedAt, expiresAt].every(Number.isSafeInteger) &&
@@ -136,6 +141,6 @@ export function createRoutedStagingAuthority(host: {
     };
   }
 
-  return { admit, authenticate, receiptPayload, routeAuthority, now };
+  return { admit, assertCurrent, authenticate, receiptPayload, routeAuthority, now };
 }
 export type RoutedStagingAuthority = ReturnType<typeof createRoutedStagingAuthority>;
