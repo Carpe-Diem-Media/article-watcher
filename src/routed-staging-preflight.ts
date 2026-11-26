@@ -275,6 +275,11 @@ export function createRoutedStagingPreflight(host: {
     requireRouted(Array.isArray(input.packages) && input.packages.length === 2, 'ROUTED_READY_PAIR_REQUIRED');
     const { jobs, approval } = await common(input.qualification, timing);
     const packages = await Promise.all(jobs.map(({ admitted }, index) => readySubject(input.packages[index], admitted, timing)));
+    if (timing) {
+      const readyCompletedAt = Math.max(...packages.map(({ producer }) => producer.issuedAt));
+      requireRouted(jobs.every(({ evidence }) => evidence.providerTime > readyCompletedAt),
+        'ROUTED_READY_OBSERVATION_BEFORE_COMPLETION');
+    }
     const subjects = packages.map(item => item.subject);
     const inventories = input.packages.map(({ inventory, checkpoint }, index) => {
       const { setup } = jobs[index].admitted;

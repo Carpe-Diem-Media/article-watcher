@@ -839,13 +839,16 @@ it('checks both exact durable packages, then rechecks only the selected singleto
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
   fixtures[1].setCheckpoint(ready.packages[1].checkpoint);
   now = time + 100;
+  function readyFor(renewed: RoutedQualification): RoutedReadyPreflight {
+    return {
+      ...ready, qualification: renewed, approval: receipt('ready', {
+        qualificationDigest: hash(renewed.approval.payload), packages: packages.map(item => item.subject),
+        inventories: ready.packages.map(item => item.inventory),
+      }, 'reviewer', time + 30_000, 2, now),
+    };
+  }
   const renewed = timedQualification();
-  const unbound: RoutedReadyPreflight = {
-    ...ready, qualification: renewed, approval: receipt('ready', {
-      qualificationDigest: hash(renewed.approval.payload), packages: packages.map(item => item.subject),
-      inventories: ready.packages.map(item => item.inventory),
-    }, 'reviewer', time + 30_000, 2, now),
-  };
+  const unbound = readyFor(renewed);
   function bindPreparation(digest = initialPassDigest, preparationStartedAt = time + 1, editorAt = time + 1, producerAt = time + 50) {
     const boundPackages = packages.map(({ evidence, subject }, i) => {
       const preparation = { initialPassDigest: digest, preparationStartedAt };
@@ -854,12 +857,16 @@ it('checks both exact durable packages, then rechecks only the selected singleto
       }, 'editor', time + 30_000, 1, editorAt);
       const producer = receipt('preparedProducer', {
         ...subject, ...preparation, checkpointDigest: hash(canonicalJson(evidence.checkpoint)), editorDigest: hash(editor.payload),
-      }, 'producer', time + 30_000, 1, producerAt);
+      }, 'producer', time + 30_000, 1, producerAt + i * 25);
       return { ...evidence, preparationStartedAt, editor, producer };
     }) as unknown as RoutedReadyPreflight['packages'];
     return { ...unbound, packages: boundPackages };
   }
   const durableReady = bindPreparation();
+  const earlyReady = { ...readyFor(timedQualification(time + 60)), packages: durableReady.packages };
+  expect(await preflight.recordReady(earlyReady)).toMatchObject({
+    status: 'BLOCKED', code: 'ROUTED_READY_OBSERVATION_BEFORE_COMPLETION',
+  });
   for (const invalid of [unbound, bindPreparation('a'.repeat(64)), bindPreparation(initialPassDigest, time),
     bindPreparation(initialPassDigest, time + 1, time), bindPreparation(initialPassDigest, time + 1, time + 1, time),
     { ...durableReady, qualification: timedQualification(time) }]) {
@@ -916,6 +923,31 @@ it('checks both exact durable packages, then rechecks only the selected singleto
   const finalPassDigest = accepted.evidenceDigest;
   const finalSealFile = join(directory, `${scope}.finalPass.json.accepted`);
   const finalSeal = await readFile(finalSealFile, 'utf8');
+  const finalFile = join(directory, `${scope}.finalPass.json`);
+  const finalEnvelope = await readFile(finalFile, 'utf8');
+  const earlyEnvelope = JSON.parse(finalEnvelope);
+  earlyEnvelope.evidence = JSON.stringify({ ...JSON.parse(earlyEnvelope.evidence), input: earlyReady });
+  earlyEnvelope.approvalDigest = hash(earlyReady.approval.payload);
+  const earlyClaims = JSON.parse(earlyEnvelope.receipt.payload);
+  earlyClaims.subject.approvalDigest = earlyEnvelope.approvalDigest;
+  earlyClaims.subject.inputDigest = hash(earlyEnvelope.evidence);
+  const signedEarly = canonicalJson(earlyClaims);
+  earlyEnvelope.receipt = { payload: signedEarly,
+    signature: sign(null, Buffer.from(signedEarly), pairs.get('reviewer')!.privateKey).toString('base64') };
+  const earlySealClaims = JSON.parse(JSON.parse(finalSeal).payload);
+  earlySealClaims.subject.pendingRecordDigest = digest(earlyEnvelope);
+  const earlySeal = canonicalJson(earlySealClaims);
+  try {
+    await writeFile(finalFile, canonicalJson(earlyEnvelope));
+    await writeFile(finalSealFile, canonicalJson({ payload: earlySeal,
+      signature: sign(null, Buffer.from(earlySeal), acceptanceKeys.privateKey).toString('base64') }));
+    expect(await compose(false, directory).preflight.recordReady(earlyReady)).toMatchObject({
+      status: 'BLOCKED', code: 'ROUTED_READY_OBSERVATION_BEFORE_COMPLETION',
+    });
+  } finally {
+    await writeFile(finalFile, finalEnvelope);
+    await writeFile(finalSealFile, finalSeal);
+  }
   const finalClaims = JSON.parse(JSON.parse(finalSeal).payload);
   expect(finalClaims.subject.precedingAcceptance).toBe(initialPassDigest);
   finalClaims.subject.precedingAcceptance = '0'.repeat(64);
