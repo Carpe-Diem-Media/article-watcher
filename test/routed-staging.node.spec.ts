@@ -43,6 +43,7 @@ const namespace: RoutedGraphNamespace = {
 
 type GraphFault = { path: string; change(value: unknown): unknown };
 let fault: GraphFault | undefined;
+const download = vi.fn<typeof fetch>(async () => { throw new Error('Unexpected download'); });
 
 function graphTransport(fixture: Fixture) {
   const { setup, provider } = fixture;
@@ -77,13 +78,13 @@ function graphTransport(fixture: Fixture) {
     const file = files.find(item => item.id === id);
     if (path.endsWith('/content') && file) {
       const bytes = await provider.read(file.id, file.size);
-      return new Response(Uint8Array.from(path === fault?.path ? fault.change(bytes) as Uint8Array : bytes));
+      const checked = path === fault?.path ? fault.change(bytes) : bytes;
+      return checked instanceof Response ? checked : new Response(Uint8Array.from(checked as Uint8Array));
     }
     const item = [...laneFolders, ...companyFolders, ...jobFolders, ...files].find(item => item.id === id);
     if (item) return respond(item);
     throw new Error('Unexpected Graph fixture request ' + path);
   };
-  const download: typeof fetch = async () => { throw new Error('Unexpected download'); };
   return { tenant: d.tenant, request, download };
 }
 
@@ -191,16 +192,29 @@ it('blocks withdrawn and stale observation authority', async () => {
 it('blocks initial qualification on hierarchy, aliases, pagination and occupied READY', async () => {
   const { setup } = qualification.jobs[1];
   const itemPath = '/v1.0/drives/' + setup.destination.drive + '/items/';
-  const aliases = (name: string) => ({ id: 'foreign-child', name, folder: {} });
+  const alias = (name: string, parent: string, id = 'foreign-child') => ({
+    id, name, folder: {}, eTag: 'other-revision', parentReference: { id: parent, driveId: setup.destination.drive },
+  });
+  const append = (directory: string, name: string, id?: string): GraphFault => ({
+    path: itemPath + directory + '/children',
+    change: value => ({ value: [...(value as { value: unknown[] }).value, alias(name, directory, id)] }),
+  });
   const checks: GraphFault[] = [
+    { path: '/v1.0/drives/' + setup.destination.drive + '/root:/automated-workflow/promosie-artikels',
+      change: value => ({ ...(value as object), id: 'unapproved-root' }) },
+    { path: itemPath + namespace.lanes['00-raw-unedited'],
+      change: value => ({ ...(value as object), name: 'unapproved-lane' }) },
+    append(namespace.lanes['01-ready-for-wp'], setup.company),
+    append(setup.raw.parent, setup.job),
+    append(setup.destination.archiveParent, 'different-name', setup.ready.id),
     { path: itemPath + setup.ready.parent, change: value => ({ ...(value as object),
       parentReference: { id: 'unapproved-lane', driveId: setup.destination.drive } }) },
     { path: itemPath + setup.ready.id, change: value => ({ ...(value as object),
       parentReference: { id: setup.ready.parent, driveId: 'foreign-drive' } }) },
     { path: itemPath + setup.raw.parent + '/children', change: value => ({
-      value: [...(value as { value: unknown[] }).value, aliases(setup.job.toUpperCase())] }) },
-    { path: itemPath + setup.destination.archiveParent + '/children', change: () => ({ value: [aliases(setup.job)] }) },
-    { path: itemPath + setup.ready.id + '/children', change: () => ({ value: [aliases('occupied')] }) },
+      value: [...(value as { value: unknown[] }).value, alias(setup.job.toUpperCase(), setup.raw.parent)] }) },
+    { path: itemPath + setup.destination.archiveParent + '/children', change: () => ({ value: [alias(setup.job, setup.destination.archiveParent)] }) },
+    { path: itemPath + setup.ready.id + '/children', change: () => ({ value: [alias('occupied', setup.ready.id)] }) },
     { path: itemPath + setup.ready.parent + '/children', change: value => ({ ...(value as object),
       '@odata.nextLink': 'https://graph.microsoft.com/v1.0/drives/foreign/items/another/children' }) },
   ];
@@ -210,6 +224,18 @@ it('blocks initial qualification on hierarchy, aliases, pagination and occupied 
     finally { fault = undefined; }
   }
   expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'PASS' });
+});
+
+it('blocks an out-of-scope signed transfer without forwarding Graph credentials', async () => {
+  const setup = qualification.jobs[0].setup;
+  const source = setup.originals[0];
+  const path = '/v1.0/drives/' + setup.destination.drive + '/items/' + source.id + '/content';
+  fault = { path, change: () => new Response(null, { status: 302, headers: { location: 'https://foreign.test/file' } }) };
+  download.mockClear();
+  try {
+    expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'BLOCKED' });
+    expect(download).not.toHaveBeenCalled();
+  } finally { fault = undefined; }
 });
 
 it('checks both exact durable packages, then rechecks only the selected singleton after the other moves', async () => {
@@ -224,9 +250,10 @@ it('checks both exact durable packages, then rechecks only the selected singleto
     const editor = receipt('editor', { ...binding(qualification.jobs[index]), human: true, decision: checkpoint.decision });
     const producer = receipt('producer', { ...subject, checkpointDigest: digest(checkpoint), editorDigest: hash(editor.payload) });
     const folder = await fixture.provider.folder(fixture.setup.ready.id);
-    const artifacts = await Promise.all((await fixture.provider.files(folder.id)).map(async ({ id, name, etag, size }) =>
-      ({ id, name, etag, size, sha256: hash(await fixture.provider.read(id, size)) })));
-    return { evidence: { ...subject, checkpoint, editor, producer, inventory: { folder, artifacts } }, subject };
+    const rawFolder = await fixture.provider.folder(fixture.setup.raw.id);
+    const artifacts = await Promise.all((await fixture.provider.files(folder.id)).map(async ({ id, name, parent, etag, size }) =>
+      ({ id, name, parent, etag, size, sha256: hash(await fixture.provider.read(id, size)) })));
+    return { evidence: { ...subject, checkpoint, editor, producer, inventory: { rawFolder, folder, artifacts } }, subject };
   }));
   ready = { qualification, packages: [packages[0].evidence, packages[1].evidence],
     approval: receipt('ready', { qualificationDigest: hash(qualification.approval.payload), packages: packages.map(item => item.subject),
@@ -251,13 +278,23 @@ it('checks both exact durable packages, then rechecks only the selected singleto
   const cases: GraphFault[] = [
     revisionChange,
     revisionFault(selected.setup.ready.id, 'unexpected-folder-revision'),
+    revisionFault(selected.setup.raw.id, 'unexpected-raw-revision'),
+    { path: graphPath + artifact.id, change: value => ({ ...(value as object),
+      parentReference: { id: selected.setup.raw.id, driveId: selected.setup.destination.drive } }) },
+    { path: itemPath + '/children', change: replaceListing(items => [...items.slice(0, -1), items[0]]) },
+    { path: itemPath + '/children', change: replaceListing(items => items.map(item =>
+      item.id === artifact.id ? { ...item, name: artifact.name.toLowerCase() === artifact.name ?
+        artifact.name.toUpperCase() : artifact.name.toLowerCase() } : item)) },
     { path: itemPath + '/children', change: replaceListing(items => items.map(item =>
       item.id === artifact.id ? { ...item, id: 'replacement-id' } : item)) },
     { path: graphPath + artifact.id + '/content', change: value => (value as Uint8Array).map((byte, i) => i ? byte : byte ^ 1) },
     { path: itemPath + '/children', change: replaceListing(items => items.filter(item => item.id !== artifact.id)) },
     { path: itemPath + '/children', change: replaceListing(items => [...items, { ...items[0], id: 'extra-artifact' }]) },
     { path: graphPath + selected.setup.destination.archiveParent + '/children',
-      change: replaceListing(() => [{ id: 'case-alias-archive', name: selected.setup.job.toUpperCase() }]) },
+      change: replaceListing(() => [{ id: 'case-alias-archive', name: selected.setup.job.toUpperCase(),
+        eTag: 'conflicting-revision', folder: {}, parentReference: {
+          id: selected.setup.destination.archiveParent, driveId: selected.setup.destination.drive,
+        } }]) },
   ];
   for (const changedObservation of cases) {
     fault = changedObservation;

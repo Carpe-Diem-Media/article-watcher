@@ -168,15 +168,17 @@ export function createRoutedStagingPreflight(host: {
     const subjects = await Promise.all(jobs.map(({ admitted }, index) => readySubject(input.packages[index], admitted)));
     const inventories = input.packages.map(({ inventory, checkpoint }, index) => {
       const { setup } = jobs[index].admitted;
-      const { artifacts, folder } = inventory;
+      const { artifacts, folder, rawFolder } = inventory;
       const manifest = JSON.parse(checkpoint.manifest);
       const names = ['manifest.json', 'READY', manifest.article.name, manifest.report.name,
         ...('sourceId' in manifest.featured ? [manifest.featured.name] : [])].sort();
       requireRouted(folder.id === setup.ready.id && folder.parent === setup.ready.parent && folder.name === setup.job &&
-        typeof folder.etag === 'string' && folder.etag.trim() && Array.isArray(artifacts) &&
+        typeof folder.etag === 'string' && folder.etag.trim() &&
+        rawFolder.id === setup.raw.id && rawFolder.parent === setup.raw.parent && rawFolder.name === setup.job &&
+        typeof rawFolder.etag === 'string' && rawFolder.etag.trim() && Array.isArray(artifacts) &&
         artifacts.length === names.length && new Set(names.map(name => name.toLowerCase())).size === names.length &&
         isDeepStrictEqual(artifacts.map(file => file.name).sort(), names) &&
-        artifacts.every(file => typeof file.id === 'string' && file.id.trim() &&
+        artifacts.every(file => file.parent === folder.id && typeof file.id === 'string' && file.id.trim() &&
           typeof file.name === 'string' && file.name && !/[\\/\x00-\x1f]/.test(file.name) &&
           typeof file.etag === 'string' && file.etag.trim() && Number.isSafeInteger(file.size) &&
           file.size > 0 && file.size <= 4 * 1024 * 1024 && isDigest(file.sha256)), 'ROUTED_READY_INVENTORY_INVALID');

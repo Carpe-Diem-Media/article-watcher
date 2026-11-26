@@ -244,7 +244,12 @@ class GraphRead {
 }
 
 export type RoutedGraphNamespace = { rootId: string; lanes: Record<Lane, string>; downloadOrigins: string[] };
-export type RoutedReadyInventory = { folder: { id: string; parent: string; name: string; etag: string }; artifacts: Artifact[] };
+type RoutedFolderRevision = { id: string; parent: string; name: string; etag: string };
+export type RoutedReadyInventory = {
+  rawFolder: RoutedFolderRevision;
+  folder: RoutedFolderRevision;
+  artifacts: (Artifact & { parent: string })[];
+};
 
 /** Read and validate one signed routed package using injected GET transports only. */
 export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
@@ -255,8 +260,11 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
   check(setup.admissionMode === 'route-aware-v2' && transport.tenant === d.tenant &&
     namespace.rootId && lanes.every(lane => typeof namespace.lanes[lane] === 'string' && namespace.lanes[lane].length > 0) &&
     origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin), 'ROUTED_GRAPH_BINDING_INVALID');
-  check(!inventory || (inventory.folder.id === ready.id && inventory.folder.parent === ready.parent &&
-    inventory.folder.name === job && inventory.folder.etag), 'GRAPH_READY_FOLDER_STALE');
+  const bindsFolder = (observed: RoutedFolderRevision, expected: typeof ready) =>
+    observed.id === expected.id && observed.parent === expected.parent && observed.name === job &&
+    typeof observed.etag === 'string' && observed.etag.trim();
+  check(!inventory || (bindsFolder(inventory.rawFolder, raw) && bindsFolder(inventory.folder, ready) &&
+    inventory.artifacts.every(file => file.parent === ready.id)), 'GRAPH_READY_INVENTORY_BINDING_INVALID');
   check(originals.every(file => file.parent === raw.id), 'RAW_PARENT_MAPPING_MISMATCH');
 
   const reader = new GraphRead(transport.request);
@@ -300,14 +308,15 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
       const siblings = await children(companyId);
       const expected = jobs[index];
       if (expected) jobFolders.push(await uniqueFolder(siblings, expected.id, job, expected.parent));
-      else check(siblings.every(item => item.id !== ready.id && item.name?.toLowerCase() !== job.toLowerCase()),
+      else check(siblings.every(item => item.id !== ready.id && item.id !== raw.id && item.name.toLowerCase() !== job.toLowerCase()),
         'GRAPH_FOLDER_MISSING_OR_COLLISION');
     }
     return jobFolders;
   }
 
   const [rawFolder, readyFolder] = await checkHierarchy();
-  check(!inventory || readyFolder.eTag === inventory.folder.etag, 'GRAPH_READY_FOLDER_STALE');
+  check(!inventory || (rawFolder.eTag === inventory.rawFolder.etag && readyFolder.eTag === inventory.folder.etag),
+    'GRAPH_READY_FOLDER_STALE');
   const exactFile = (item: Item, approved: Artifact, parent: string) => item.id === approved.id &&
     item.name === approved.name && item.eTag === approved.etag && item.size === approved.size && item.file && !item.folder &&
     item.parentReference?.id === parent && item.parentReference.driveId === d.drive;
