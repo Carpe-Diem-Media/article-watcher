@@ -10,7 +10,6 @@ import { validateImage } from './pipeline-utils';
 import type { ClientConfig, Env } from './index';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 import type { PackageRoute } from './routing/route-package';
-import type { BoundProviders } from './ready-dispatch';
 
 const graphOrigin = 'https://graph.microsoft.com';
 const maxPages = 20;
@@ -244,65 +243,99 @@ class GraphRead {
   }
 }
 
-/** Fixed Graph GETs for the supervised routed verifier. No credentials or default fetch. */
-export function bindRoutedGraphRead(setup: ReadySetup, transport: {
-  tenant: string;
-  request: typeof fetch;
-  download: typeof fetch;
-  downloadOrigins: readonly string[];
-}): Pick<BoundProviders, 'folder' | 'files' | 'read'> {
-  const { destination, raw, ready } = structuredClone(setup);
-  const { request, download, tenant } = transport;
-  const origins = [...transport.downloadOrigins];
-  check(setup.admissionMode === 'route-aware-v2' && tenant === destination.tenant &&
-    origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin),
-  'ROUTED_GRAPH_BINDING_INVALID');
-  const reader = new GraphRead(request);
-  const drive = '/v1.0/drives/' + segment(destination.drive);
-  const item = (id: string) => drive + '/items/' + segment(id);
-  const parents = new Map([[raw.id, raw.parent], [ready.id, ready.parent]]);
-  const files = new Map<string, { id: string; parent: string; etag: string; size: number; name: string }>();
-  return {
-    async folder(id) {
-      check(parents.has(id), 'ROUTED_GRAPH_FOLDER_OUTSIDE_SCOPE');
-      const linked = await reader.object<{ id: string }>('/v1.0/sites/' + segment(destination.site) + '/drive');
-      check(linked.id === destination.drive, 'GRAPH_SITE_DRIVE_MISMATCH');
-      const value = await reader.object<Item>(item(id));
-      check(value.id === id && value.parentReference && value.parentReference.id === parents.get(id) &&
-        value.parentReference.driveId === destination.drive && value.folder && !value.file && value.eTag,
-      'GRAPH_FOLDER_IDENTITY_MISMATCH');
-      return { id, name: value.name, parent: value.parentReference.id, etag: value.eTag };
-    },
-    async files(id) {
-      check(parents.has(id), 'ROUTED_GRAPH_FOLDER_OUTSIDE_SCOPE');
-      const values = await reader.list<Item>(item(id) + '/children');
-      check(values.length <= 16, 'ROUTED_GRAPH_FILE_LIMIT');
-      for (const [key, scoped] of files) if (scoped.parent === id) files.delete(key);
-      return values.map(value => {
-        check(value.parentReference?.id === id && value.parentReference.driveId === destination.drive &&
-          value.file && !value.folder && value.eTag && typeof value.size === 'number' &&
-          Number.isSafeInteger(value.size) && value.size > 0 && value.size <= maxFileBytes &&
-          !files.has(value.id), 'ROUTED_GRAPH_FILE_OUTSIDE_SCOPE');
-        const scoped = { id: value.id, parent: id, etag: value.eTag, size: value.size, name: value.name };
-        files.set(value.id, scoped);
-        return { ...scoped, kind: 'file' as const };
-      });
-    },
-    async read(id, limit) {
-      const scoped = files.get(id);
-      check(scoped && scoped.size === limit, 'ROUTED_GRAPH_FILE_OUTSIDE_SCOPE');
-      async function checkMetadata() {
-        const value = await reader.object<Item>(item(id));
-        check(value.id === id && value.parentReference?.id === scoped!.parent &&
-          value.parentReference.driveId === destination.drive && value.file && !value.folder &&
-          value.eTag === scoped!.etag && value.name === scoped!.name && value.size === scoped!.size, 'GRAPH_FILE_IDENTITY_STALE');
-      }
-      await checkMetadata();
-      const bytes = await reader.bytes(item(id) + '/content', limit, origins, download);
-      await checkMetadata();
-      return bytes;
-    },
-  };
+export type RoutedGraphNamespace = { rootId: string; lanes: Record<Lane, string>; downloadOrigins: string[] };
+export type RoutedReadyInventory = { folder: { id: string; parent: string; name: string; etag: string }; artifacts: Artifact[] };
+
+/** Read and validate one signed routed package using injected GET transports only. */
+export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
+  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }) {
+  const { destination, raw, ready, originals, company, job } = structuredClone(setup);
+  const d = destination;
+  const origins = [...namespace.downloadOrigins];
+  check(setup.admissionMode === 'route-aware-v2' && transport.tenant === d.tenant &&
+    namespace.rootId && lanes.every(lane => typeof namespace.lanes[lane] === 'string' && namespace.lanes[lane].length > 0) &&
+    origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin), 'ROUTED_GRAPH_BINDING_INVALID');
+  check(!inventory || (inventory.folder.id === ready.id && inventory.folder.parent === ready.parent &&
+    inventory.folder.name === job && inventory.folder.etag), 'GRAPH_READY_FOLDER_STALE');
+  check(originals.every(file => file.parent === raw.id), 'RAW_PARENT_MAPPING_MISMATCH');
+
+  const reader = new GraphRead(transport.request);
+  const drive = '/v1.0/drives/' + segment(d.drive);
+  const itemPath = (id: string) => drive + '/items/' + segment(id);
+  const read = (id: string) => reader.object<Item>(itemPath(id));
+  async function children(id: string) {
+    const items = await reader.list<Item>(itemPath(id) + '/children');
+    check(items.every(item => typeof item.id === 'string' && item.id.trim() &&
+      typeof item.name === 'string' && item.name.trim() &&
+      item.parentReference?.id === id && item.parentReference.driveId === d.drive), 'GRAPH_FOLDER_IDENTITY_MISMATCH');
+    return items;
+  }
+  const exactFolder = (item: Item, id: string, name: string, parent: string) => item.id === id && item.name === name &&
+    item.eTag && item.parentReference?.id === parent && item.parentReference.driveId === d.drive && item.folder && !item.file;
+
+  async function uniqueFolder(items: Item[], id: string, name: string, parent: string) {
+    const matches = items.filter(item => item.id === id || item.name?.toLowerCase() === name.toLowerCase());
+    check(matches.length === 1 && matches[0].id === id, 'GRAPH_FOLDER_MISSING_OR_COLLISION');
+    const observed = await read(id);
+    check(exactFolder(matches[0], id, name, parent) && exactFolder(observed, id, name, parent) &&
+      observed.eTag === matches[0].eTag, 'GRAPH_FOLDER_IDENTITY_MISMATCH');
+    return observed;
+  }
+
+  const parents = [raw.parent, ready.parent, d.archiveParent];
+  const jobs = [raw, ready];
+  async function checkHierarchy() {
+    const observedDrive = await reader.object<{ id: string }>('/v1.0/sites/' + segment(d.site) + '/drive');
+    check(observedDrive.id === d.drive, 'GRAPH_SITE_DRIVE_MISMATCH');
+    const root = await reader.object<Item>(drive + '/root:/automated-workflow/promosie-artikels');
+    check(root.id === namespace.rootId && root.name === 'promosie-artikels' && root.eTag &&
+      root.folder && !root.file && root.parentReference?.driveId === d.drive, 'GRAPH_ROOT_MISMATCH');
+    const rootChildren = await children(root.id);
+    const jobFolders: Item[] = [];
+    for (const [index, lane] of lanes.entries()) {
+      const laneId = namespace.lanes[lane];
+      await uniqueFolder(rootChildren, laneId, lane, root.id);
+      const companyId = parents[index];
+      await uniqueFolder(await children(laneId), companyId, company, laneId);
+      const siblings = await children(companyId);
+      const expected = jobs[index];
+      if (expected) jobFolders.push(await uniqueFolder(siblings, expected.id, job, expected.parent));
+      else check(siblings.every(item => item.id !== ready.id && item.name?.toLowerCase() !== job.toLowerCase()),
+        'GRAPH_FOLDER_MISSING_OR_COLLISION');
+    }
+    return jobFolders;
+  }
+
+  const [rawFolder, readyFolder] = await checkHierarchy();
+  check(!inventory || readyFolder.eTag === inventory.folder.etag, 'GRAPH_READY_FOLDER_STALE');
+  const exactFile = (item: Item, approved: Artifact, parent: string) => item.id === approved.id &&
+    item.name === approved.name && item.eTag === approved.etag && item.size === approved.size && item.file && !item.folder &&
+    item.parentReference?.id === parent && item.parentReference.driveId === d.drive;
+
+  async function load(parent: string, approved: Artifact[]) {
+    const verify = async () => {
+      const observed = await children(parent);
+      check(observed.length === approved.length && approved.every(file => observed.some(item => exactFile(item, file, parent))),
+        'GRAPH_INVENTORY_MISMATCH');
+    };
+    const payload = new Map<string, Uint8Array>();
+    await verify();
+    for (const file of approved) {
+      check(exactFile(await read(file.id), file, parent), 'GRAPH_FILE_IDENTITY_STALE');
+      const bytes = await reader.bytes(itemPath(file.id) + '/content', file.size, origins, transport.download);
+      check(sha256(bytes) === file.sha256, 'GRAPH_FILE_DIGEST_MISMATCH');
+      check(exactFile(await read(file.id), file, parent), 'GRAPH_FILE_IDENTITY_STALE');
+      payload.set(file.name, bytes);
+    }
+    await verify();
+    return payload;
+  }
+
+  const originalBytes = await load(raw.id, originals);
+  const preparedBytes = await load(ready.id, inventory?.artifacts ?? []);
+  const [rawAfter, readyAfter] = await checkHierarchy();
+  check(rawFolder.eTag === rawAfter.eTag && readyFolder.eTag === readyAfter.eTag, 'GRAPH_FOLDER_REVISION_CHANGED');
+  return { originals: originalBytes, prepared: preparedBytes };
 }
 
 function approvedEntries(bytes: string, authority: Authority, databaseId: string): Target[] {

@@ -7,20 +7,17 @@ import type { IntakeDependencies } from './routing/intake';
 import { isDigest, sameSite } from './routing/policy';
 import { buildArticleHtml, parseAdvertorial } from './article-content';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
-import { type BoundProviders } from './ready-dispatch';
 import {
   requireRouted, routedStagingReceiptDigest as digest, type RoutedAdmission, type RoutedStagingAuthority,
 } from './routed-staging-authority';
 import type { SignedReceipt } from './trusted-ready-provider';
-import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
-import { verifyRoutedReadyPackage, readStagingReadyRow } from './staging-preflight';
+import type { ProducerCheckpoint } from './trusted-ready';
+import { verifyRoutedGraph, verifyRoutedReadyPackage, readStagingReadyRow,
+  type RoutedGraphNamespace, type RoutedReadyInventory } from './staging-preflight';
 
 const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-const sorted = <T extends { id: string }>(items: readonly T[]) => [...items].sort((a, b) => a.id.localeCompare(b.id));
-
-type ReadGraph = Pick<BoundProviders, 'folder' | 'files' | 'read'>;
-
 export interface RoutedQualificationJob extends RoutedAdmission {
+  namespace: RoutedGraphNamespace;
   observation: {
     provider: string;
     permissions: string;
@@ -31,7 +28,7 @@ export interface RoutedQualificationJob extends RoutedAdmission {
 }
 
 interface ReadyEvidence {
-  artifactIds: string[];
+  inventory: RoutedReadyInventory;
   manifestDigest: string;
   contractDigest: string;
   rowDigest: string;
@@ -56,10 +53,26 @@ function validatePair(jobs: RoutedQualification['jobs']) {
   requireRouted(jobs.length === 2 && jobs[0].setup.company !== jobs[1].setup.company &&
     jobs[0].setup.destination.category !== jobs[1].setup.destination.category, 'ROUTED_DISTINCT_JOBS_REQUIRED');
   const ids = new Set<string>();
-  for (const { setup } of jobs) {
+  const namespaces = new Map<string, RoutedGraphNamespace>();
+  const infrastructure = new Set<string>();
+  for (const { setup, namespace } of jobs) {
     const { tenant, drive, archiveParent, site, team, channel, mode } = setup.destination;
     requireRouted([tenant, drive, site, team, channel, setup.operator, setup.editor, setup.decision].every(
       value => typeof value === 'string' && value.trim()) && mode === 'workflows-webhook', 'ROUTED_DESTINATION_INVALID');
+    const scope = JSON.stringify([tenant, drive]);
+    const prior = namespaces.get(scope);
+    const lanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
+    requireRouted(Object.keys(namespace.lanes).length === lanes.length && Array.isArray(namespace.downloadOrigins) &&
+      namespace.downloadOrigins.every(origin => typeof origin === 'string' && origin.startsWith('https://') &&
+        new URL(origin).origin === origin) && new Set(namespace.downloadOrigins).size === namespace.downloadOrigins.length,
+    'ROUTED_NAMESPACE_INVALID');
+    const approvedIds = [namespace.rootId, ...lanes.map(lane => namespace.lanes[lane])];
+    requireRouted(approvedIds.every(id => typeof id === 'string' && id.trim()) &&
+      new Set(approvedIds).size === approvedIds.length &&
+      (!prior || prior.rootId === namespace.rootId && isDeepStrictEqual(prior.lanes, namespace.lanes)),
+    'ROUTED_NAMESPACE_INVALID');
+    namespaces.set(scope, namespace);
+    for (const id of approvedIds) infrastructure.add(JSON.stringify([tenant, drive, id]));
     for (const id of [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
       ...setup.originals.map(file => file.id)]) {
       const scope = JSON.stringify([tenant, drive, id]);
@@ -69,10 +82,11 @@ function validatePair(jobs: RoutedQualification['jobs']) {
     const names = new Set<string>();
     for (const file of setup.originals) {
       requireRouted(file.name && !/[\\/\x00-\x1f]/.test(file.name) && !names.has(file.name.toLowerCase()) &&
-        Number.isSafeInteger(file.size) && file.size > 0 && file.size <= 32 * 1024 * 1024, 'ROUTED_RAW_MAPPING_INVALID');
+        Number.isSafeInteger(file.size) && file.size > 0 && file.size <= 4 * 1024 * 1024, 'ROUTED_RAW_MAPPING_INVALID');
       names.add(file.name.toLowerCase());
     }
   }
+  requireRouted([...ids].every(id => !infrastructure.has(id)), 'ROUTED_GRAPH_IDENTITY_COLLISION');
 }
 
 export function createRoutedStagingPreflight(host: {
@@ -80,8 +94,8 @@ export function createRoutedStagingPreflight(host: {
   db: D1Database;
   policies(job: RoutedAdmission): RoutingPolicies;
   intake(job: RoutedAdmission): IntakeDependencies;
-  /** A trusted host binds fixed, GET-only Graph reads to the signed setup. */
-  graph(job: RoutedAdmission): ReadGraph;
+  /** Trusted host supplies only injected transports. Preflight owns the scoped requests. */
+  graph(job: RoutedAdmission): Parameters<typeof verifyRoutedGraph>[3];
   /** Exact authenticated draft discovery through the read-only WordPress binding. */
   wordpress(job: RoutedAdmission): Pick<ReturnType<typeof createRoutedWordPressReader>, 'inspectDraft'>;
   /** Independent journal read. The signed checkpoint must match its exact contents. */
@@ -101,7 +115,7 @@ export function createRoutedStagingPreflight(host: {
       requireRouted(isDeepStrictEqual(Object.keys(job.observation).sort(), ['isolation', 'permissions', 'provider', 'scannerExclusion']) &&
         references.every(value => typeof value === 'string' && value.trim()), 'ROUTED_OBSERVATION_INCOMPLETE');
       const evidence = await authority.authenticate('observation', job.observationReceipt, {
-        ...admitted.binding, observation: job.observation,
+        ...admitted.binding, namespace: job.namespace, observation: job.observation,
       });
       requireRouted(authority.now() - evidence.issuedAt <= 60_000, 'ROUTED_OBSERVATION_STALE');
       return { job, admitted, subject: { ...admitted.binding, observationDigest: evidence.digest } };
@@ -112,7 +126,11 @@ export function createRoutedStagingPreflight(host: {
 
   async function inspect(input: RoutedQualification) {
     const { jobs, approval } = await common(input);
-    await Promise.all(jobs.map(({ job }) => routing(job).qualify(job.setup, job.route)));
+    const reads = await Promise.allSettled(jobs.map(async ({ job }) => {
+      await routing(job).qualify(job.setup, job.route);
+      await verifyRoutedGraph(job.setup, job.namespace, null, graph(structuredClone(job)));
+    }));
+    requireRouted(reads.every(read => read.status === 'fulfilled'), 'ROUTED_NAMESPACE_QUALIFICATION_BLOCKED');
     requireRouted((await common(input)).approval.digest === approval.digest, 'ROUTED_QUALIFICATION_CHANGED');
     return approval.digest;
   }
@@ -148,11 +166,21 @@ export function createRoutedStagingPreflight(host: {
     requireRouted(Array.isArray(input.packages) && input.packages.length === 2, 'ROUTED_READY_PAIR_REQUIRED');
     const { jobs, approval } = await common(input.qualification);
     const subjects = await Promise.all(jobs.map(({ admitted }, index) => readySubject(input.packages[index], admitted)));
-    const inventories = input.packages.map(({ artifactIds }) => {
-      requireRouted(Array.isArray(artifactIds) && [4, 5].includes(artifactIds.length) &&
-        artifactIds.every(id => typeof id === 'string' && id.trim()) &&
-        isDeepStrictEqual([...new Set(artifactIds)].sort(), artifactIds), 'ROUTED_READY_IDENTITIES_INVALID');
-      return artifactIds;
+    const inventories = input.packages.map(({ inventory, checkpoint }, index) => {
+      const { setup } = jobs[index].admitted;
+      const { artifacts, folder } = inventory;
+      const manifest = JSON.parse(checkpoint.manifest);
+      const names = ['manifest.json', 'READY', manifest.article.name, manifest.report.name,
+        ...('sourceId' in manifest.featured ? [manifest.featured.name] : [])].sort();
+      requireRouted(folder.id === setup.ready.id && folder.parent === setup.ready.parent && folder.name === setup.job &&
+        typeof folder.etag === 'string' && folder.etag.trim() && Array.isArray(artifacts) &&
+        artifacts.length === names.length && new Set(names.map(name => name.toLowerCase())).size === names.length &&
+        isDeepStrictEqual(artifacts.map(file => file.name).sort(), names) &&
+        artifacts.every(file => typeof file.id === 'string' && file.id.trim() &&
+          typeof file.name === 'string' && file.name && !/[\\/\x00-\x1f]/.test(file.name) &&
+          typeof file.etag === 'string' && file.etag.trim() && Number.isSafeInteger(file.size) &&
+          file.size > 0 && file.size <= 4 * 1024 * 1024 && isDigest(file.sha256)), 'ROUTED_READY_INVENTORY_INVALID');
+      return inventory;
     });
     const subject = { qualificationDigest: approval.digest, packages: subjects, inventories };
     const ready = await authority.authenticate('ready', input.approval, subject);
@@ -162,9 +190,11 @@ export function createRoutedStagingPreflight(host: {
       const { setup } = admitted;
       const { tenant, drive, archiveParent } = setup.destination;
       return [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, archiveParent,
-        ...setup.originals.map(({ id }) => id), ...inventories[i]].map(id => JSON.stringify([tenant, drive, id]));
+        ...setup.originals.map(({ id }) => id), ...inventories[i].artifacts.map(file => file.id)].map(id => JSON.stringify([tenant, drive, id]));
     });
-    requireRouted(new Set(ids).size === ids.length, 'ROUTED_READY_IDENTITY_COLLISION');
+    const infrastructure = new Set(jobs.flatMap(({ job }) => [job.namespace.rootId, ...Object.values(job.namespace.lanes)]
+      .map(id => JSON.stringify([job.setup.destination.tenant, job.setup.destination.drive, id]))));
+    requireRouted(new Set(ids).size === ids.length && ids.every(id => !infrastructure.has(id)), 'ROUTED_READY_IDENTITY_COLLISION');
     const selected = jobs.filter(({ admitted }) => selectedKey === undefined || admitted.key === selectedKey);
     requireRouted(selected.length > 0, 'ROUTED_SINGLETON_NOT_QUALIFIED');
     const reads = await Promise.allSettled(selected.map(async ({ job, admitted }) => {
@@ -175,9 +205,7 @@ export function createRoutedStagingPreflight(host: {
       const checkpoint = await journal(key);
       requireRouted(row?.state === 'ready' && checkpoint && isDeepStrictEqual(checkpoint, evidence.checkpoint),
         'ROUTED_READY_CHECKPOINT_REQUIRED');
-      const provider = graph(structuredClone(job));
-      const snapshot = await readInventory(setup, provider, evidence);
-      requireRouted(isDeepStrictEqual(snapshot.identities, inventories[index]), 'ROUTED_READY_IDENTITIES_CHANGED');
+      const snapshot = await verifyRoutedGraph(setup, job.namespace, inventories[index], graph(structuredClone(job)));
       const { article } = await verifyRoutedReadyPackage(setup, evidence, row, checkpoint, route, snapshot);
       const parsed = parseAdvertorial(article.text);
       const observed = await wordpress(structuredClone(job)).inspectDraft({
@@ -218,37 +246,4 @@ export function createRoutedStagingPreflight(host: {
     },
     execute(): never { throw new Error('ROUTED_PROVIDER_WRITES_DISABLED'); },
   };
-}
-
-type ReadyArtifact = Awaited<ReturnType<ReadGraph['files']>>[number];
-async function readInventory(setup: ReadySetup, graph: ReadGraph, evidence: ReadyEvidence) {
-  const manifest = JSON.parse(evidence.checkpoint.manifest);
-  const names = ['manifest.json', 'READY', manifest.article.name, manifest.report.name,
-    ...('sourceId' in manifest.featured ? [manifest.featured.name] : [])];
-  requireRouted(new Set(names).size === names.length && names.every(name => typeof name === 'string' && name &&
-    !/[\\/\x00-\x1f]/.test(name)), 'ROUTED_READY_ARTIFACT_NAME_INVALID');
-
-  async function readFolder(expected: ReadySetup['ready'], validate: (files: readonly ReadyArtifact[]) => boolean) {
-    const folder = await graph.folder(expected.id);
-    const files = sorted(await graph.files(expected.id));
-    requireRouted(folder.id === expected.id && folder.parent === expected.parent && folder.name === setup.job && folder.etag &&
-      validate(files) && new Set(files.map(file => file.id)).size === files.length &&
-      files.every(file => file.id && file.parent === expected.id && file.kind === 'file' && file.etag &&
-        Number.isSafeInteger(file.size) && file.size > 0 && file.size <= 32 * 1024 * 1024), 'ROUTED_FOLDER_INVENTORY_INVALID');
-    const bytes = new Map<string, Uint8Array>();
-    for (const file of files) {
-      const body = Uint8Array.from(await graph.read(file.id, file.size));
-      requireRouted(body.length === file.size, 'ROUTED_FILE_LENGTH_MISMATCH');
-      bytes.set(file.name, body);
-    }
-    requireRouted(isDeepStrictEqual(await graph.folder(expected.id), folder) &&
-      isDeepStrictEqual(sorted(await graph.files(expected.id)), files), 'ROUTED_FOLDER_CHANGED');
-    return { bytes, ids: files.map(file => file.id).sort() };
-  }
-  const raw = await readFolder(setup.raw, files => files.length === setup.originals.length &&
-    setup.originals.every(original => files.some(file => file.id === original.id && file.name === original.name &&
-      file.etag === original.etag && file.size === original.size)));
-  const ready = await readFolder(setup.ready, files => files.length === names.length &&
-    names.every(name => files.some(file => file.name === name)));
-  return { originals: raw.bytes, prepared: ready.bytes, identities: ready.ids };
 }

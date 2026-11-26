@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { preparedArticleKey } from '../src/article-pipeline';
 import { canonicalJson } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
-import { bindRoutedGraphRead } from '../src/staging-preflight';
+import type { RoutedGraphNamespace } from '../src/staging-preflight';
 import { createRoutedStagingAuthority, routedStagingReceiptDigest as digest, type RoutedTrust } from '../src/routed-staging-authority';
 import { createRoutedStagingPreflight, type RoutedQualificationJob, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
 import { createPinnedRouteFixture } from './support/pinned-route-fixture';
@@ -13,7 +13,7 @@ type Fixture = Awaited<ReturnType<typeof createPinnedRouteFixture>>;
 let fixtures: [Fixture, Fixture];
 let qualification: RoutedReadyPreflight['qualification'];
 let ready: RoutedReadyPreflight;
-const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const time = Date.now();
 let now = time;
 let withdrawn = '';
@@ -34,12 +34,65 @@ function binding(job: Pick<RoutedQualificationJob, 'setup' | 'route'>) {
     profile: 'sponsored', mode: 'route-aware-v2' };
 }
 
+const namespace: RoutedGraphNamespace = {
+  rootId: 'fixture-routed-root',
+  lanes: { '00-raw-unedited': 'fixture-company-root', '01-ready-for-wp': 'fixture-ready-root',
+    '02-drafts-created': 'fixture-archive-root' },
+  downloadOrigins: ['https://approved-transfer.test'],
+};
+
+type GraphFault = { path: string; change(value: unknown): unknown };
+let fault: GraphFault | undefined;
+
+function graphTransport(fixture: Fixture) {
+  const { setup, provider } = fixture;
+  const d = setup.destination;
+  const drive = '/v1.0/drives/' + d.drive;
+  const lanes = Object.entries(namespace.lanes);
+  const parents = [setup.raw.parent, setup.ready.parent, d.archiveParent];
+  const root = { id: namespace.rootId, name: 'promosie-artikels', eTag: 'root-etag', folder: {},
+    parentReference: { driveId: d.drive } };
+  const folder = (id: string, name: string, parent: string, eTag = 'fixture-folder-etag') =>
+    ({ id, name, eTag, folder: {}, parentReference: { id: parent, driveId: d.drive } });
+  const request: typeof fetch = async (url, opts) => {
+    const parsed = new URL(String(url));
+    expect(parsed.origin).toBe('https://graph.microsoft.com');
+    expect(opts?.method).toBe('GET');
+    const path = decodeURIComponent(parsed.pathname);
+    const respond = (value: unknown) => Response.json(fault && (path === fault.path || fault.path === '') ? fault.change(value) : value);
+    if (path === '/v1.0/sites/' + d.site + '/drive') return respond({ id: d.drive });
+    if (path === drive + '/root:/automated-workflow/promosie-artikels' || path === drive + '/items/' + root.id) return respond(root);
+    const id = path.slice((drive + '/items/').length).split('/')[0];
+    const laneFolders = lanes.map(([name, lane]) => folder(lane, name, root.id));
+    const companyFolders = parents.map((parent, i) => folder(parent, setup.company, lanes[i][1]));
+    const jobFolders = await Promise.all([setup.raw.id, setup.ready.id].map(async key => {
+      const current = await provider.folder(key);
+      return folder(current.id, current.name, current.parent, current.etag);
+    }));
+    const files = (await Promise.all(jobFolders.map(async ({ id: key }) => (await provider.files(key)).map(file =>
+      ({ id: file.id, name: file.name, size: file.size, eTag: file.etag, file: {},
+        parentReference: { id: key, driveId: d.drive } }))))).flat();
+    if (path.endsWith('/children')) return respond({ value: [...laneFolders, ...companyFolders, ...jobFolders, ...files]
+      .filter(item => item.parentReference.id === id) });
+    const file = files.find(item => item.id === id);
+    if (path.endsWith('/content') && file) {
+      const bytes = await provider.read(file.id, file.size);
+      return new Response(Uint8Array.from(path === fault?.path ? fault.change(bytes) as Uint8Array : bytes));
+    }
+    const item = [...laneFolders, ...companyFolders, ...jobFolders, ...files].find(item => item.id === id);
+    if (item) return respond(item);
+    throw new Error('Unexpected Graph fixture request ' + path);
+  };
+  const download: typeof fetch = async () => { throw new Error('Unexpected download'); };
+  return { tenant: d.tenant, request, download };
+}
+
 function compose(hidePin = false) {
   const [first] = fixtures;
   const authority = createRoutedStagingAuthority({ keys, sourceSha: first.setup.sourceSha, databaseId: first.setup.databaseId,
     now: () => now, isCurrent: async (_, proof) => proof !== withdrawn });
   const find = (company: string) => fixtures.find(fixture => fixture.setup.company === company)!;
-  const graph = vi.fn((job: RoutedQualificationJob) => find(job.setup.company).provider);
+  const graph = vi.fn((job: RoutedQualificationJob) => graphTransport(find(job.setup.company)));
   const db = hidePin ? {
     prepare(sql: string) {
       return first.db.prepare(sql.startsWith('SELECT route, manifest_digest') ? sql + ' AND 0 = 1' : sql);
@@ -68,7 +121,7 @@ beforeAll(async () => {
     const observation = { provider: 'fixture-provider', permissions: 'fixture-permissions',
       isolation: 'fixture-isolation', scannerExclusion: 'fixture-scanner' };
     const policyApproval = receipt('policyApproval', { site, policy });
-    return { setup, route, observation, observationReceipt: receipt('observation', { ...subject, observation }),
+    return { setup, route, namespace, observation, observationReceipt: receipt('observation', { ...subject, namespace, observation }),
       receipts: { setup: receipt('setup', subject), policyApproval,
         policyActivation: receipt('policyActivation', { site, policy, fence: route.activeFence, approvalDigest: hash(policyApproval.payload) }) } };
   })) as [RoutedQualificationJob, RoutedQualificationJob];
@@ -82,7 +135,7 @@ afterAll(async () => { await fixtures?.[0].close(); });
 it('qualifies both proposed jobs before preparation and denies all execution, including a sponsored waiver', async () => {
   const { authority, preflight, graph } = compose();
   expect(await preflight.qualify(qualification)).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
-  expect(graph).not.toHaveBeenCalled();
+  expect(graph).toHaveBeenCalledTimes(2);
   const job = structuredClone(qualification.jobs[0]);
   job.setup.featured = { waiver: 'Independently approved fixture waiver' };
   job.receipts.setup = receipt('setup', binding(job));
@@ -113,6 +166,10 @@ it.each([
   ['expired receipt', (job: RoutedQualificationJob) => { job.receipts.setup = receipt('setup', binding(job), 'owner', time - 1); }],
   ['cross-job receipt', (job: RoutedQualificationJob) => { job.receipts.setup = qualification.jobs[0].receipts.setup; }],
   ['unexpected campaign receipt', (job: RoutedQualificationJob) => { job.receipts.campaign = job.receipts.setup; }],
+  ['unsigned transfer origin', (job: RoutedQualificationJob) => {
+    job.namespace.downloadOrigins = ['https://different-transfer.test'];
+  }],
+  ['unsigned namespace', (job: RoutedQualificationJob) => { job.namespace.rootId = 'different-root'; }],
   ['shared folder', (job: RoutedQualificationJob) => { job.setup.ready.id = qualification.jobs[0].setup.ready.id; }],
   ['shared category', (job: RoutedQualificationJob) => { job.setup.destination.category = qualification.jobs[0].setup.destination.category; }],
 ] as const)('blocks common qualification on %s', async (_, change) => {
@@ -131,6 +188,30 @@ it('blocks withdrawn and stale observation authority', async () => {
   finally { now = time; }
 });
 
+it('blocks initial qualification on hierarchy, aliases, pagination and occupied READY', async () => {
+  const { setup } = qualification.jobs[1];
+  const itemPath = '/v1.0/drives/' + setup.destination.drive + '/items/';
+  const aliases = (name: string) => ({ id: 'foreign-child', name, folder: {} });
+  const checks: GraphFault[] = [
+    { path: itemPath + setup.ready.parent, change: value => ({ ...(value as object),
+      parentReference: { id: 'unapproved-lane', driveId: setup.destination.drive } }) },
+    { path: itemPath + setup.ready.id, change: value => ({ ...(value as object),
+      parentReference: { id: setup.ready.parent, driveId: 'foreign-drive' } }) },
+    { path: itemPath + setup.raw.parent + '/children', change: value => ({
+      value: [...(value as { value: unknown[] }).value, aliases(setup.job.toUpperCase())] }) },
+    { path: itemPath + setup.destination.archiveParent + '/children', change: () => ({ value: [aliases(setup.job)] }) },
+    { path: itemPath + setup.ready.id + '/children', change: () => ({ value: [aliases('occupied')] }) },
+    { path: itemPath + setup.ready.parent + '/children', change: value => ({ ...(value as object),
+      '@odata.nextLink': 'https://graph.microsoft.com/v1.0/drives/foreign/items/another/children' }) },
+  ];
+  for (const bad of checks) {
+    fault = bad;
+    try { expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'BLOCKED' }); }
+    finally { fault = undefined; }
+  }
+  expect(await compose().preflight.qualify(qualification)).toMatchObject({ status: 'PASS' });
+});
+
 it('checks both exact durable packages, then rechecks only the selected singleton after the other moves', async () => {
   const { preflight, graph } = compose();
   const packages = await Promise.all(fixtures.map(async (fixture, index) => {
@@ -142,13 +223,59 @@ it('checks both exact durable packages, then rechecks only the selected singleto
       rowDigest: prepared.rowDigest, ctaDigest };
     const editor = receipt('editor', { ...binding(qualification.jobs[index]), human: true, decision: checkpoint.decision });
     const producer = receipt('producer', { ...subject, checkpointDigest: digest(checkpoint), editorDigest: hash(editor.payload) });
-    const artifactIds = (await fixture.provider.files(fixture.setup.ready.id)).map(file => file.id).sort();
-    return { evidence: { ...subject, checkpoint, editor, producer, artifactIds }, subject };
+    const folder = await fixture.provider.folder(fixture.setup.ready.id);
+    const artifacts = await Promise.all((await fixture.provider.files(folder.id)).map(async ({ id, name, etag, size }) =>
+      ({ id, name, etag, size, sha256: hash(await fixture.provider.read(id, size)) })));
+    return { evidence: { ...subject, checkpoint, editor, producer, inventory: { folder, artifacts } }, subject };
   }));
   ready = { qualification, packages: [packages[0].evidence, packages[1].evidence],
     approval: receipt('ready', { qualificationDigest: hash(qualification.approval.payload), packages: packages.map(item => item.subject),
-      inventories: packages.map(item => item.evidence.artifactIds) }) };
+      inventories: packages.map(item => item.evidence.inventory) }) };
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'PASS', writes: 'WRITES_DISABLED' });
+  const selected = qualification.jobs[1];
+  const selectedKey = binding(selected).key;
+  const graphPath = '/v1.0/drives/' + selected.setup.destination.drive + '/items/';
+  const artifact = ready.packages[1].inventory.artifacts[0];
+  type ListedItem = { id: string; eTag: string };
+  const replaceListing = (change: (records: ListedItem[]) => unknown) => (value: unknown) =>
+    ({ ...(value as object), value: change((value as { value: ListedItem[] }).value) });
+  const changedArtifactRevision = 'new-authorized-artifact-revision';
+  const itemPath = graphPath + selected.setup.ready.id;
+  const revisionFault = (id: string, eTag: string): GraphFault => ({ path: '', change: value => {
+    const record = value as { id?: string; value?: ListedItem[] };
+    if (Array.isArray(record.value)) return replaceListing(items => items.map(item =>
+      item.id === id ? { ...item, eTag } : item))(value);
+    return record.id === id ? { ...record, eTag } : value;
+  } });
+  const revisionChange = revisionFault(artifact.id, changedArtifactRevision);
+  const cases: GraphFault[] = [
+    revisionChange,
+    revisionFault(selected.setup.ready.id, 'unexpected-folder-revision'),
+    { path: itemPath + '/children', change: replaceListing(items => items.map(item =>
+      item.id === artifact.id ? { ...item, id: 'replacement-id' } : item)) },
+    { path: graphPath + artifact.id + '/content', change: value => (value as Uint8Array).map((byte, i) => i ? byte : byte ^ 1) },
+    { path: itemPath + '/children', change: replaceListing(items => items.filter(item => item.id !== artifact.id)) },
+    { path: itemPath + '/children', change: replaceListing(items => [...items, { ...items[0], id: 'extra-artifact' }]) },
+    { path: graphPath + selected.setup.destination.archiveParent + '/children',
+      change: replaceListing(() => [{ id: 'case-alias-archive', name: selected.setup.job.toUpperCase() }]) },
+  ];
+  for (const changedObservation of cases) {
+    fault = changedObservation;
+    try {
+      expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
+      expect(await preflight.recheckSingleton(ready, selectedKey)).toMatchObject({ status: 'BLOCKED' });
+    } finally { fault = undefined; }
+  }
+  // A stable provider revision change is admitted only through a fresh reviewer receipt.
+  const refreshed = structuredClone(ready);
+  refreshed.packages[1].inventory.artifacts[0].etag = changedArtifactRevision;
+  refreshed.approval = receipt('ready', { qualificationDigest: hash(qualification.approval.payload),
+    packages: packages.map(item => item.subject), inventories: refreshed.packages.map(item => item.inventory) });
+  fault = revisionChange;
+  try {
+    expect(await preflight.preflight(refreshed)).toMatchObject({ status: 'PASS' });
+    expect(await preflight.recheckSingleton(refreshed, selectedKey)).toMatchObject({ status: 'PASS' });
+  } finally { fault = undefined; }
   const changed = structuredClone(ready);
   changed.packages[1].manifestDigest = 'f'.repeat(64);
   expect(await preflight.preflight(changed)).toMatchObject({ status: 'BLOCKED' });
@@ -194,37 +321,4 @@ it('authenticates a separate historical read receipt without entering any provid
   expect(await preflight.verifyHistorical(accepted, { ...subject, key: binding(qualification.jobs[1]).key }))
     .toMatchObject({ status: 'BLOCKED' });
   expect(graph).not.toHaveBeenCalled();
-});
-
-it('binds scoped Graph reads to GET and refuses out-of-scope folder and transfer requests', async () => {
-  const { setup } = qualification.jobs[0];
-  const { raw, destination } = setup;
-  const file = setup.originals[0];
-  const drivePath = '/v1.0/drives/' + destination.drive;
-  const itemPath = drivePath + '/items/' + file.id;
-  const stored = { id: file.id, name: file.name, size: file.size, eTag: file.etag,
-    file: {}, parentReference: { id: raw.id, driveId: destination.drive } };
-  const req = vi.fn(async (url: string | Request | URL, opts?: RequestInit) => {
-    expect(opts?.method).toBe('GET');
-    expect(new URL(String(url)).origin).toBe('https://graph.microsoft.com');
-    const rel = new URL(String(url)).pathname;
-    if (rel === '/v1.0/sites/' + destination.site + '/drive') return Response.json({ id: destination.drive });
-    if (rel === drivePath + '/items/' + raw.id) return Response.json({ id: raw.id, name: setup.job, eTag: 'folder-rev',
-      parentReference: { id: raw.parent, driveId: destination.drive }, folder: {} });
-    if (rel.endsWith('/children')) return Response.json({ value: [stored] });
-    if (rel === itemPath) return Response.json(stored);
-    if (rel === itemPath + '/content') return new Response(null, { status: 302, headers: { location: 'https://foreign.test/item' } });
-    throw new Error('unexpected Graph request');
-  });
-  const download = vi.fn();
-  const graph = bindRoutedGraphRead(setup, { tenant: destination.tenant, request: req, download,
-    downloadOrigins: ['https://approved-transfer.test'] });
-  await expect(graph.folder('foreign-folder')).rejects.toThrow('ROUTED_GRAPH_FOLDER_OUTSIDE_SCOPE');
-  await expect(graph.read(file.id, file.size)).rejects.toThrow('ROUTED_GRAPH_FILE_OUTSIDE_SCOPE');
-  expect(req).not.toHaveBeenCalled();
-  await expect(graph.folder(raw.id)).resolves.toMatchObject({ id: raw.id });
-  await expect(graph.files(raw.id)).resolves.toMatchObject([{ id: file.id }]);
-  await expect(graph.read(file.id, file.size)).rejects.toThrow('GRAPH_DOWNLOAD_ORIGIN_UNAPPROVED');
-  expect(download).not.toHaveBeenCalled();
-  expect(Object.keys(graph).sort()).toEqual(['files', 'folder', 'read']);
 });
