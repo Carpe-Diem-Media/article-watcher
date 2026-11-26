@@ -188,6 +188,7 @@ function entryList(bytes: string): Entry[] {
     const entry = entries[index];
     const expectedCompany = index === 0 ? 'company-1' : 'company-2';
     const setup = entry?.setup;
+    if (setup?.admissionMode !== undefined && setup.admissionMode !== 'legacy-v1') fail('ROUTED_PROVIDER_WRITES_DISABLED');
   if (!setup || setup.company !== expectedCompany || setup.job !== fixtureJobs[expectedCompany] ||
         !setup.operator || !setup.editor || !setup.databaseId || !setup.sourceSha ||
         !entry.manifestDigest || !entry.rowDigest || !entry.ctaDigest || !entry.teamsCredentialReference) {

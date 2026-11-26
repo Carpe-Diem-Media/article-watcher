@@ -22,12 +22,14 @@ const databaseId = 'isolated-vaw-38';
 
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
-export async function createPinnedRouteFixture() {
-  const runtime = new Miniflare(convertV4MiniflareOptions({
+export async function createPinnedRouteFixture(options?: {
+  slot: 'first' | 'second'; db?: D1Database;
+}) {
+  const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
     compatibilityDate: '2026-11-18', d1Databases: { watcher_state: 'isolated-vaw-38' },
   }));
-  const binding = await runtime.getD1Database('watcher_state') as unknown as D1Database;
+  const binding = options?.db ?? await runtime!.getD1Database('watcher_state') as unknown as D1Database;
   const sqlLimits = { statements: 0, bytes: 0, parameters: 0, jsonArguments: 0 };
   // workerd can accept queries above hosted limits. Check the actual SQL sent by
   // this fixture, including dynamically shaped recovery and migration statements.
@@ -47,21 +49,37 @@ export async function createPinnedRouteFixture() {
     },
     batch<T>(statements: D1PreparedStatement[]) { return binding.batch<T>(statements); },
   } as D1Database;
-  const migrations = await Promise.all([1, 2, 3, 4, 5].map(index =>
-    readFile(new URL(`../../migrations/000${index}_${['article_claims','article_pipeline','article_promotion','routing_policies','pinned_routes'][index - 1]}.sql`, import.meta.url), 'utf8')));
-  for (const sql of migrations) await db.batch(unstable_splitSqlQuery(sql).map(statement => db.prepare(statement)));
-  const localSchema = await readFile(new URL('../fixtures/e2e/local-schema.sql', import.meta.url), 'utf8');
-  await db.batch(unstable_splitSqlQuery(localSchema).map(statement => db.prepare(statement)));
-  await db.prepare(`CREATE TABLE processed_files (
-    file_id TEXT PRIMARY KEY, etag TEXT NOT NULL, status TEXT NOT NULL, wp_post_id INTEGER, processed_at TEXT NOT NULL
-  )`).run();
+  if (!options?.db) {
+    const migrations = await Promise.all([1, 2, 3, 4, 5].map(index =>
+      readFile(new URL(`../../migrations/000${index}_${['article_claims','article_pipeline','article_promotion','routing_policies','pinned_routes'][index - 1]}.sql`, import.meta.url), 'utf8')));
+    for (const sql of migrations) await db.batch(unstable_splitSqlQuery(sql).map(statement => db.prepare(statement)));
+    const localSchema = await readFile(new URL('../fixtures/e2e/local-schema.sql', import.meta.url), 'utf8');
+    await db.batch(unstable_splitSqlQuery(localSchema).map(statement => db.prepare(statement)));
+    await db.prepare(`CREATE TABLE processed_files (
+      file_id TEXT PRIMARY KEY, etag TEXT NOT NULL, status TEXT NOT NULL, wp_post_id INTEGER, processed_at TEXT NOT NULL
+    )`).run();
 
-  const company = 'fictional-sponsor-01';
-  const job = 'fixture-sponsored-001';
+  }
+  const second = options?.slot === 'second';
+  const company = second ? 'fictional-sponsor-02' : 'fictional-sponsor-01';
+  const job = second ? 'fixture-sponsored-002' : 'fixture-sponsored-001';
+  const category = second ? 82003 : 82002;
+  const suffix = second ? '-second' : '';
+  const yamlSource = options ? yaml.replace('  - key: group', `  - key: second-feature
+    termId: 82003
+    slug: second-feature
+    taxonomy: category
+    parentId: 82001
+    parentKey: group
+    eligibility: assignment
+  - key: group`) + `  - key: fictional-sponsor-second
+    company: fictional-sponsor-02
+    categoryKey: second-feature
+` : yaml;
   const tenant = 'fixture-tenant', spSite = 'fixture-sharepoint', drive = 'fixture-drive';
-  const raw = { id: 'fixture-raw-sponsored-001', parent: 'fixture-company-lane' };
-  const ready = { id: 'fixture-ready-sponsored-001', parent: 'fixture-ready-lane' };
-  const archiveParent = 'fixture-archive-sponsored-001';
+  const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + suffix };
+  const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + suffix };
+  const archiveParent = 'fixture-archive-sponsored-001' + suffix;
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
     '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...ctaLines,
@@ -69,8 +87,8 @@ export async function createPinnedRouteFixture() {
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
   const imageBytes = Uint8Array.from(rawImage);
-  const article = { id: 'fixture-article-001', name: 'sponsor-article.txt', bytes: articleBytes };
-  const image = { id: 'fixture-image-001', name: 'sponsor-image.png', bytes: imageBytes };
+  const article = { id: 'fixture-article-001' + suffix, name: 'sponsor-article.txt', bytes: articleBytes };
+  const image = { id: 'fixture-image-001' + suffix, name: 'sponsor-image.png', bytes: imageBytes };
   const originals = [article, image].map(file => ({
     id: file.id, name: file.name, parent: raw.id, etag: 'fixture-source-etag-' + file.id,
     size: file.bytes.length, sha256: hash(file.bytes),
@@ -78,10 +96,12 @@ export async function createPinnedRouteFixture() {
   const featured = { sourceId: image.id };
   const submission = { companyId: company, jobId: job, article, media: [image], featured };
   const sourceRevision = canonicalEditorialRevision(submission);
+  const companyId = 'fixture-company-folder-' + company;
   const location = {
     tenant, site: spSite, drive,
-    companyLane: { id: raw.parent, parent: 'fixture-company-root' },
-    raw, ready, archive: { id: archiveParent, parent: 'fixture-archive-root' },
+    companyLane: options ? { id: companyId, parent: 'fixture-routed-root' } :
+      { id: raw.parent, parent: 'fixture-company-root' },
+    raw, ready, archive: { id: archiveParent, parent: options ? companyId : 'fixture-archive-root' },
   };
   const intakeBinding = {
     company, job, sourceRevision, reference: 'fixture-intake-approval', authorityRevision: 'fixture-intake-v1',
@@ -101,16 +121,16 @@ export async function createPinnedRouteFixture() {
   };
 
   const store = new PolicyStore(db, { siteKey: site.siteKey, environment: site.environment });
-  const policy = parsePolicy(yaml, site);
+  const policy = parsePolicy(yamlSource, site);
   const observedTaxonomy = policy.categories.map(({ termId, slug, taxonomy, parentId }) => ({ termId, slug, taxonomy, parentId }));
   let taxonomyDrift: 'none' | 'child-parent' | 'parent-identity' = 'none';
   const scope = { siteKey: site.siteKey, environment: site.environment };
   const review = { commit: '4'.repeat(40), path: 'test/fixtures/vaw-37/policy.yaml' };
   const reference = (action: string) => `fixture-${action}-revision-1`;
-  const alternate = yaml.replace('revision: revision-1', 'revision: revision-2');
+  const alternate = yamlSource.replace('revision: revision-1', 'revision: revision-2');
   const digest = (await policyIdentity(policy)).digest;
   const approvedPolicies = new Map([
-    ['revision-1', { digest, source: hash(yaml) }],
+    ['revision-1', { digest, source: hash(yamlSource) }],
     ['revision-2', { digest: (await policyIdentity(parsePolicy(alternate, site))).digest, source: hash(alternate) }],
   ]);
   function permits(request: { grant: PolicyGrant; review: typeof review & { sourceDigest: string } }) {
@@ -141,7 +161,7 @@ export async function createPinnedRouteFixture() {
       hooks.onTaxonomyRead?.(routePhase);
       const snapshot = {
         site: structuredClone(site), readId: request.readId, observedAt: request.startedAt,
-        readAuthority: 'fixture-taxonomy-reader', terms: structuredClone(observedTaxonomy).map(term =>
+        readAuthority: 'fixture-taxonomy-reader', terms: request.termIds.map(id => structuredClone(observedTaxonomy.find(term => term.termId === id)!)).map(term =>
           taxonomyDrift === 'child-parent' && term.termId === 82002 ? { ...term, parentId: 82003 } :
             taxonomyDrift === 'parent-identity' && term.termId === 82001 ? { ...term, slug: 'changed-parent' } : term),
       };
@@ -152,23 +172,25 @@ export async function createPinnedRouteFixture() {
       const issued = receipts.get(evidence.readId);
       receipts.delete(evidence.readId);
       return isDeepStrictEqual(evidence, issued) && isDeepStrictEqual(evidence.site, site) &&
-        evidence.termIds.length === 2 && evidence.termIds.includes(82002) && evidence.termIds.includes(82001);
+        evidence.termIds.length === observedTaxonomy.length && observedTaxonomy.every(term => evidence.termIds.includes(term.termId));
     },
   });
   const policyGrant = (action: 'draft' | 'validate' | 'approve' | 'activate', operationId = 'fixture-op-' + action) => ({
     action, operationId, actor: 'fixture-operator', reference: reference(action), scope, revision: 'revision-1', digest,
   });
-  await policies.createDraft(yaml, review, policyGrant('draft'));
-  await policies.validate(policyGrant('validate'));
-  await policies.approve(policyGrant('approve'));
-  await policies.activate(policyGrant('activate'), null);
+  if (!options?.db) {
+    await policies.createDraft(yamlSource, review, policyGrant('draft'));
+    await policies.validate(policyGrant('validate'));
+    await policies.approve(policyGrant('approve'));
+    await policies.activate(policyGrant('activate'), null);
+  }
   const setup: ReadySetup = {
     decision: 'fixture-setup-approval', admissionMode: 'route-aware-v2', sourceSha: 'a'.repeat(40),
     operator: 'fixture-operator', databaseId, company, job, raw, ready, originals, featured,
     editorialRevision: sourceRevision, evaluatedAt: Date.parse('2026-11-25T00:00:00Z'), editor: 'fixture-editor',
     language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: ctaLines } },
     destination: { tenant, site: spSite, drive, archiveParent, wpOrigin: site.origin, wpEndpoint: site.endpoint,
-      category: 82002, databaseFingerprint: site.databaseFingerprint, uploadsFingerprint: site.uploadsFingerprint,
+      category, databaseFingerprint: site.databaseFingerprint, uploadsFingerprint: site.uploadsFingerprint,
       team: 'fixture-team', channel: 'fixture-channel', mode: 'workflows-webhook' },
   };
   const approvedSetup = structuredClone(setup);
@@ -268,9 +290,9 @@ export async function createPinnedRouteFixture() {
       [{ id: ready.id, parent: ready.parent, name: job, etag: 'ready-folder-etag' }] : []) :
       (folderParent === archiveParent ? [{ id: ready.id, parent: archiveParent, name: job, etag: 'ready-folder-etag' }] : []),
     files: async id => id === raw.id ? originals.map(file => ({ ...file, kind: 'file' as const })) :
-      [...readyBytes].map(([name, bytes]) => ({ id: 'ready-file:' + name, parent: id, name, etag: hash(bytes), size: bytes.length, kind: 'file' as const })),
+      [...readyBytes].map(([name, bytes]) => ({ id: 'ready-file:' + suffix + name, parent: id, name, etag: hash(bytes), size: bytes.length, kind: 'file' as const })),
     read: async id => {
-      if (id.startsWith('ready-file:')) return readyBytes.get(id.slice('ready-file:'.length))!.slice();
+      if (id.startsWith('ready-file:')) return readyBytes.get(id.slice('ready-file:'.length + suffix.length))!.slice();
       const original = originals.find(file => file.id === id);
       if (!original) throw new Error('Unknown fixture read');
       return originalBytes.get(id)!.slice();
@@ -286,7 +308,7 @@ export async function createPinnedRouteFixture() {
       createDraft: async (client, formatted, key, manifestDigest) => {
         effects.draft++;
         if (draftState.length) throw new Error('Duplicate fixture draft');
-        if (client.default_category_id !== 82002 || client.wp_site_url !== site.origin || client.novamira_mcp_url !== site.endpoint ||
+        if (client.default_category_id !== category || client.wp_site_url !== site.origin || client.novamira_mcp_url !== site.endpoint ||
           formatted.title !== parsedArticle.headline || formatted.excerpt !== parsedArticle.summary ||
           formatted.content_html !== expectedContent ||
           formatted.focus_keyword !== (parsedArticle.seoKeywords[0] ?? parsedArticle.headline))
@@ -407,7 +429,7 @@ export async function createPinnedRouteFixture() {
       return result;
     },
     dispatch,
-    close: () => runtime.dispose(),
+    close: async () => { await runtime?.dispose(); },
     producer,
     provider,
     readyBytes,
@@ -435,7 +457,7 @@ export async function createPinnedRouteFixture() {
     },
     supersede: async () => {
       const revision = 'revision-2';
-      const source = yaml.replace('revision: revision-1', 'revision: revision-2');
+      const source = yamlSource.replace('revision: revision-1', 'revision: revision-2');
       const nextPolicy = parsePolicy(source, site);
       const nextDigest = (await policyIdentity(nextPolicy)).digest;
       const nextGrant = (action: 'draft' | 'validate' | 'approve' | 'activate') => ({

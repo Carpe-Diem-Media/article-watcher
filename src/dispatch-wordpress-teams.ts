@@ -73,7 +73,7 @@ function expectedEndpoint(origin: string, endpoint: string): boolean {
   return endpoint === origin + '/wp-json/mcp/novamira';
 }
 
-async function readJsonBounded(response: Response): Promise<unknown> {
+export async function readJsonBounded(response: Response): Promise<unknown> {
   if (!response.body) throw new Error('Provider response had no body');
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -102,7 +102,7 @@ async function readJsonBounded(response: Response): Promise<unknown> {
   catch { throw new Error('Provider response was invalid JSON'); }
 }
 
-function extractAbilityResult(value: unknown): JsonRecord {
+export function extractAbilityResult(value: unknown): JsonRecord {
   const response = value as {
     result?: { isError?: boolean; structuredContent?: { data?: { return_value?: unknown }; result?: unknown };
       content?: Array<{ text?: string }> };

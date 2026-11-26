@@ -9,6 +9,7 @@ import { LocalArticleJourney } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ClientConfig, Env } from './index';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
+import type { PackageRoute } from './routing/route-package';
 
 const graphOrigin = 'https://graph.microsoft.com';
 const maxPages = 20;
@@ -242,6 +243,115 @@ class GraphRead {
   }
 }
 
+export type RoutedGraphNamespace = {
+  layout: 'company-first-v1'; rootId: string; companyId: string;
+  lanes: Record<Lane, string>; downloadOrigins: string[];
+};
+type RoutedFolderRevision = { id: string; parent: string; name: string; etag: string };
+export type RoutedReadyInventory = {
+  rawFolder: RoutedFolderRevision;
+  folder: RoutedFolderRevision;
+  artifacts: (Artifact & { parent: string })[];
+};
+
+/** Read and validate one signed routed package using injected GET transports only. */
+export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
+  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }) {
+  const { destination, raw, ready, originals, company, job } = structuredClone(setup);
+  const d = destination;
+  const origins = [...namespace.downloadOrigins];
+  check(setup.admissionMode === 'route-aware-v2' && transport.tenant === d.tenant &&
+    namespace.layout === 'company-first-v1' && namespace.rootId && namespace.companyId &&
+    lanes.every(lane => typeof namespace.lanes[lane] === 'string' && namespace.lanes[lane].length > 0) &&
+    origins.every(origin => origin.startsWith('https://') && new URL(origin).origin === origin), 'ROUTED_GRAPH_BINDING_INVALID');
+  const bindsFolder = (observed: RoutedFolderRevision, expected: typeof ready) =>
+    observed.id === expected.id && observed.parent === expected.parent && observed.name === job &&
+    typeof observed.etag === 'string' && observed.etag.trim();
+  check(!inventory || (bindsFolder(inventory.rawFolder, raw) && bindsFolder(inventory.folder, ready) &&
+    inventory.artifacts.every(file => file.parent === ready.id)), 'GRAPH_READY_INVENTORY_BINDING_INVALID');
+  check(originals.every(file => file.parent === raw.id), 'RAW_PARENT_MAPPING_MISMATCH');
+
+  const reader = new GraphRead(transport.request);
+  const drive = '/v1.0/drives/' + segment(d.drive);
+  const itemPath = (id: string) => drive + '/items/' + segment(id);
+  const read = (id: string) => reader.object<Item>(itemPath(id));
+  async function children(id: string) {
+    const items = await reader.list<Item>(itemPath(id) + '/children');
+    check(items.every(item => typeof item.id === 'string' && item.id.trim() &&
+      typeof item.name === 'string' && item.name.trim() &&
+      item.parentReference?.id === id && item.parentReference.driveId === d.drive), 'GRAPH_FOLDER_IDENTITY_MISMATCH');
+    return items;
+  }
+  const exactFolder = (item: Item, id: string, name: string, parent: string) => item.id === id && item.name === name &&
+    item.eTag && item.parentReference?.id === parent && item.parentReference.driveId === d.drive && item.folder && !item.file;
+
+  async function uniqueFolder(items: Item[], id: string, name: string, parent: string) {
+    const matches = items.filter(item => item.id === id || item.name?.toLowerCase() === name.toLowerCase());
+    check(matches.length === 1 && matches[0].id === id, 'GRAPH_FOLDER_MISSING_OR_COLLISION');
+    const observed = await read(id);
+    check(exactFolder(matches[0], id, name, parent) && exactFolder(observed, id, name, parent) &&
+      observed.eTag === matches[0].eTag, 'GRAPH_FOLDER_IDENTITY_MISMATCH');
+    return observed;
+  }
+
+  const parents = [raw.parent, ready.parent, d.archiveParent];
+  const jobs = [raw, ready];
+  async function checkHierarchy() {
+    const observedDrive = await reader.object<{ id: string }>('/v1.0/sites/' + segment(d.site) + '/drive');
+    check(observedDrive.id === d.drive, 'GRAPH_SITE_DRIVE_MISMATCH');
+    const root = await reader.object<Item>(drive + '/root:/automated-workflow/promosie-artikels');
+    check(root.id === namespace.rootId && root.name === 'promosie-artikels' && root.eTag &&
+      root.folder && !root.file && root.parentReference?.driveId === d.drive, 'GRAPH_ROOT_MISMATCH');
+    const rootChildren = await children(root.id);
+    const companyFolder = await uniqueFolder(rootChildren, namespace.companyId, company, root.id);
+    const companyStages = await children(companyFolder.id);
+    const jobFolders: Item[] = [];
+    for (const [index, lane] of lanes.entries()) {
+      const stageId = namespace.lanes[lane];
+      const stage = await uniqueFolder(companyStages, stageId, lane, companyFolder.id);
+      check(stageId === parents[index], 'GRAPH_COMPANY_PARENT_MISMATCH');
+      const siblings = await children(stage.id);
+      const expected = jobs[index];
+      if (expected) jobFolders.push(await uniqueFolder(siblings, expected.id, job, expected.parent));
+      else check(siblings.every(item => item.id !== ready.id && item.id !== raw.id && item.name.toLowerCase() !== job.toLowerCase()),
+        'GRAPH_FOLDER_MISSING_OR_COLLISION');
+    }
+    return jobFolders;
+  }
+
+  const [rawFolder, readyFolder] = await checkHierarchy();
+  check(!inventory || (rawFolder.eTag === inventory.rawFolder.etag && readyFolder.eTag === inventory.folder.etag),
+    'GRAPH_READY_FOLDER_STALE');
+  const exactFile = (item: Item, approved: Artifact, parent: string) => item.id === approved.id &&
+    item.name === approved.name && item.eTag === approved.etag && item.size === approved.size && item.file && !item.folder &&
+    item.parentReference?.id === parent && item.parentReference.driveId === d.drive;
+
+  async function load(parent: string, approved: Artifact[]) {
+    const verify = async () => {
+      const observed = await children(parent);
+      check(observed.length === approved.length && approved.every(file => observed.some(item => exactFile(item, file, parent))),
+        'GRAPH_INVENTORY_MISMATCH');
+    };
+    const payload = new Map<string, Uint8Array>();
+    await verify();
+    for (const file of approved) {
+      check(exactFile(await read(file.id), file, parent), 'GRAPH_FILE_IDENTITY_STALE');
+      const bytes = await reader.bytes(itemPath(file.id) + '/content', file.size, origins, transport.download);
+      check(sha256(bytes) === file.sha256, 'GRAPH_FILE_DIGEST_MISMATCH');
+      check(exactFile(await read(file.id), file, parent), 'GRAPH_FILE_IDENTITY_STALE');
+      payload.set(file.name, bytes);
+    }
+    await verify();
+    return payload;
+  }
+
+  const originalBytes = await load(raw.id, originals);
+  const preparedBytes = await load(ready.id, inventory?.artifacts ?? []);
+  const [rawAfter, readyAfter] = await checkHierarchy();
+  check(rawFolder.eTag === rawAfter.eTag && readyFolder.eTag === readyAfter.eTag, 'GRAPH_FOLDER_REVISION_CHANGED');
+  return { originals: originalBytes, prepared: preparedBytes };
+}
+
 function approvedEntries(bytes: string, authority: Authority, databaseId: string): Target[] {
   check(sha.test(authority.digest) && sha256(bytes) === authority.digest &&
     authority.decision && authority.operator, 'APPROVAL_DIGEST_MISMATCH');
@@ -362,7 +472,7 @@ async function verifyGraph(target: Target, deps: Dependencies, download: typeof 
     ({ id: item.id, parent: item.parentReference!.id, revision: /^[a-z0-9{},"._-]{1,160}$/i.test(item.eTag) ? item.eTag : sha256(item.eTag) })) };
 }
 
-async function approvedReady(target: Target, key: string, deps: Dependencies) {
+async function approvedReady(target: Pick<Target, 'setup' | 'manifestDigest' | 'rowDigest'>, key: string, deps: Pick<Dependencies, 'readyRow' | 'producer'>) {
   const { setup, manifestDigest, rowDigest } = target;
   const [row, journal] = await Promise.all([deps.readyRow(key), deps.producer(key)]);
   check(row && journal && row.state === 'ready', 'NOT_PREPARED');
@@ -376,8 +486,8 @@ async function approvedReady(target: Target, key: string, deps: Dependencies) {
   return { row, journal };
 }
 
-async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof approvedReady>>,
-  snap: Awaited<ReturnType<typeof verifyGraph>>) {
+async function verifyReady(target: Pick<Target, 'setup' | 'ctaDigest'>, approved: Awaited<ReturnType<typeof approvedReady>>,
+  snap: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>, route?: PackageRoute) {
   const { setup } = target;
   const { row, journal } = approved;
   const d = setup.destination;
@@ -394,7 +504,7 @@ async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof a
   }, { graphToken: unavailable, extract: unavailable, format: unavailable, createDraft: unavailable,
     attachImage: unavailable, writePromotion: unavailable, notify: unavailable },
   { findDraft: unavailable, verifyDraft: unavailable, authorize: unavailable, schedule: unavailable,
-    observe: unavailable, verifyPublished: unavailable }, setup.inputs);
+    observe: unavailable, verifyPublished: unavailable }, setup.inputs, route && { route });
   const { manifest, article, image } = await journey.verifyReleasedPackage('ready', row);
   const decision = journal.decision;
   check(JSON.stringify(manifest) === row.manifest &&
@@ -419,6 +529,18 @@ async function verifyReady(target: Target, approved: Awaited<ReturnType<typeof a
   check(promo.kind === 'structured' && (promo.value.image !== 'featured' || image), 'READY_CTA_INVALID');
   const { heading, body, url, buttonLabel, image: policy, closingText } = promo.value;
   check(sha256(JSON.stringify([heading, body, url, buttonLabel, policy, closingText])) === target.ctaDigest, 'READY_CTA_MISMATCH');
+  return { manifest, article };
+}
+
+/** The common routed preflight also independently authenticates this journal and its route pin. */
+export async function verifyRoutedReadyPackage(setup: ReadySetup,
+  evidence: Pick<Target, 'manifestDigest' | 'rowDigest' | 'ctaDigest'>,
+  row: ReadyRow, journal: ProducerCheckpoint, route: PackageRoute,
+  snapshot: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>) {
+  const target = { setup, ...evidence };
+  const approved = await approvedReady(target, preparedArticleKey(setup.company, setup.job),
+    { readyRow: async () => row, producer: async () => journal });
+  return verifyReady(target, approved, snapshot, route);
 }
 
 /** A SELECT-only reader for an already-open isolated pilot database. */
