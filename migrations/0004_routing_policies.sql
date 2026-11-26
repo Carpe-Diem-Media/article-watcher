@@ -49,6 +49,17 @@ CREATE INDEX routing_audit_supersession
 ON routing_policy_audit (site_key, environment, previous_revision, previous_digest)
 WHERE previous_revision IS NOT NULL;
 
+CREATE INDEX routing_audit_pointer_events
+ON routing_policy_audit (site_key, environment, sequence)
+WHERE to_state = 'active' OR (from_state = 'active' AND to_state = 'revoked');
+
+CREATE VIEW routing_pointer_events AS
+SELECT site_key, environment, sequence, operation_id AS fence,
+  CASE WHEN to_state = 'active' THEN revision END AS revision,
+  CASE WHEN to_state = 'active' THEN digest END AS digest
+FROM routing_policy_audit
+WHERE to_state = 'active' OR (from_state = 'active' AND to_state = 'revoked');
+
 CREATE TABLE routing_active_policy (
   site_key TEXT NOT NULL,
   environment TEXT NOT NULL,
@@ -62,6 +73,35 @@ CREATE TABLE routing_active_policy (
   FOREIGN KEY (site_key, environment, fence)
     REFERENCES routing_policy_audit (site_key, environment, operation_id)
 );
+
+-- Match the complete latest pointer event. A revoke event preserves a fenced
+-- tombstone. The insert guard also blocks REPLACE when recursive triggers are off.
+CREATE TRIGGER routing_pointer_insert BEFORE INSERT ON routing_active_policy
+WHEN EXISTS (SELECT 1 FROM routing_active_policy WHERE site_key = NEW.site_key AND environment = NEW.environment)
+  OR NOT COALESCE((
+    SELECT NEW.fence = fence AND NEW.revision IS revision AND NEW.digest IS digest
+    FROM routing_pointer_events WHERE site_key = NEW.site_key AND environment = NEW.environment
+    ORDER BY sequence DESC LIMIT 1
+  ), 0)
+BEGIN
+  SELECT RAISE(ABORT, 'routing pointer requires latest audit event');
+END;
+
+CREATE TRIGGER routing_pointer_update BEFORE UPDATE ON routing_active_policy
+WHEN NEW.site_key <> OLD.site_key OR NEW.environment <> OLD.environment OR NEW.fence = OLD.fence
+  OR NOT COALESCE((
+    SELECT NEW.fence = fence AND NEW.revision IS revision AND NEW.digest IS digest
+    FROM routing_pointer_events WHERE site_key = NEW.site_key AND environment = NEW.environment
+    ORDER BY sequence DESC LIMIT 1
+  ), 0)
+BEGIN
+  SELECT RAISE(ABORT, 'routing pointer requires latest audit event');
+END;
+
+CREATE TRIGGER routing_pointer_no_delete BEFORE DELETE ON routing_active_policy
+BEGIN
+  SELECT RAISE(ABORT, 'routing pointer tombstone must be retained');
+END;
 
 CREATE TRIGGER routing_version_new_draft BEFORE INSERT ON routing_policy_versions
 WHEN NEW.state <> 'draft' OR EXISTS (
@@ -114,8 +154,8 @@ END;
 CREATE TRIGGER routing_guard_transition BEFORE INSERT ON routing_policy_audit
 BEGIN
   SELECT RAISE(ABORT, 'immutable routing policy audit') WHERE EXISTS (
-    SELECT 1 FROM routing_policy_audit WHERE site_key = NEW.site_key AND environment = NEW.environment
-      AND operation_id = NEW.operation_id
+    SELECT 1 FROM routing_policy_audit WHERE sequence = NEW.sequence
+      OR (site_key = NEW.site_key AND environment = NEW.environment AND operation_id = NEW.operation_id)
   );
   SELECT RAISE(ABORT, 'routing lifecycle guard') WHERE NOT EXISTS (
     SELECT 1 FROM routing_policy_versions AS v
@@ -163,10 +203,13 @@ BEGIN
       AND revision = NEW.previous_revision AND digest = NEW.previous_digest;
   UPDATE routing_policy_versions SET state = NEW.to_state
     WHERE site_key = NEW.site_key AND environment = NEW.environment AND revision = NEW.revision;
+  UPDATE routing_active_policy SET revision = NEW.revision, digest = NEW.digest, fence = NEW.operation_id
+    WHERE NEW.to_state = 'active' AND site_key = NEW.site_key AND environment = NEW.environment;
   INSERT INTO routing_active_policy (site_key, environment, revision, digest, fence)
-    SELECT NEW.site_key, NEW.environment, NEW.revision, NEW.digest, NEW.operation_id WHERE NEW.to_state = 'active'
-    ON CONFLICT (site_key, environment) DO UPDATE
-      SET revision = excluded.revision, digest = excluded.digest, fence = excluded.fence;
+    SELECT NEW.site_key, NEW.environment, NEW.revision, NEW.digest, NEW.operation_id
+    WHERE NEW.to_state = 'active' AND NOT EXISTS (
+      SELECT 1 FROM routing_active_policy WHERE site_key = NEW.site_key AND environment = NEW.environment
+    );
   UPDATE routing_active_policy SET revision = NULL, digest = NULL, fence = NEW.operation_id
     WHERE NEW.to_state = 'revoked' AND NEW.from_state = 'active'
       AND site_key = NEW.site_key AND environment = NEW.environment;

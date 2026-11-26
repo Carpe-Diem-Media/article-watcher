@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { unstable_splitSqlQuery } from 'wrangler';
@@ -7,18 +8,20 @@ import { RoutingPolicies, type PolicyGrant } from '../src/routing/lifecycle';
 import { parsePolicy } from '../src/routing/policy';
 import { PolicyStore } from '../src/routing/store';
 import { previewRoute } from '../src/routing/preview';
-import type { TaxonomyReader } from '../src/routing/taxonomy';
+import type { TaxonomyReadRequest, TaxonomySnapshot } from '../src/routing/taxonomy';
 import { fixtureIntake, site, yaml } from './support/routing-fixture';
 
 let runtime: Miniflare;
 let db: D1Database;
 let store: PolicyStore;
 let policies: RoutingPolicies;
-let observed: Awaited<ReturnType<TaxonomyReader['read']>>;
+let observed: Omit<TaxonomySnapshot, 'readId' | 'observedAt'>;
 let withdrawn: Set<string>;
 const review = { commit: '4'.repeat(40), path: 'test/fixtures/vaw-37/policy.yaml' };
 const scope = { siteKey: site.siteKey, environment: site.environment };
 const policySql = new URL('../migrations/0004_routing_policies.sql', import.meta.url);
+const observe = ({ readId, startedAt }: TaxonomyReadRequest): TaxonomySnapshot =>
+  ({ ...structuredClone(observed), readId, observedAt: startedAt });
 
 beforeEach(async () => {
   // Each instance owns a fresh in-memory workerd D1 database. Apply only VAW-37 SQL.
@@ -31,7 +34,7 @@ beforeEach(async () => {
   await db.batch(unstable_splitSqlQuery(sql).map(statement => db.prepare(statement)));
   store = new PolicyStore(db, scope);
   observed = {
-    site, observedAt: '2026-11-26T06:00:00.000Z', readAuthority: 'fixture-reader',
+    site, readAuthority: 'fixture-reader',
     terms: fixturePolicy().categories.map(({ termId, slug, taxonomy, parentId }) => ({ termId, slug, taxonomy, parentId })),
   };
   withdrawn = new Set();
@@ -45,11 +48,20 @@ beforeEach(async () => {
       approved?.digest === grant.digest && approved.sourceDigest === actual.sourceDigest &&
       actual.commit === review.commit && actual.path === review.path && !withdrawn.has(grant.reference);
   };
+  const reads = new Map<string, TaxonomyReadRequest & TaxonomySnapshot>();
   policies = new RoutingPolicies(store, site, {
     authorize: async request => permits(request),
     authorizeActivation: async ({ activation, approval }) => permits(activation) && permits(approval),
-    readTaxonomy: { read: async () => structuredClone(observed) },
-    authorizeTaxonomyRead: async read => read.readAuthority === 'fixture-reader' && read.termIds.length === 2,
+    readTaxonomy: { read: async request => {
+      const result = observe(request);
+      reads.set(request.readId, structuredClone({ ...request, ...result }));
+      return result;
+    } },
+    authorizeTaxonomyRead: async ({ completedAt: _completedAt, ...evidence }) => {
+      const issued = reads.get(evidence.readId);
+      return evidence.readAuthority === 'fixture-reader' && isDeepStrictEqual(evidence.site, site) &&
+        isDeepStrictEqual(evidence.termIds, [82002, 82001]) && isDeepStrictEqual(evidence, issued);
+    },
   });
 });
 
@@ -88,7 +100,7 @@ it('uses only routing tables on fresh D1 and enforces scope-complete foreign key
   await approved();
   const digest = (await grant('activate')).digest;
   await expect(db.prepare('INSERT INTO routing_active_policy VALUES (?, ?, ?, ?, ?)')
-    .bind('different-site', scope.environment, 'revision-1', digest, 'approve-revision-1').run()).rejects.toThrow('FOREIGN KEY');
+    .bind('different-site', scope.environment, 'revision-1', digest, 'approve-revision-1').run()).rejects.toThrow('routing pointer');
   await expect(db.prepare("UPDATE routing_policy_versions SET payload = '{}'").run()).rejects.toThrow('immutable');
   await expect(db.prepare('DELETE FROM routing_policy_audit').run()).rejects.toThrow('immutable');
 });
@@ -107,7 +119,10 @@ it('validates, approves, activates and records the exact evidence', async () => 
   expect(entries.map(row => JSON.parse(String(row.request)).grant.reference))
     .toEqual(['draft', 'validate', 'approve', 'activate'].map(action => fixtureReference(action as PolicyGrant['action'], 'revision-1')));
   expect(JSON.parse(String(entries[3].evidence))).toMatchObject({
-    taxonomy: { readAuthority: 'fixture-reader', observedAt: observed.observedAt },
+    taxonomy: {
+      readAuthority: 'fixture-reader', readId: expect.any(String), observedAt: expect.any(String),
+      startedAt: expect.any(String), completedAt: expect.any(String),
+    },
     approvalOperation: 'approve-revision-1',
   });
   expect(await store.version('revision-1')).toMatchObject({ state: 'active', ...review });
@@ -263,9 +278,9 @@ it('refuses to return a stale preview if revocation happens while observing taxo
   const revokeGrant = await grant('revoke');
   const raced = new RoutingPolicies(store, site, {
     authorize: async () => true, authorizeActivation: async () => true, authorizeTaxonomyRead: async () => true,
-    readTaxonomy: { read: async () => {
+    readTaxonomy: { read: async request => {
       await policies.revoke(revokeGrant, 'Revoked while the preview was reading');
-      return observed;
+      return observe(request);
     } },
   });
   expect(await previewRoute(request, raced, deps)).toMatchObject({ kind: 'hold', code: 'invalid_policy_authority' });
@@ -367,9 +382,9 @@ it.each([
   };
   const dependencies = {
     authorize: async () => true, authorizeActivation: async () => true, authorizeTaxonomyRead: async () => true,
-    readTaxonomy: { read: async () => {
+    readTaxonomy: { read: async request => {
       if (stage === 'taxonomy') changed = true;
-      return observed;
+      return observe(request);
     } },
   };
   const raced = new RoutingPolicies(store, site, dependencies);
@@ -399,7 +414,7 @@ it('leaves A active when B approval is withdrawn during final activation authori
       expect(stored).toMatchObject({ grant: approval, review });
       return permits(current.grant) && permits(stored.grant);
     },
-    readTaxonomy: { read: async () => observed }, authorizeTaxonomyRead: async () => true,
+    readTaxonomy: { read: async request => observe(request) }, authorizeTaxonomyRead: async () => true,
   };
   const raced = new RoutingPolicies(store, site, dependencies);
   await expect(raced.activate(activation, expected)).rejects.toThrow('Policy activation authorization denied');
@@ -408,4 +423,39 @@ it('leaves A active when B approval is withdrawn during final activation authori
   expect(await store.version('revision-1')).toMatchObject({ state: 'active' });
   expect(await store.version('revision-2')).toMatchObject({ state: 'approved' });
   expect(await audit()).toEqual(before);
+});
+
+it.each(['delete', 'rollback fence', 'replace'])('rejects pointer %s and keeps pre-activation requests stale', async attack => {
+  await approved();
+  await approved('revision-2');
+  await policies.activate(await grant('activate'), null);
+  const oldPointer = (await store.pointer())!;
+  await policies.revoke(await grant('revoke'), 'Withdraw current authority');
+  const tombstone = await store.pointer();
+  const before = await audit();
+  const statements = {
+    delete: db.prepare('DELETE FROM routing_active_policy WHERE site_key = ? AND environment = ?')
+      .bind(scope.siteKey, scope.environment),
+    'rollback fence': db.prepare('UPDATE routing_active_policy SET fence = ? WHERE site_key = ? AND environment = ?')
+      .bind(oldPointer.fence, scope.siteKey, scope.environment),
+    replace: db.prepare('INSERT OR REPLACE INTO routing_active_policy VALUES (?, ?, NULL, NULL, ?)')
+      .bind(scope.siteKey, scope.environment, oldPointer.fence),
+  };
+  await expect(statements[attack as keyof typeof statements].run()).rejects.toThrow('routing pointer');
+  const next = await grant('activate', 'revision-2');
+  await expect(policies.activate(next, null)).rejects.toThrow('activation guard');
+  expect(await store.pointer()).toEqual(tombstone);
+  expect(await store.version('revision-2')).toMatchObject({ state: 'approved' });
+  expect(await audit()).toEqual(before);
+  await policies.activate(next, tombstone);
+  expect(await store.pointer()).toMatchObject({ revision: 'revision-2' });
+});
+
+it('rejects a forged active pointer whose foreign keys are valid in the same scope', async () => {
+  await approved();
+  const approval = await grant('approve');
+  await expect(db.prepare('INSERT INTO routing_active_policy VALUES (?, ?, ?, ?, ?)')
+    .bind(scope.siteKey, scope.environment, approval.revision, approval.digest, approval.operationId).run())
+    .rejects.toThrow('routing pointer');
+  expect(await store.pointer()).toBeNull();
 });

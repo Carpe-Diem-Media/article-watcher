@@ -1,18 +1,20 @@
 import { expect, it } from 'vitest';
 import { canonicalJson, policyIdentity } from '../src/routing/canonical';
 import { parsePolicy } from '../src/routing/policy';
-import { verifyTaxonomy } from '../src/routing/taxonomy';
+import { verifyTaxonomy, type TaxonomySnapshot } from '../src/routing/taxonomy';
 import { resolveFixedSponsor } from '../src/routing/fixed-sponsor';
 
 import { site, yaml } from './support/routing-fixture';
 const secondRule = '  - key: other\n    company: fictional-sponsor-01\n    categoryKey: feature\n    campaignId: campaign-1\n';
 const fixture = () => parsePolicy(yaml, site);
 const taxonomy = () => ({
-  site, observedAt: '2026-11-26T06:00:00.000Z', readAuthority: 'isolated-taxonomy-read',
+  site, readAuthority: 'isolated-taxonomy-read',
   terms: fixture().categories.map(({ termId, slug, taxonomy, parentId }) => ({ termId, slug, taxonomy, parentId, count: 0 })),
 });
-const verify = (snapshot = taxonomy(), authority = true) =>
-  verifyTaxonomy(fixture(), { read: async () => snapshot }, async () => authority);
+const verify = (snapshot: ReturnType<typeof taxonomy> & { observedAt?: string } = taxonomy(), authority = true) =>
+  verifyTaxonomy(fixture(), {
+    read: async ({ readId, startedAt }) => ({ readId, observedAt: startedAt, ...snapshot }),
+  }, async () => authority);
 
 it('canonicalizes RFC 8785 UTF-16 property ordering, number serialization and escaping', () => {
   expect(canonicalJson({ '\ufb33': 'hebrew', '😀': 'emoji', '\r': 'carriage', '€': 'euro' }))
@@ -113,4 +115,42 @@ it('defensively holds for absent and ambiguous rule matches', () => {
   expect(resolveFixedSponsor(policy, 'another-company')).toEqual({ kind: 'hold', code: 'missing_matching_rule' });
   expect(resolveFixedSponsor({ ...policy, fixedSponsorRules: [...policy.fixedSponsorRules, ...policy.fixedSponsorRules] },
     'fictional-sponsor-01')).toEqual({ kind: 'hold', code: 'ambiguous_rules' });
+});
+
+it.each(['2020-01-01T00:00:00.000Z', '2100-01-01T00:00:00.000Z'])('rejects observation outside its read window (%s)', async observedAt => {
+  expect(await verify({ ...taxonomy(), observedAt })).toEqual({ kind: 'hold', code: 'invalid_taxonomy' });
+});
+
+it('rejects a cached observation from a previous taxonomy request', async () => {
+  let cached: TaxonomySnapshot | undefined;
+  const reader = {
+    read: async ({ readId, startedAt }: { readId: string; startedAt: string }) => {
+      cached ??= { ...taxonomy(), readId, observedAt: startedAt };
+      return cached;
+    },
+  };
+  expect(await verifyTaxonomy(fixture(), reader, async () => true)).toMatchObject({ kind: 'verified' });
+  expect(await verifyTaxonomy(fixture(), reader, async () => true)).toEqual({ kind: 'hold', code: 'invalid_taxonomy' });
+});
+
+it('presents the exact current read, approved site, and both tuples for authorization', async () => {
+  const sample = taxonomy();
+  const { terms } = sample;
+  let requestId: string | undefined;
+  const result = await verifyTaxonomy(fixture(), {
+    read: async request => {
+      requestId = request.readId;
+      return { ...sample, readId: request.readId, observedAt: request.startedAt };
+    },
+  }, async evidence => {
+    expect(evidence).toMatchObject({
+      readId: requestId, site, readAuthority: sample.readAuthority,
+      termIds: [82002, 82001],
+      terms: terms.map(({ count: _count, ...tuple }) => tuple),
+    });
+    expect(evidence.observedAt).toBe(evidence.startedAt);
+    expect(Date.parse(evidence.completedAt)).toBeGreaterThanOrEqual(Date.parse(evidence.observedAt));
+    return true;
+  });
+  expect(result).toMatchObject({ kind: 'verified', evidence: { readId: requestId } });
 });

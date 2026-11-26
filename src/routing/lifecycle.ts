@@ -2,7 +2,7 @@ import { canonicalJson, policyIdentity, sha256 } from './canonical';
 import { byteLength, isDigest, isKey, MAX_POLICY_BYTES, parsePolicy, validatePolicy,
   type RoutingPolicy, type RoutingSite, type Scope } from './policy';
 import { PolicyStore, type AuditEntry, type PolicyPointer, type PolicyState, type StoredPolicy } from './store';
-import { verifyTaxonomy, type AuthorizeTaxonomyRead, type TaxonomyReader } from './taxonomy';
+import { verifyTaxonomy, type AuthorizeTaxonomyRead, type TaxonomyReader, type TaxonomyReceipt } from './taxonomy';
 
 type Action = 'draft' | 'validate' | 'approve' | 'activate' | 'reject' | 'revoke';
 
@@ -154,7 +154,7 @@ export class RoutingPolicies {
     const policy = await this.verifySnapshot(version);
     const approval = action === 'activate' ? await this.readApproval(version) : undefined;
     if (approval) await this.authorize(approval);
-    const evidence: { taxonomy?: { observedAt: string; readAuthority: string }; approvalOperation?: string } = {};
+    const evidence: { taxonomy?: TaxonomyReceipt; approvalOperation?: string } = {};
     if (action === 'validate' || action === 'activate') {
       const taxonomy = await this.checkTaxonomy(policy);
       if (taxonomy.kind === 'hold') throw new Error(taxonomy.code);
