@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { verifyIntake } from '../src/routing/intake';
+import { isCurrentIntake, verifyIntake } from '../src/routing/intake';
 import { fixtureIntake } from './support/routing-fixture';
 
 it('recognizes only independently approved company, job, revision and explicit intake campaign', async () => {
@@ -55,4 +55,27 @@ it('holds missing or unapproved campaign evidence', async () => {
   expect(await verifyIntake(request, deps)).toEqual({ kind: 'hold', code: 'invalid_campaign_evidence' });
   deps.readSource = async () => ({ ...observation, campaignId: 'another-campaign' });
   expect(await verifyIntake(request, deps)).toEqual({ kind: 'hold', code: 'invalid_campaign_evidence' });
+});
+
+it('rechecks the complete grant and permits equivalent inventory order', async () => {
+  const { binding, deps } = fixtureIntake('campaign-1');
+  const replacements = [
+    { ...binding, company: 'another-company' },
+    { ...binding, job: 'another-job' },
+    { ...binding, reference: 'replacement-reference' },
+    { ...binding, profile: 'editorial' },
+    { ...binding, sourceRevision: 'f'.repeat(64) },
+    { ...binding, campaign: { id: 'another-campaign', reference: 'different-authority' } },
+    { ...binding, destination: { ...binding.destination, environment: 'another-environment' } },
+    { ...binding, location: { ...binding.location, tenant: 'another-tenant' } },
+    { ...binding, originals: binding.originals.map(original => ({ ...original, etag: 'changed' })) },
+  ];
+  for (const replacement of replacements) {
+    deps.lookup = async () => ({ kind: 'approved', binding: replacement });
+    expect(await isCurrentIntake(binding, deps)).toBe(false);
+  }
+  deps.lookup = async () => ({ kind: 'approved', binding: { ...binding, originals: [...binding.originals].reverse() } });
+  expect(await isCurrentIntake(binding, deps)).toBe(true);
+  deps.lookup = async () => { throw new Error('Intake authority unavailable'); };
+  expect(await isCurrentIntake(binding, deps)).toBe(false);
 });

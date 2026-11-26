@@ -34,7 +34,8 @@ export function fixtureIntake(campaignId?: string) {
   }));
   const sourceRevision = canonicalEditorialRevision(submission);
   const binding: IntakeBinding = {
-    company, job, reference: 'fixture-independent-intake-approval', sourceRevision, location, originals: metadata,
+    company, job, profile: 'sponsored', authorityRevision: 'fixture-intake-1',
+    reference: 'fixture-independent-intake-approval', sourceRevision, location, originals: metadata,
     destination: site, admissionMode: 'route-aware-v2',
     ...(campaignId && { campaign: { id: campaignId, reference: 'fixture-intake-campaign-approval' } }),
   };

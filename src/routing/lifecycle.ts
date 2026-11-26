@@ -25,9 +25,13 @@ interface Request {
   reason?: string;
 }
 
+type BoundRequest = Request & { review: Review };
+
 interface Dependencies {
   /** Authenticate the exact claim and reviewed Git source against independent authority. */
-  authorize(request: Request & { review: Review }): Promise<boolean>;
+  authorize(request: BoundRequest): Promise<boolean>;
+  /** Check both exact grants against the same current authority view in one decision. */
+  authorizeActivation(requests: { activation: BoundRequest; approval: BoundRequest }): Promise<boolean>;
   readTaxonomy: TaxonomyReader;
   authorizeTaxonomyRead: AuthorizeTaxonomyRead;
 }
@@ -54,14 +58,18 @@ export class RoutingPolicies {
     this.site = structuredClone(site);
   }
 
-  private async authorize(request: Request, action: Action, version: StoredPolicy): Promise<void> {
+  private bindRequest(request: Request, action: Action, version: StoredPolicy): BoundRequest {
     const { grant } = request;
     if (Object.keys(grant).length !== 7 || Object.keys(grant.scope ?? {}).length !== 2 ||
       grant.action !== action || !isKey(grant.operationId) || !sameScope(grant.scope, this.site) ||
       grant.revision !== version.revision || grant.digest !== version.digest ||
       !boundedText(grant.actor, 256) || !boundedText(grant.reference, 1024)) throw new Error('Invalid policy authorization binding');
     const { commit, path, sourceDigest } = version;
-    if (!(await this.deps.authorize({ ...structuredClone(request), review: { commit, path, sourceDigest } }))) {
+    return { ...structuredClone(request), review: { commit, path, sourceDigest } };
+  }
+
+  private async authorize(request: BoundRequest): Promise<void> {
+    if (!(await this.deps.authorize(structuredClone(request)))) {
       throw new Error('Policy authorization denied');
     }
   }
@@ -96,7 +104,7 @@ export class RoutingPolicies {
     const version: StoredPolicy = {
       revision: policy.revision, payload, digest, state: 'draft', commit, path, sourceDigest: await sha256(yaml),
     };
-    await this.authorize(request, 'draft', version);
+    await this.authorize(this.bindRequest(request, 'draft', version));
     const entry = this.entry(request, null, 'draft', { commit, path, sourceDigest: version.sourceDigest });
     return this.commit(entry, () => this.store.createDraft(version, entry));
   }
@@ -114,13 +122,18 @@ export class RoutingPolicies {
     return this.transition('activate', { grant, expected });
   }
 
-  private async currentApproval(version: StoredPolicy): Promise<AuditEntry> {
+  private async readApproval(version: StoredPolicy): Promise<BoundRequest> {
     const approval = await this.store.approval(version.revision);
     if (!approval || approval.digest !== version.digest) throw new Error('Missing policy approval');
     const request = JSON.parse(approval.request) as Request;
     if (request.grant.operationId !== approval.operationId) throw new Error('Invalid stored approval identity');
-    await this.authorize(request, 'approve', version);
-    return approval;
+    return this.bindRequest(request, 'approve', version);
+  }
+
+  private async authorizeActivation(activation: BoundRequest, approval: BoundRequest): Promise<void> {
+    if (await this.deps.authorizeActivation(structuredClone({ activation, approval })) !== true) {
+      throw new Error('Policy activation authorization denied');
+    }
   }
 
   private async transition(action: Exclude<Action, 'draft'>, input: Request): Promise<AuditEntry & { replay: boolean }> {
@@ -131,26 +144,27 @@ export class RoutingPolicies {
     if (!isKey(request.grant.revision) || !isKey(request.grant.operationId)) throw new Error('Invalid policy operation');
     const version = await this.store.version(request.grant.revision);
     if (!version) throw new Error('Unknown policy revision');
-    await this.authorize(request, action, version);
+    const claim = this.bindRequest(request, action, version);
+    await this.authorize(claim);
     const existing = await this.replay(request.grant.operationId, canonicalJson(request));
     if (existing) return existing;
 
     const { from, to } = transitions[action];
     if (!(from as PolicyState[]).includes(version.state)) throw new Error('Invalid policy transition');
     const policy = await this.verifySnapshot(version);
-    const approval = action === 'activate' ? await this.currentApproval(version) : undefined;
+    const approval = action === 'activate' ? await this.readApproval(version) : undefined;
+    if (approval) await this.authorize(approval);
     const evidence: { taxonomy?: { observedAt: string; readAuthority: string }; approvalOperation?: string } = {};
     if (action === 'validate' || action === 'activate') {
       const taxonomy = await this.checkTaxonomy(policy);
       if (taxonomy.kind === 'hold') throw new Error(taxonomy.code);
       evidence.taxonomy = taxonomy.evidence;
     }
-    if (approval) {
-      await this.currentApproval(version);
-      evidence.approvalOperation = approval.operationId;
-    }
-    await this.authorize(request, action, version);
+    if (approval) evidence.approvalOperation = approval.grant.operationId;
     const entry = this.entry(request, version.state, to, evidence);
+    // External authority can still change while the guarded local write is in flight.
+    if (approval) await this.authorizeActivation(claim, approval);
+    else await this.authorize(claim);
     return this.commit(entry, () => this.store.transition(entry));
   }
 
@@ -192,22 +206,21 @@ export class RoutingPolicies {
     return { version, policy };
   }
 
-  private async assertActiveAuthority(version: StoredPolicy & { fence: string }): Promise<void> {
+  async assertActiveAuthority(version: StoredPolicy & { fence: string }): Promise<void> {
     const activation = await this.store.operation(version.fence);
     if (activation?.toState !== 'active' || activation.revision !== version.revision || activation.digest !== version.digest) {
       throw new Error('Invalid active policy evidence');
     }
     const request = JSON.parse(activation.request) as Request;
     if (request.grant.operationId !== version.fence) throw new Error('Invalid active operation identity');
-    await this.authorize(request, 'activate', version);
-    const approval = await this.currentApproval(version);
-    if (JSON.parse(activation.evidence).approvalOperation !== approval.operationId) {
+    const approval = await this.readApproval(version);
+    if (JSON.parse(activation.evidence).approvalOperation !== approval.grant.operationId) {
       throw new Error('Invalid active approval binding');
     }
+    await this.authorizeActivation(this.bindRequest(request, 'activate', version), approval);
   }
 
-  async isCurrent(version: StoredPolicy & { fence: string }): Promise<boolean> {
-    await this.assertActiveAuthority(version);
+  async matchesActivePointer(version: StoredPolicy & { fence: string }): Promise<boolean> {
     const pointer = await this.store.pointer();
     return !!pointer && pointer.revision === version.revision && pointer.digest === version.digest && pointer.fence === version.fence;
   }

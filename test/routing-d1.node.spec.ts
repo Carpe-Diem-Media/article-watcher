@@ -38,14 +38,16 @@ beforeEach(async () => {
   const allowlist = new Map(await Promise.all(['revision-1', 'revision-2', 'revision-3'].map(async revision => [
     revision, { ...await policyIdentity(fixturePolicy(revision)), sourceDigest: await sha256(source(revision)) },
   ] as const)));
+  const permits = ({ grant, review: actual }: { grant: PolicyGrant; review: typeof review & { sourceDigest: string } }) => {
+    const approved = allowlist.get(grant.revision);
+    return grant.actor === 'fixture-operator' && grant.reference === fixtureReference(grant.action, grant.revision) &&
+      grant.scope.siteKey === scope.siteKey && grant.scope.environment === scope.environment &&
+      approved?.digest === grant.digest && approved.sourceDigest === actual.sourceDigest &&
+      actual.commit === review.commit && actual.path === review.path && !withdrawn.has(grant.reference);
+  };
   policies = new RoutingPolicies(store, site, {
-    authorize: async ({ grant, review: actual }) => {
-      const approved = allowlist.get(grant.revision);
-      return grant.actor === 'fixture-operator' && grant.reference === fixtureReference(grant.action, grant.revision) &&
-        grant.scope.siteKey === scope.siteKey && grant.scope.environment === scope.environment &&
-        approved?.digest === grant.digest && approved.sourceDigest === actual.sourceDigest &&
-        actual.commit === review.commit && actual.path === review.path && !withdrawn.has(grant.reference);
-    },
+    authorize: async request => permits(request),
+    authorizeActivation: async ({ activation, approval }) => permits(activation) && permits(approval),
     readTaxonomy: { read: async () => structuredClone(observed) },
     authorizeTaxonomyRead: async read => read.readAuthority === 'fixture-reader' && read.termIds.length === 2,
   });
@@ -260,7 +262,7 @@ it('refuses to return a stale preview if revocation happens while observing taxo
   await policies.activate(await grant('activate'), null);
   const revokeGrant = await grant('revoke');
   const raced = new RoutingPolicies(store, site, {
-    authorize: async () => true, authorizeTaxonomyRead: async () => true,
+    authorize: async () => true, authorizeActivation: async () => true, authorizeTaxonomyRead: async () => true,
     readTaxonomy: { read: async () => {
       await policies.revoke(revokeGrant, 'Revoked while the preview was reading');
       return observed;
@@ -329,4 +331,81 @@ it('replays an exact draft after a committed response was lost', async () => {
   expect(await policies.createDraft(source(), review, command)).toMatchObject({ toState: 'draft', replay: true });
   expect(await policies.createDraft(source(), review, command)).toMatchObject({ toState: 'draft', replay: true });
   expect(await audit()).toHaveLength(1);
+});
+
+it.each(['editorial', 'unknown-profile', undefined])('requires sponsored profile authority, holding %s', async profile => {
+  await approved();
+  await policies.activate(await grant('activate'), null);
+  const { request, binding, deps } = fixtureIntake();
+  const replacement: Partial<typeof binding> = { ...binding, profile };
+  if (profile === undefined) delete replacement.profile;
+  deps.lookup = async () => ({ kind: 'approved', binding: replacement as typeof binding });
+  expect(await previewRoute(request, policies, deps)).toMatchObject({ kind: 'hold', code: 'unauthorized_intake' });
+});
+
+it.each([
+  ['source', 'withdraw'], ['source', 'replace'],
+  ['taxonomy', 'withdraw'], ['taxonomy', 'replace'], ['taxonomy', 'incomplete'],
+])('holds when the %s read races intake authority %s', async (stage, change) => {
+  await approved();
+  await policies.activate(await grant('activate'), null);
+  const { request, binding, deps } = fixtureIntake();
+  const before = await audit();
+  let changed = false;
+  const readSource = deps.readSource;
+  deps.readSource = async scope => {
+    const source = await readSource(scope);
+    if (stage === 'source') changed = true;
+    return source;
+  };
+  deps.lookup = async () => {
+    if (!changed) return { kind: 'approved', binding };
+    if (change === 'withdraw') return { kind: 'unauthorized_intake' };
+    const replacement = { ...binding, authorityRevision: 'fixture-intake-2' };
+    if (change === 'incomplete') delete (replacement as Partial<typeof binding>).authorityRevision;
+    return { kind: 'approved', binding: replacement };
+  };
+  const dependencies = {
+    authorize: async () => true, authorizeActivation: async () => true, authorizeTaxonomyRead: async () => true,
+    readTaxonomy: { read: async () => {
+      if (stage === 'taxonomy') changed = true;
+      return observed;
+    } },
+  };
+  const raced = new RoutingPolicies(store, site, dependencies);
+  expect(await previewRoute(request, raced, deps)).toMatchObject({ kind: 'hold', code: 'unauthorized_intake' });
+  expect(await audit()).toEqual(before);
+});
+
+it('leaves A active when B approval is withdrawn during final activation authorization', async () => {
+  await approved();
+  await approved('revision-2');
+  await policies.activate(await grant('activate'), null);
+  const activation = await grant('activate', 'revision-2');
+  const approval = await grant('approve', 'revision-2');
+  const before = await audit();
+  const expected = await store.pointer();
+  let activationChecks = 0;
+  const permits = (claim: PolicyGrant) => {
+    if (claim.operationId === activation.operationId && ++activationChecks === 2) withdrawn.add(approval.reference);
+    return !withdrawn.has(claim.reference);
+  };
+  const dependencies = {
+    authorize: async ({ grant }: { grant: PolicyGrant }) => permits(grant),
+    authorizeActivation: async ({ activation: current, approval: stored }: {
+      activation: { grant: PolicyGrant }; approval: { grant: PolicyGrant };
+    }) => {
+      expect(current).toMatchObject({ grant: activation, expected, review });
+      expect(stored).toMatchObject({ grant: approval, review });
+      return permits(current.grant) && permits(stored.grant);
+    },
+    readTaxonomy: { read: async () => observed }, authorizeTaxonomyRead: async () => true,
+  };
+  const raced = new RoutingPolicies(store, site, dependencies);
+  await expect(raced.activate(activation, expected)).rejects.toThrow('Policy activation authorization denied');
+  expect(withdrawn.has(approval.reference)).toBe(true);
+  expect(await store.pointer()).toEqual(expected);
+  expect(await store.version('revision-1')).toMatchObject({ state: 'active' });
+  expect(await store.version('revision-2')).toMatchObject({ state: 'approved' });
+  expect(await audit()).toEqual(before);
 });

@@ -1,5 +1,5 @@
 import { canonicalEditorialRevision, type Submission } from '../editorial-source-revision';
-import { sha256 } from './canonical';
+import { canonicalJson, sha256 } from './canonical';
 import { isDigest, isKey, type RoutingSite } from './policy';
 
 interface Folder { id: string; parent: string }
@@ -22,6 +22,8 @@ export interface PreviewRequest {
 
 export interface IntakeBinding extends PreviewRequest {
   reference: string;
+  authorityRevision: string;
+  profile: string;
   location: SourceLocation;
   originals: readonly (SourceItem & { sha256: string })[];
   destination: RoutingSite;
@@ -78,7 +80,7 @@ async function sameOriginals(observed: SourceObservation, binding: IntakeBinding
 
 export async function verifyIntake(
   input: PreviewRequest, deps: IntakeDependencies,
-): Promise<{ kind: 'verified'; binding: IntakeBinding } | IntakeHold> {
+): Promise<{ kind: 'verified'; binding: IntakeBinding & { profile: 'sponsored' } } | IntakeHold> {
   const denied = { kind: 'hold', code: 'unauthorized_intake' } as const;
   try {
     if (!input || Object.keys(input).length !== 3 || !Object.hasOwn(input, 'company') ||
@@ -90,15 +92,31 @@ export async function verifyIntake(
     if (authority.kind !== 'approved') return denied;
     const binding = structuredClone(authority.binding);
     if (company !== binding.company || job !== binding.job || sourceRevision !== binding.sourceRevision ||
-      !nonempty(binding.reference) || binding.admissionMode !== 'route-aware-v2') return denied;
+      !nonempty(binding.reference) || !nonempty(binding.authorityRevision) || binding.profile !== 'sponsored' ||
+      binding.admissionMode !== 'route-aware-v2') return denied;
     const observed = structuredClone(await deps.readSource(structuredClone(binding)));
     if (observed.submission.companyId !== company || observed.submission.jobId !== job ||
       !sameLocation(observed.location, binding.location) || !(await sameOriginals(observed, binding)) ||
       canonicalEditorialRevision(observed.submission) !== sourceRevision) return denied;
     if ((binding.campaign !== undefined && (!isKey(binding.campaign?.id) || !nonempty(binding.campaign?.reference))) ||
       binding.campaign?.id !== observed.campaignId) return { kind: 'hold', code: 'invalid_campaign_evidence' };
-    return { kind: 'verified', binding };
+    return { kind: 'verified', binding: { ...binding, profile: binding.profile } };
   } catch {
     return denied;
+  }
+}
+
+function bindingIdentity(binding: IntakeBinding): string {
+  const originals = [...binding.originals].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return canonicalJson({ ...binding, originals });
+}
+
+/** Authenticate the entire original grant again, including the authority revision. */
+export async function isCurrentIntake(binding: IntakeBinding, deps: Pick<IntakeDependencies, 'lookup'>): Promise<boolean> {
+  try {
+    const current = await deps.lookup(binding.company, binding.job);
+    return current.kind === 'approved' && bindingIdentity(current.binding) === bindingIdentity(binding);
+  } catch {
+    return false;
   }
 }

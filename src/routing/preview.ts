@@ -1,6 +1,6 @@
 import { canonicalJson, sha256 } from './canonical';
 import { categoryRegistry, type Category } from './category-registry';
-import { verifyIntake, type IntakeDependencies, type PreviewRequest } from './intake';
+import { isCurrentIntake, verifyIntake, type IntakeDependencies, type PreviewRequest } from './intake';
 import type { RoutingPolicies } from './lifecycle';
 import { resolveFixedSponsor } from './fixed-sponsor';
 import { isKey, sameSite, type RoutingSite } from './policy';
@@ -56,13 +56,16 @@ export async function previewRoute(
     }
     const decision: RouteDecision = {
       company: binding.company, job: binding.job, sourceRevision: binding.sourceRevision,
-      profile: 'sponsored', admissionMode: binding.admissionMode, ...(campaignId && { campaignId }),
+      profile: binding.profile, admissionMode: binding.admissionMode, ...(campaignId && { campaignId }),
       policy: { key: policy.policyKey, revision: version.revision, digest: version.digest },
       ruleKey: match.rule.key, site: policy.site, child, parent,
     };
     const decisionDigest = await sha256(canonicalJson(decision));
     const decisionId = await sha256(canonicalJson([binding.company, binding.job, decisionDigest]));
-    if (await policies.isCurrent(version)) {
+    await policies.assertActiveAuthority(version);
+    if (!(await isCurrentIntake(binding, intake))) return hold('unauthorized_intake');
+    // The final local fence keeps a replaced or revoked policy out of this advisory result.
+    if (await policies.matchesActivePointer(version)) {
       return { kind: 'resolved', categoryIds: [child.termId], decision, decisionId, decisionDigest };
     }
   } catch {
