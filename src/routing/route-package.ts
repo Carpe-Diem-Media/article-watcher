@@ -165,8 +165,11 @@ export class RoutePackages {
     requireRoute(await isCurrentIntake(approved, this.intake), 'Exact route intake changed during verification');
     await this.authorize({ setup, route, phase, checkpoint, candidateApproval });
     await recheck?.();
-    if (!readOnly) requireRoute(await this.policies.matchesRouteFence(binding.revision, binding.digest, activeFence, historical),
-      'Route policy fence or eligibility changed');
+    if (!readOnly) {
+      await this.policies.assertRouteAuthority(binding.revision, binding.digest, activeFence, historical);
+      requireRoute(await this.policies.matchesRouteFence(binding.revision, binding.digest, activeFence, historical),
+        'Route policy fence or eligibility changed');
+    }
   }
 
   async readPinned(setup: ReadySetup, digest: string): Promise<PackageRoute> {

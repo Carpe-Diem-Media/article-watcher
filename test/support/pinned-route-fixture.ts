@@ -5,7 +5,8 @@ import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { canonicalEditorialRevision } from '../../src/editorial-preparation';
 import { buildArticleHtml, parseAdvertorial } from '../../src/article-content';
-import { dispatchReadyPair, type Attempt, type BoundProviders, type Effect, type Entry, type RouteDraftReadback } from '../../src/ready-dispatch';
+import { dispatchReadyPair, type Attempt, type BoundProviders, type Effect, type Entry, type RouteDraftReadback,
+  type RouteMediaBinding, type RouteMediaReadback } from '../../src/ready-dispatch';
 import { preparedArticleKey } from '../../src/article-pipeline';
 import { rawImage, ctaLines } from '../../src/synthetic-e2e-fixture';
 import { prepareTrustedReady, type ProducerCheckpoint, type ProducerDependencies, type ProducerSession, type ReadySetup } from '../../src/trusted-ready';
@@ -18,6 +19,8 @@ import { site, yaml } from './routing-fixture';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const databaseId = 'isolated-vaw-38';
+
+type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture() {
   const runtime = new Miniflare(convertV4MiniflareOptions({
@@ -118,10 +121,23 @@ export async function createPinnedRouteFixture() {
       source.commit === review.commit && source.path === review.path && isDeepStrictEqual(grant.scope, scope);
   }
   const receipts = new Map<string, unknown>();
+  let withdrawnApproval = false;
+  let routePhase: Parameters<RoutePackageAuthority['authorize']>[0]['phase'] | undefined;
+  const hooks: {
+    beforeReadyCreate?: (name: string) => Promise<void> | void;
+    afterReadyCreate?: (name: string) => Promise<void> | void;
+    afterUploadSession?: (name: string) => Promise<void> | void;
+    afterMediaUpload?: () => Promise<void> | void;
+    beforeProviderMutation?: (effect: Effect) => Promise<void> | void;
+    afterProviderMutation?: (effect: Effect) => Promise<void> | void;
+    onTaxonomyRead?: (phase: typeof routePhase) => void;
+  } = {};
   const policies = new RoutingPolicies(store, site, {
     authorize: async request => permits(request),
-    authorizeActivation: async ({ activation, approval }) => permits(activation) && permits(approval),
+    authorizeActivation: async ({ activation, approval }) => permits(activation) && permits(approval) &&
+      !(withdrawnApproval && approval.grant.revision === 'revision-1'),
     readTaxonomy: { read: async request => {
+      hooks.onTaxonomyRead?.(routePhase);
       const snapshot = {
         site: structuredClone(site), readId: request.readId, observedAt: request.startedAt,
         readAuthority: 'fixture-taxonomy-reader', terms: structuredClone(observedTaxonomy).map(term =>
@@ -159,11 +175,13 @@ export async function createPinnedRouteFixture() {
   let candidateDecision: ProducerCheckpoint['decision'] | undefined;
   const routeAuthority: RoutePackageAuthority = {
     mode: async candidate => isDeepStrictEqual(candidate, approvedSetup) ? 'route-aware-v2' : null,
-    authorize: async ({ setup: candidate, checkpoint: claimed, candidateApproval }) =>
-      !authorityDenied && isDeepStrictEqual(candidate, approvedSetup) &&
+    authorize: async ({ setup: candidate, checkpoint: claimed, candidateApproval, phase }) => {
+      routePhase = phase;
+      return !authorityDenied && isDeepStrictEqual(candidate, approvedSetup) &&
       (!candidateApproval || isDeepStrictEqual(candidateApproval, candidateDecision)) &&
       (!claimed || isDeepStrictEqual(claimed.decision, candidateDecision) &&
-        (!checkpoint || claimed.manifest === checkpoint.manifest && claimed.intakeDigest === checkpoint.intakeDigest)),
+        (!checkpoint || claimed.manifest === checkpoint.manifest && claimed.intakeDigest === checkpoint.intakeDigest));
+    },
   };
   const routing = new RoutePackages(db, policies, intake, routeAuthority);
   const originalBytes = new Map([[article.id, articleBytes], [image.id, imageBytes]]);
@@ -172,14 +190,6 @@ export async function createPinnedRouteFixture() {
   let producerBusy = false;
   let routeBusy = false;
   let folderParent = ready.parent;
-  const hooks: {
-    beforeReadyCreate?: (name: string) => Promise<void> | void;
-    afterReadyCreate?: (name: string) => Promise<void> | void;
-    afterUploadSession?: (name: string) => Promise<void> | void;
-    afterMediaUpload?: () => Promise<void> | void;
-    beforeProviderMutation?: (effect: Effect) => Promise<void> | void;
-    afterProviderMutation?: (effect: Effect) => Promise<void> | void;
-  } = {};
   const reviewCandidate = async ({ binding }: { binding: ProducerCheckpoint['decision']['binding'] }) => {
     candidateDecision = { binding: structuredClone(binding), actor: setup.editor,
       reason: 'Approved exact route-bound package', action: 'approve' };
@@ -232,7 +242,34 @@ export async function createPinnedRouteFixture() {
   const articleKey = `package:${company}:${job}`;
   const expectedPost = 88201;
   const expectedAttachment = 88202;
-  const provider: BoundProviders = {
+  const assets: FixtureAsset[] = [];
+  let mediaInventoryComplete = true;
+  const assetFor = (id: number): FixtureAsset => ({ id, sourceId: image.id, sourceETag: originals[1].etag,
+    sha256: hash(imageBytes), parentPostId: null, featured: false });
+  const attach = (asset: FixtureAsset) => {
+    effects.media++;
+    asset.parentPostId = expectedPost;
+    asset.featured = true;
+    draftState[0].attachmentId = asset.id;
+    draftState[0].mediaVerified = true;
+    return asset.id;
+  };
+  const uploadAndAttach = async (args: Parameters<BoundProviders['writes']['attachImage']>,
+    beforeAttachment?: () => Promise<void>) => {
+    const [, postId, sourceId, , filename, bytes] = args;
+    if (postId !== expectedPost || sourceId !== articleKey + ':featured' || filename !== job + '.featured.png' || hash(bytes) !== hash(imageBytes))
+      throw new Error('Fixture media provenance mismatch');
+    const asset = assetFor(expectedAttachment + assets.length);
+    assets.push(asset);
+    if (hooks.afterMediaUpload) {
+      await hooks.afterMediaUpload();
+      await beforeAttachment?.();
+    }
+    return attach(asset);
+  };
+  const provider: BoundProviders & {
+    inspectRouteMedia(binding: RouteMediaBinding): Promise<RouteMediaReadback>;
+  } = {
     folder: async id => id === raw.id ? { ...raw, name: job, etag: 'raw-folder-etag' } :
       { id: ready.id, parent: folderParent, name: job, etag: 'ready-folder-etag' },
     folders: async parent => parent === ready.parent ? (folderParent === ready.parent ?
@@ -266,14 +303,7 @@ export async function createPinnedRouteFixture() {
           attachmentId: null, contentVerified: true, mediaVerified: false, promotionVerified: false });
         return expectedPost;
       },
-      attachImage: async (_client, postId, sourceId, _etag, filename, bytes) => {
-        effects.media++;
-        if (postId !== expectedPost || sourceId !== articleKey + ':featured' || filename !== job + '.featured.png' || hash(bytes) !== hash(imageBytes))
-          throw new Error('Fixture media provenance mismatch');
-        draftState[0].attachmentId = expectedAttachment;
-        draftState[0].mediaVerified = true;
-        return expectedAttachment;
-      },
+      attachImage: (...args) => uploadAndAttach(args),
       writePromotion: async (_client, postId, sourceId, etag, spec, attachmentId) => {
         effects.promotion++;
         if (postId !== expectedPost || sourceId !== articleKey || etag !== draftState[0].manifestDigest ||
@@ -292,6 +322,18 @@ export async function createPinnedRouteFixture() {
       return cards[0].id;
     },
     inspectRoute: async (): Promise<RouteDraftReadback> => ({ site, matches: structuredClone(draftState) }),
+    inspectRouteMedia: async binding => ({ binding: structuredClone(binding), complete: mediaInventoryComplete,
+      matches: structuredClone(assets) }),
+    attachExistingMedia: async (binding, assetId) => {
+      const asset = assets.find(asset => asset.id === assetId);
+      if (!asset || assets.length !== 1 || asset.featured || draftState[0]?.attachmentId !== null ||
+          asset.parentPostId !== null && asset.parentPostId !== expectedPost ||
+          binding.postId !== expectedPost || binding.packageKey !== articleKey ||
+          binding.manifestDigest !== draftState[0]?.manifestDigest || !isDeepStrictEqual(binding.site, site) ||
+          binding.sourceId !== asset.sourceId || binding.sourceETag !== asset.sourceETag || binding.sha256 !== asset.sha256)
+        throw new Error('Fixture existing asset binding changed');
+      attach(asset);
+    },
     inspect: async () => ({ draft: draftState.length ? {
       postId: expectedPost, attachmentId: draftState[0].attachmentId,
       mediaVerified: draftState[0].mediaVerified, promotionVerified: draftState[0].promotionVerified,
@@ -312,6 +354,7 @@ export async function createPinnedRouteFixture() {
     expiresAt: Date.parse('2026-11-27T00:00:00Z'), effects: ['draft', 'media', 'promotion', 'teams', 'archive'],
   };
   let approval = '';
+  let nowValue = Date.parse('2026-11-25T12:00:00Z');
   let prepared: Awaited<ReturnType<typeof prepareTrustedReady>> | null = null;
   const dispatch = async (overrides: Partial<Parameters<typeof dispatchReadyPair>[2]> = {},
     editEntry?: (entry: Entry) => void) => {
@@ -324,7 +367,7 @@ export async function createPinnedRouteFixture() {
     const authorization: Attempt = { ...execution, approvalDigest: hash(approval),
       keys: [preparedArticleKey(entry.setup.company, entry.setup.job)] };
     const dependencies: Parameters<typeof dispatchReadyPair>[2] = {
-      db, databaseId, sourceSha: execution.sourceSha, now: () => Date.parse('2026-11-25T12:00:00Z'),
+      db, databaseId, sourceSha: execution.sourceSha, now: () => nowValue,
       routing,
       assertRouteOwner: async key => { if (!routeBusy || key !== articleKey) throw new Error('Route owner assertion failed'); },
       verifyAuthority: async (_approval, attempt) => {
@@ -333,12 +376,12 @@ export async function createPinnedRouteFixture() {
       producer: async key => key === articleKey ? checkpoint && structuredClone(checkpoint) : null,
       bind: async (_entry, guard) => {
         const writeFns = provider.writes;
-        return { ...provider, inspectRoute: () => provider.inspectRoute!(), inspect: () => provider.inspect!(), writes: {
+        return { ...provider, inspectRoute: () => provider.inspectRoute!(), inspect: () => provider.inspect!(),
+          inspectRouteMedia: binding => provider.inspectRouteMedia(binding), writes: {
           createDraft: async (...args) => { await hooks.beforeProviderMutation?.('draft'); await guard('draft');
             const result = await writeFns.createDraft(...args); await hooks.afterProviderMutation?.('draft'); return result; },
           attachImage: async (...args) => { await hooks.beforeProviderMutation?.('media'); await guard('media');
-            if (hooks.afterMediaUpload) { await hooks.afterMediaUpload(); await guard('media'); }
-            const result = await writeFns.attachImage(...args); await hooks.afterProviderMutation?.('media'); return result; },
+            const result = await uploadAndAttach(args, () => guard('media')); await hooks.afterProviderMutation?.('media'); return result; },
           writePromotion: async (...args) => { await hooks.beforeProviderMutation?.('promotion'); await guard('promotion');
             const result = await writeFns.writePromotion(...args); await hooks.afterProviderMutation?.('promotion'); return result; },
           notify: async (...args) => { await hooks.beforeProviderMutation?.('teams'); await guard('teams');
@@ -370,6 +413,11 @@ export async function createPinnedRouteFixture() {
     hooks,
     effects: () => structuredClone(effects),
     providerState: () => ({ draft: structuredClone(draftState[0] ?? null), cards: cards.length, archived: folderParent === archiveParent }),
+    uploads: () => structuredClone(assets),
+    makeMediaInventoryIncomplete: () => { mediaInventoryComplete = false; },
+    addMatchingMedia: () => { assets.push(assetFor(expectedAttachment + assets.length)); },
+    withdrawPolicyApproval: () => { withdrawnApproval = true; },
+    expireAttempt: () => { nowValue = execution.expiresAt; },
     editorChangesCategories: (categoryIds: number[], approve = true) => {
       if (!draftState[0]) throw new Error('No draft exists');
       draftState[0].categoryIds = [...categoryIds];

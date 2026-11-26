@@ -5,7 +5,7 @@ import { parseAdvertorial } from './article-content';
 import { preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
 import { evaluatePublication } from './editorial-preparation';
 import type { ClientConfig, Env } from './index';
-import { LocalArticleJourney, type LocalWordPress } from './local-article-journey';
+import { LocalArticleJourney, type LocalWordPress, type Manifest } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 import { selectPackageMode, type PinnedPhase, type RoutePackages } from './routing/route-package';
@@ -49,6 +49,9 @@ export type DispatchRecoveryPlan = {
   recoveryAttemptId: string;
   observedPostId?: number;
   observedAttachmentId?: number;
+  /** Separately authorize attaching this exact already uploaded asset. */
+  attachExistingMediaId?: number;
+  readOnly?: true;
   promotionVerified?: true;
   notificationMessageId?: string;
   archived?: true;
@@ -72,6 +75,18 @@ export type RouteDraftReadback = {
   }[];
 };
 
+export type RouteMediaBinding = { site: RoutingSite; packageKey: string; manifestDigest: string; postId: number | null;
+  sourceId: string; sourceETag: string; sha256: string };
+export type RouteMediaReadback = {
+  binding: RouteMediaBinding;
+  /** Complete settled upload inventory for this source, including assets without a post association. */
+  complete: boolean;
+  matches: readonly { id: number; sourceId: string; sourceETag: string; sha256: string;
+    parentPostId: number | null; featured: boolean }[];
+};
+type RouteMediaEvidence = { binding: RouteMediaBinding } & (
+  { kind: 'absent' | 'uncertain' } | { kind: 'attached' | 'unattached'; assetId: number });
+
 export interface BoundProviders {
   folder(id: string): Promise<Folder>;
   /** Return the complete listing or throw. */
@@ -86,6 +101,9 @@ export interface BoundProviders {
   inspect?(): Promise<DispatchInspection>;
   /** Complete exact-key draft listing at the independently verified WordPress installation. */
   inspectRoute?(): Promise<RouteDraftReadback>;
+  inspectRouteMedia?(binding: RouteMediaBinding): Promise<RouteMediaReadback>;
+  /** Conditionally attach the already verified asset to the bound post. Never upload or replace. */
+  attachExistingMedia?(binding: RouteMediaBinding, assetId: number): Promise<void>;
   /** Authenticate an editor-owned change to this exact archived draft. */
   confirmEditorialCategories?(evidence: {
     postId: number; packageKey: string; manifestDigest: string; accepted: readonly number[]; current: readonly number[];
@@ -107,7 +125,7 @@ export interface Dependencies {
   /** Authenticate one explicit recovery decision and return only its permitted outcomes. */
   recover?(context: { approval: string; attempt: Attempt; entry: Entry; key: string; claim: string;
     snapshot: DispatchRecoverySnapshot; snapshotDigest: string; manifest: Readonly<Record<string, unknown>>;
-    provider: BoundProviders }): Promise<DispatchRecoveryPlan>;
+    provider: Omit<BoundProviders, 'attachExistingMedia'> }): Promise<DispatchRecoveryPlan>;
   /** Recheck the active stopped-writer recovery owner immediately before D1 repair. */
   assertRecoveryOwner?(key: string): Promise<void>;
   routing?: RoutePackages;
@@ -176,12 +194,15 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       graphIds.add(scoped);
     }
   }
-  const authorize = async (key?: string, effect?: Effect) => {
+  const checkAttemptWindow = () => {
+    const now = deps.now();
+    requireMatch(Number.isFinite(attempt.validFrom) && Number.isFinite(attempt.expiresAt) &&
+      attempt.validFrom <= now && now < attempt.expiresAt, 'Execution approval is invalid or expired');
+  };
+  const authorize = async (key?: string, effect?: Effect, readOnly = false) => {
     await deps.verifyAuthority(approval, structuredClone(attempt), key, effect);
     if (effect) requireMatch(attempt.effects.includes(effect), 'Operation is outside execution approval');
-    if (effect || !key) requireMatch(Number.isFinite(attempt.validFrom) && Number.isFinite(attempt.expiresAt) &&
-      attempt.validFrom <= deps.now() && deps.now() < attempt.expiresAt,
-    'Execution approval is invalid or expired');
+    if (!readOnly && (singleton || effect || !key)) checkAttemptWindow();
     if (!key) requireMatch(effects.every(operation => attempt.effects.includes(operation)),
       'Execution approval does not include every dispatch effect');
   };
@@ -200,7 +221,25 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     const readClaim = () => deps.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
       .bind(key, CLAIM).first<string>('evidence');
     const route = modes[index] === 'route-aware-v2' ? await routing!.readPinned(setup, manifestDigest) : undefined;
+    const eligiblePin = route && {
+      sql: `EXISTS (SELECT 1 FROM routing_job_pins AS pin
+        JOIN routing_policy_versions AS policy ON policy.site_key = pin.site_key AND policy.environment = pin.environment
+          AND policy.revision = pin.policy_revision AND policy.digest = pin.policy_digest
+        WHERE pin.job_key = ? AND pin.manifest_digest = ? AND pin.decision_digest = ? AND pin.route = ?
+          AND pin.policy_revision = ? AND pin.policy_digest = ? AND pin.source_revision = ? AND pin.active_fence = ?
+          AND pin.site_key = ? AND pin.environment = ?
+          AND pin.intake_digest = (SELECT intake_digest FROM local_article_journeys WHERE job_key = pin.job_key)
+          AND (policy.state = 'superseded' OR policy.state = 'active' AND EXISTS (
+            SELECT 1 FROM routing_active_policy AS active WHERE active.site_key = pin.site_key AND active.environment = pin.environment
+              AND active.revision = pin.policy_revision AND active.digest = pin.policy_digest AND active.fence = pin.active_fence)))`,
+      values: [key, manifestDigest, route.decisionDigest, JSON.stringify(route), route.decision.policy.revision,
+        route.decision.policy.digest, route.decision.sourceRevision, route.activeFence, route.decision.site.siteKey, route.decision.site.environment],
+    };
     const assertOwner = async () => { if (route) await deps.assertRouteOwner!(key); };
+    const assertOperationalOwner = async () => {
+      await assertOwner();
+      if (route && recoveryPlan) await deps.assertRecoveryOwner!(key);
+    };
     let guard: (effect: Effect) => Promise<void> = unavailable;
     const provider = await deps.bind(structuredClone(entry), effect => guard(effect));
     const d = setup.destination;
@@ -226,6 +265,39 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         new Set(draft.categoryIds).size === draft.categoryIds.length, 'Pinned draft identity changed');
       if (!editorial) requireMatch(isDeepStrictEqual(draft.categoryIds, [category]), 'Draft category differs from the pinned singleton');
       return draft;
+    };
+    const observeRecoveryMedia = async (manifest: Manifest, draft: DispatchInspection['draft']): Promise<RouteMediaEvidence | undefined> => {
+      if (!route || !('sourceId' in manifest.featured)) return;
+      const { sourceId, sourceETag, sha256 } = manifest.featured;
+      const binding = { site: route.decision.site, packageKey: key, manifestDigest, postId: draft?.postId ?? null, sourceId, sourceETag, sha256 };
+      const uncertain = { binding, kind: 'uncertain' as const };
+      const inventory = await provider.inspectRouteMedia?.(structuredClone(binding)).catch(() => null);
+      if (!inventory || inventory.complete !== true || !isDeepStrictEqual(inventory.binding, binding) ||
+          !Array.isArray(inventory.matches) || inventory.matches.length > 1) return uncertain;
+      const [asset] = inventory.matches;
+      const unassigned = !draft || draft.attachmentId === null && draft.mediaVerified === false;
+      if (inventory.matches.length === 0) return unassigned ? { binding, kind: 'absent' } : uncertain;
+      if (!asset || !Number.isSafeInteger(asset.id) || asset.id <= 0 || asset.sourceId !== sourceId ||
+          asset.sourceETag !== sourceETag || asset.sha256 !== sha256) return uncertain;
+      if (draft && draft.attachmentId === asset.id && draft.mediaVerified === true &&
+          asset.featured === true && asset.parentPostId === draft.postId)
+        return { binding, kind: 'attached', assetId: asset.id };
+      if (unassigned && asset.featured === false && (asset.parentPostId === null || asset.parentPostId === draft?.postId))
+        return { binding, kind: 'unattached', assetId: asset.id };
+      return uncertain;
+    };
+    const checkMediaContinuation = (plan: DispatchRecoveryPlan, media: RouteMediaEvidence | undefined) => {
+      if (plan.attachExistingMediaId !== undefined) {
+        requireMatch(plan.remainingEffects.includes('media') && media?.kind === 'unattached' &&
+          media.binding.postId !== null && media.assetId === plan.attachExistingMediaId && provider.attachExistingMedia,
+        'Recovery approval does not bind the exact unattached media asset');
+      } else if (plan.observedAttachmentId !== undefined) {
+        requireMatch(media?.kind === 'attached' && media.assetId === plan.observedAttachmentId,
+          'Recovery media read-back changed');
+      } else if (media) {
+        requireMatch(plan.remainingEffects.includes('media') ? media.kind === 'absent' : media.kind === 'attached',
+          'Definitive routed media recovery evidence required');
+      }
     };
     const rawPath = '00-raw-unedited/' + setup.company + '/' + setup.job;
     const readyPath = '01-ready-for-wp/' + setup.company + '/' + setup.job;
@@ -320,7 +392,21 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           if (route) await observeDraft(postId);
           return postId;
         }),
-        attachImage: guarded('media', (...args) => provider.writes.attachImage(...args)),
+        attachImage: async (...args) => {
+          let media: RouteMediaEvidence | undefined;
+          if (route && recoveryPlan) {
+            media = await observeRecoveryMedia(verified.manifest, await observeDraft(args[1]) ?? null);
+            requireMatch(media && hash(args[5]) === media.binding.sha256, 'Recovery media bytes differ from approval');
+            checkMediaContinuation(recoveryPlan, media);
+          }
+          await guard('media');
+          if (media?.kind !== 'unattached') return provider.writes.attachImage(...args);
+          await provider.attachExistingMedia!(media.binding, media.assetId);
+          const attached = await observeRecoveryMedia(verified.manifest, await observeDraft(args[1]) ?? null);
+          requireMatch(attached?.kind === 'attached' && attached.assetId === media.assetId,
+            'Existing media attachment could not be verified');
+          return attached.assetId;
+        },
         writePromotion: async (...args) => {
           const job = await readJob();
           requireMatch(job?.media_status === 'attached' || job?.media_status === 'missing',
@@ -362,7 +448,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         },
         authorize: unavailable, schedule: unavailable, observe: unavailable, verifyPublished: unavailable,
       }, setup.inputs, route && { route,
-        beforeImport: async () => { await preflight(false, Boolean(recoveryPlan?.archived), 'dispatch', assertOwner); },
+        beforeImport: async () => { await preflight(false, Boolean(recoveryPlan?.archived), 'dispatch', assertOperationalOwner); },
         beforeHandoff: async (job, manifest) => {
           requireMatch(job.wp_post_id && await location() === 'archived', 'Pinned handoff requires the archived draft');
           const draft = await observeDraft(job.wp_post_id);
@@ -370,13 +456,14 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
             'Pinned draft media or promotion not confirmed');
           await provider.wordpress.verifyDraft(job, manifest);
           await verifyDurableNotification(job.wp_post_id);
-          await preflight(false, true, 'handoff', assertOwner);
+          await preflight(false, true, 'handoff', assertOperationalOwner);
         },
       });
 
     const preflight = async (terminal: boolean, archived = terminal, phase?: PinnedPhase,
       recheck?: () => Promise<void>) => {
-      await authorize(key);
+      const readOnly = terminal || phase === 'reconcile';
+      await authorize(key, undefined, readOnly);
       const [row, journal, raw] = await Promise.all([readRow(), deps.producer(key), provider.folder(setup.raw.id)]);
       requireMatch(journal && row && row.state === (terminal ? 'awaiting_editor' : 'ready') &&
         journal.key === key && journal.setupDigest === hash(JSON.stringify(setup)) &&
@@ -431,7 +518,13 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         'CTA does not match approval');
       requireMatch(isDeepStrictEqual(raw, await provider.folder(setup.raw.id)) &&
         isDeepStrictEqual(originalFiles, await listOriginals()), 'RAW folder changed during preflight');
-      if (route) await routing!.verifyPinned(setup, route, terminal ? 'terminal' : phase ?? 'dispatch', journal, recheck);
+      if (route) {
+        await routing!.verifyPinned(setup, route, terminal ? 'terminal' : phase ?? 'dispatch', journal, async () => {
+          if (!readOnly) await authorize(key);
+          await recheck?.();
+        });
+        if (!readOnly) checkAttemptWindow();
+      }
       return { row, manifest };
     };
 
@@ -453,20 +546,25 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     let recoveryPlan: DispatchRecoveryPlan | undefined;
     let recoverySnapshotValue: DispatchRecoverySnapshot | undefined;
     let recoveryInspection: DispatchInspection | undefined;
+    let recoveryMedia: RouteMediaEvidence | undefined;
     if (claim && !terminal) {
       if (!deps.recover || !provider.inspect) return async () => ({ key, outcome: 'held' as const, job: current });
       const snapshot = await readDispatchRecoverySnapshot(deps.db, key);
       recoverySnapshotValue = snapshot;
       requireMatch(snapshot.claim === claim && snapshot.events.filter(event => event.stage === CLAIM).length === 1,
         'Dispatch recovery claim changed or is duplicated');
-      recoveryPlan = await deps.recover({ approval, attempt: structuredClone(attempt), entry: structuredClone(entry), key,
-        claim, snapshot, snapshotDigest: dispatchRecoverySnapshotDigest(snapshot),
-        manifest: verified.manifest as unknown as Readonly<Record<string, unknown>>, provider });
+      const { attachExistingMedia: _attach, ...recoveryProvider } = provider;
+      recoveryPlan = structuredClone(await deps.recover({ approval, attempt: structuredClone(attempt), entry: structuredClone(entry), key,
+        claim, snapshot: structuredClone(snapshot), snapshotDigest: dispatchRecoverySnapshotDigest(snapshot),
+        manifest: structuredClone(verified.manifest) as unknown as Readonly<Record<string, unknown>>, provider: recoveryProvider }));
       requireMatch(/^[a-zA-Z0-9_-]{1,128}$/.test(recoveryPlan.recoveryAttemptId) &&
         Array.isArray(recoveryPlan.remainingEffects) && new Set(recoveryPlan.remainingEffects).size ===
         recoveryPlan.remainingEffects.length && recoveryPlan.remainingEffects.every(effect => effects.includes(effect) &&
           attempt.effects.includes(effect)), 'Recovery effects exceed the current execution approval');
-      const inspection = await provider.inspect();
+      if (route && recoveryPlan.readOnly === true) reconcileOnly = true;
+      if (reconcileOnly) requireMatch(recoveryPlan.remainingEffects.length === 0 && recoveryPlan.attachExistingMediaId === undefined,
+        'Read-only reconciliation cannot authorize provider effects');
+      const inspection = structuredClone(await provider.inspect());
       if (route) await observeDraft(inspection.draft?.postId);
       recoveryInspection = inspection;
       requireMatch(Number.isSafeInteger(inspection.notification.count) && inspection.notification.count >= 0 &&
@@ -484,6 +582,10 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         requireMatch(Number.isSafeInteger(recoveryPlan.observedAttachmentId) && recoveryPlan.observedAttachmentId > 0 &&
           observed?.attachmentId === recoveryPlan.observedAttachmentId && observed.mediaVerified,
         'Recovery media read-back changed');
+      if (route) {
+        recoveryMedia = await observeRecoveryMedia(verified.manifest, observed);
+        if (!reconcileOnly) checkMediaContinuation(recoveryPlan, recoveryMedia);
+      }
       if (recoveryPlan.promotionVerified)
         requireMatch(observed?.promotionVerified === true, 'Recovery promotion read-back changed');
       if (recoveryPlan.notificationMessageId !== undefined)
@@ -527,6 +629,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       const inspection = await provider.inspect!();
       requireMatch(isDeepStrictEqual(inspection, recoveryInspection), 'Recovery observation changed before recording');
       await observeDraft(inspection.draft?.postId);
+      requireMatch(isDeepStrictEqual(await observeRecoveryMedia(verified.manifest, inspection.draft), recoveryMedia),
+        'Recovery media observation changed before recording');
       await preflight(false, await location() === 'archived', 'reconcile', async () => {
         await assertOwner();
         await deps.assertRecoveryOwner!(key);
@@ -535,7 +639,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         dispatchRecoverySnapshotDigest(snapshot), 'D1 recovery observation changed before recording');
       const stage = 'dispatch:reconciled_hold:' + recoveryPlan.recoveryAttemptId;
       const evidence = JSON.stringify({ routeDecisionDigest: route.decisionDigest, manifestDigest,
-        snapshotDigest: dispatchRecoverySnapshotDigest(snapshot), inspection, plan: recoveryPlan });
+        snapshotDigest: dispatchRecoverySnapshotDigest(snapshot), inspection, media: recoveryMedia, plan: recoveryPlan });
       requireMatch(Buffer.byteLength(evidence) <= 256_000, 'Routed reconciliation evidence exceeds its bound');
       const prior = await deps.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
         .bind(key, stage).first<string>('evidence');
@@ -559,6 +663,13 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       const latestInspection = await provider.inspect!();
       if (route) await observeDraft(latestInspection.draft?.postId);
       requireMatch(isDeepStrictEqual(latestInspection, recoveryInspection), 'Provider recovery read-back changed before checkpoint repair');
+      const checkRecoveryMedia = async () => {
+        if (!route) return;
+        const draft = await observeDraft(latestInspection.draft?.postId);
+        requireMatch(isDeepStrictEqual(await observeRecoveryMedia(verified.manifest, draft ?? null), recoveryMedia),
+          'Recovery media read-back changed before checkpoint repair');
+      };
+      await checkRecoveryMedia();
       const archivedNow = await location() === 'archived';
       requireMatch(archivedNow === Boolean(recoveryPlan.archived), 'Prepared folder location changed before checkpoint repair');
       await preflight(false, archivedNow);
@@ -619,6 +730,10 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           values.push(key, CLAIM);
         else parts.push(`EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ? AND evidence = ?)`),
           values.push(key, CLAIM, value.claim);
+        if (eligiblePin) {
+          parts.push(eligiblePin.sql);
+          values.push(...eligiblePin.values);
+        }
         if (value.journey === null) parts.push('NOT EXISTS (SELECT 1 FROM local_article_journeys WHERE job_key = ?)'), values.push(key);
         else {
           parts.push(`(SELECT json_object(${record(value.journey)}) FROM local_article_journeys WHERE job_key = ?) IS ?`);
@@ -653,7 +768,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       };
       const stamp = new Date(deps.now()).toISOString();
       const audit = JSON.stringify({ recoveryAttemptId: recoveryPlan.recoveryAttemptId,
-        snapshotDigest: dispatchRecoverySnapshotDigest(recoverySnapshotValue), plan: recoveryPlan });
+        snapshotDigest: dispatchRecoverySnapshotDigest(recoverySnapshotValue), media: recoveryMedia, plan: recoveryPlan });
+      if (route) requireMatch(Buffer.byteLength(audit) <= 256_000, 'Routed recovery evidence exceeds its bound');
       const eventStage = 'dispatch:recovered';
       const batch: D1PreparedStatement[] = [];
       if (expected && updated) {
@@ -687,8 +803,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       }
       await deps.assertRecoveryOwner(key);
       if (route) await preflight(false, archivedNow, 'dispatch', async () => {
-        await assertOwner();
-        await deps.assertRecoveryOwner!(key);
+        await checkRecoveryMedia();
+        await assertOperationalOwner();
       });
       const results = await deps.db.batch(batch);
       requireMatch(results.at(-1)?.meta.changes === 1,
@@ -733,7 +849,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
             'Recovery decision does not permit this remaining effect');
           requireMatch(await readClaim() === ownership && deps.now() < attempt.expiresAt,
             'Dispatch ownership or authorization lost');
-          await assertOwner();
+          await assertOperationalOwner();
           await authorize(key, effect);
         };
         if (route) {
@@ -774,12 +890,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           AND EXISTS (SELECT 1 FROM local_article_journeys WHERE job_key = ? AND state = 'ready'
             AND manifest = ? AND evidence = ?)
           AND NOT EXISTS (SELECT 1 FROM article_jobs WHERE file_id = ?)
-          ${route ? `AND EXISTS (SELECT 1 FROM routing_job_pins AS pin JOIN routing_policy_versions AS policy
-            ON policy.site_key = pin.site_key AND policy.environment = pin.environment
-              AND policy.revision = pin.policy_revision AND policy.digest = pin.policy_digest
-            WHERE pin.job_key = ? AND pin.manifest_digest = ? AND policy.state IN ('active', 'superseded'))` : ''}`)
+          ${eligiblePin ? `AND ${eligiblePin.sql}` : ''}`)
           .bind(key, CLAIM, ownership, key, CLAIM, key, verified.row.manifest, verified.row.evidence, key,
-            ...(route ? [key, manifestDigest] : [])).run();
+            ...(eligiblePin?.values ?? [])).run();
         if (!inserted.meta.changes) return { key, outcome: 'held' as const, job: await readJob() };
       }
       installGuard(ownership);
