@@ -25,6 +25,8 @@ export interface Binding {
   attempt: number;
   candidateHash: string;
   reportHash: string;
+  routeDecisionDigest?: string;
+  admissionMode?: 'legacy-v1' | 'route-aware-v2';
 }
 
 export interface TransformInputs {

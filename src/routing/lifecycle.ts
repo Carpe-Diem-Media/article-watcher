@@ -220,6 +220,30 @@ export class RoutingPolicies {
     await this.authorizeActivation(this.bindRequest(request, 'activate', version), approval);
   }
 
+  /** Verify immutable policy and approval evidence for the exact historical activation. */
+  async readRouteRevision(revision: string, digest: string, fence: string, historical: boolean, readOnly = false) {
+    const version = await this.store.version(revision);
+    if (!version || version.digest !== digest ||
+      !(version.state === 'active' || historical && version.state === 'superseded' ||
+        readOnly && version.state === 'revoked')) throw new Error('Route policy authority is no longer eligible');
+    const policy = await this.verifySnapshot(version);
+    if (readOnly) {
+      const activation = await this.store.operation(fence);
+      if (!activation || activation.toState !== 'active' || activation.revision !== revision || activation.digest !== digest)
+        throw new Error('Invalid historical activation');
+    } else {
+      await this.assertActiveAuthority({ ...version, fence });
+    }
+    return policy;
+  }
+
+  async matchesRouteFence(revision: string, digest: string, fence: string, historical: boolean): Promise<boolean> {
+    const version = await this.store.version(revision);
+    if (!version || version.digest !== digest) return false;
+    return historical && version.state === 'superseded' ||
+      version.state === 'active' && await this.matchesActivePointer({ ...version, fence });
+  }
+
   async matchesActivePointer(version: StoredPolicy & { fence: string }): Promise<boolean> {
     const pointer = await this.store.pointer();
     return !!pointer && pointer.revision === version.revision && pointer.digest === version.digest && pointer.fence === version.fence;
