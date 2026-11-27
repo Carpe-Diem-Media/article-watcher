@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { createTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
+import { createRoutedTrustedReadyGraphStorage, createTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
 import { canonicalEditorialRevision } from '../src/editorial-preparation';
 import { composeTrustedReady, createReadyAuthority } from '../src/trusted-ready-provider';
 import { generateKeyPairSync, sign } from 'node:crypto';
@@ -10,17 +10,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openLocalDatabase } from '../src/external-e2e-database';
 import { DefinitiveReadyCreateError, type ReadySetup } from '../src/trusted-ready';
+import { rawImage } from '../src/synthetic-e2e-fixture';
 
 const hash = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 
-async function fixture(company = 'company-1') {
-  const job = company === 'company-1' ? 'e2e-20261123-company-1' : 'e2e-20261123-company-2';
-  const files = company === 'company-1' ? ['article-1.txt', 'image-1.jpg'] : ['article-2.txt', 'image-2.jpg'];
-  const source = await Promise.all(files.map(name => readFile(`test/fixtures/vaw-44/${company}/${name}`)));
+async function fixture(company = 'company-1', routed?: { company: string; job: string }) {
+  const job = routed?.job ?? (company === 'company-1' ? 'e2e-20261123-company-1' : 'e2e-20261123-company-2');
+  const fixtureNames = company === 'company-1' ? ['article-1.txt', 'image-1.jpg'] : ['article-2.txt', 'image-2.jpg'];
+  const files = routed ? ['artikel-test.txt', 'featured-test.png'] : fixtureNames;
+  const source = await Promise.all(fixtureNames.map(name => readFile(`test/fixtures/vaw-44/${company}/${name}`)));
+  if (routed) source[1] = Buffer.from(rawImage);
+  company = routed?.company ?? company;
   const setup = {
     decision: 'decision', sourceSha: 'a'.repeat(40), operator: 'operator', databaseId: 'local-test',
-    company, job, raw: { id: `${company}-raw`, parent: `${company}-raw-parent` },
+    company, job, ...(routed && { admissionMode: 'route-aware-v2' }), raw: { id: `${company}-raw`, parent: `${company}-raw-parent` },
     ready: { id: `${company}-ready`, parent: `${company}-ready-parent` },
     originals: files.map((name, index) => ({ id: `${company}-${index}`, name,
       parent: `${company}-raw`, etag: 'revision-1', size: source[index].length, sha256: hash(source[index]) })),
@@ -60,9 +64,13 @@ async function fixture(company = 'company-1') {
     const index = setup.originals.findIndex(file => url.endsWith(file.id));
     return new Response(source[index]);
   });
-  const storage = createTrustedReadyGraphStorage(setup, { graph: request, transfer, transferOrigins: ['https://files.sharepoint.com'] });
+  const transport = { graph: request, transfer, transferOrigins: ['https://files.sharepoint.com'] };
+  const authorize = vi.fn(async (bound: ReadySetup) => { expect(bound).toEqual(setup); });
+  const hierarchy = vi.fn(async () => {});
+  const storage = routed ? createRoutedTrustedReadyGraphStorage(setup, transport, authorize, hierarchy)
+    : createTrustedReadyGraphStorage(setup, transport);
   const assertOwner = vi.fn(async () => {});
-  return { setup, storage, request, transfer, source, assertOwner };
+  return { setup, storage, request, transfer, source, assertOwner, authorize, hierarchy };
 }
 
 it.each(['company-1', 'company-2'])('reads only the bound RAW folder and exact originals for %s', async company => {
@@ -101,8 +109,8 @@ it.each(['manifest.json', 'READY'])('conditionally creates and verifies %s', asy
   expect(f.writes()).toBe(1);
 });
 
-async function writableFixture(company = 'company-1') {
-  const f = await fixture(company);
+async function writableFixture(company = 'company-1', routed?: { company: string; job: string }) {
+  const f = await fixture(company, routed);
   const files = new Map<string, { id: string; name: string; eTag: string; size: number; file: object;
     parentReference: { id: string; driveId: string }; bytes: Uint8Array }>();
   let pending = '';
@@ -140,6 +148,43 @@ async function writableFixture(company = 'company-1') {
   });
   return { ...f, files, writes: () => writes };
 }
+
+it.each([
+  { company: 'onderwys-test-1', job: 'vaw-39-onderwys-test-001' },
+  { company: 'vakansie-test-2', job: 'vaw-39-vakansie-test-002' },
+])('binds routed RAW bytes and create-only PNG READY output to $company', async routed => {
+  const f = await writableFixture('company-1', routed);
+  const image = f.setup.originals[1];
+  expect(await f.storage.readOriginal(f.setup, image.id, image.size)).toEqual(rawImage);
+  await expect(f.storage.createReadyFile(f.setup, image.name, rawImage, f.assertOwner)).rejects.toThrow('Invalid READY artifact');
+  await expect(f.storage.createReadyFile({ ...f.setup, ready: f.setup.raw }, 'READY', rawImage, f.assertOwner))
+    .rejects.toThrow('Graph request binding changed');
+  const approvedName = routed.job + '.featured.png';
+  await f.storage.createReadyFile(f.setup, approvedName, rawImage, f.assertOwner);
+  expect(await f.storage.readReady(f.setup, approvedName)).toEqual(rawImage);
+  expect(f.writes()).toBe(1);
+  expect(f.hierarchy).toHaveBeenCalledTimes(2);
+  expect(f.request.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url))
+    .toEqual([expect.stringContaining('/items/' + f.setup.ready.id + ':/' + approvedName + ':/createUploadSession')]);
+});
+
+it('rejects ownership lost during the final hierarchy read without PUT or adopting matching content', async () => {
+  const f = await writableFixture('company-1', { company: 'onderwys-test-1', job: 'vaw-39-onderwys-test-001' });
+  const bytes = new TextEncoder().encode('matching bytes deposited by another writer');
+  let owned = true;
+  f.hierarchy.mockImplementationOnce(async () => {}).mockImplementationOnce(async () => {
+    owned = false;
+    f.files.set('READY', { id: 'competing-marker', name: 'READY', eTag: 'v1', size: bytes.length, file: {},
+      parentReference: { id: f.setup.ready.id, driveId: 'drive' }, bytes });
+  });
+  f.assertOwner.mockImplementation(async () => {
+    if (!owned) throw new Error('OWNERSHIP_LOST');
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner))
+    .rejects.toThrow(DefinitiveReadyCreateError);
+  expect(f.writes()).toBe(0);
+  expect(f.transfer).not.toHaveBeenCalled();
+});
 
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 it.each([false, true])('replays immutable packages after editor expiry with fresh grants, missing marker %s', async missingMarker => {

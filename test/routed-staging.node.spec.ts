@@ -1,5 +1,5 @@
-import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
@@ -12,6 +12,10 @@ import { createDispatchWordPressTeams } from '../src/dispatch-wordpress-teams';
 import { canonicalJson } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
 import type { ReadySetup } from '../src/trusted-ready';
+import type { TrustedReadyGraphTransport } from '../src/trusted-ready-graph';
+import { readFileProducerRecord } from '../src/trusted-ready-provider';
+import { openFreshRoutedDatabase } from '../src/external-e2e-database';
+import { createRoutedPreparationStage } from '../src/routed-preparation-operator';
 import { readStagingReadyRow, type RoutedGraphNamespace } from '../src/staging-preflight';
 import { createRoutedStagingAuthority, routedStagingReceiptDigest as digest, type RoutedTrust } from '../src/routed-staging-authority';
 import { createRoutedEditorialHandoff, createRoutedStagingPreflight, routedPassScope, type RoutedSingletonRenewal, type RoutedQualificationJob, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
@@ -81,6 +85,7 @@ function graphNamespace(setup: ReadySetup): RoutedGraphNamespace {
 type GraphFault = { path: string; change(value: unknown): unknown };
 let fault: GraphFault | undefined;
 let replacementArtifact: { folderId: string; name: string } | undefined;
+const journals = new Map<string, { directory: string; setup: ReadySetup }>();
 const download = vi.fn<typeof fetch>(async () => { throw new Error('Unexpected download'); });
 
 function graphTransport(fixture: Fixture) {
@@ -127,6 +132,57 @@ function graphTransport(fixture: Fixture) {
   return { tenant: d.tenant, request, download };
 }
 
+function preparationTransport(fixture: Fixture, created: string[], afterSession?: () => void): TrustedReadyGraphTransport {
+  const reader = graphTransport(fixture).request;
+  const { ready, destination } = fixture.setup;
+  const base = 'https://graph.microsoft.com/v1.0/drives/' + destination.drive + '/items/';
+  const transfer = 'https://fixture.sharepoint.com';
+  let pending: string | undefined;
+  return {
+    transferOrigins: [transfer],
+    async graph(url, init) {
+      const namePath = base + ready.id + ':/';
+      if (init?.method === 'POST') {
+        expect(url.startsWith(namePath)).toBe(true);
+        expect(url.endsWith(':/createUploadSession')).toBe(true);
+        expect(JSON.parse(String(init.body)).item['@microsoft.graph.conflictBehavior']).toBe('fail');
+        pending = decodeURIComponent(url.slice(namePath.length, -':/createUploadSession'.length));
+        expect(fixture.readyBytes.has(pending)).toBe(false);
+        afterSession?.();
+        return Response.json({ uploadUrl: transfer + '/create' });
+      }
+      expect([undefined, 'GET']).toContain(init?.method);
+      if (url.startsWith(namePath)) {
+        const name = decodeURIComponent(url.slice(namePath.length));
+        const item = (await fixture.provider.files(ready.id)).find(file => file.name === name);
+        return item ? reader(base + encodeURIComponent(item.id), { method: 'GET' }) : new Response(null, { status: 404 });
+      }
+      if (url.endsWith('/content')) {
+        expect(init?.redirect).toBe('manual');
+        return new Response(null, { status: 302, headers: { location: transfer + new URL(url).pathname } });
+      }
+      return reader(url, { method: 'GET' });
+    },
+    async transfer(url, init) {
+      expect(new URL(url).origin).toBe(transfer);
+      if (init?.method === 'PUT') {
+        expect(url).toBe(transfer + '/create');
+        expect(pending).toBeDefined();
+        expect(fixture.readyBytes.has(pending!)).toBe(false);
+        expect(pending === 'READY' || !created.includes('READY')).toBe(true);
+        const bytes = Uint8Array.from(init.body as Uint8Array);
+        expect(new Headers(init.headers).get('Content-Range')).toBe(`bytes 0-${bytes.length - 1}/${bytes.length}`);
+        fixture.readyBytes.set(pending!, bytes);
+        created.push(pending!);
+        pending = undefined;
+        return new Response(null, { status: 201 });
+      }
+      expect(url.startsWith(transfer + '/v1.0/')).toBe(true);
+      return reader('https://graph.microsoft.com' + new URL(url).pathname, { method: 'GET' });
+    },
+  };
+}
+
 async function withPassStore(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'routed-pass-test-'));
   try { await run(directory); } finally { await rm(directory, { recursive: true, force: true }); }
@@ -157,15 +213,23 @@ function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (p
     policies: job => find(job.setup.company).policies, intake: job => find(job.setup.company).intake,
     journal: async key => {
       await beforeJournal?.(key);
+      const journal = journals.get(key);
+      if (journal) return (await readFileProducerRecord(journal.directory, journal.setup, keys.producer))?.checkpoint ?? null;
       return fixtures.find(fixture => preparedArticleKey(fixture.setup.company, fixture.setup.job) === key)?.getCheckpoint() ?? null;
     },
   };
   return { authority, host, preflight: createRoutedStagingPreflight(host), graph, signPass };
 }
 
-async function setUpPair() {
-  const first = await createPinnedRouteFixture({ slot: 'first' });
-  const second = await createPinnedRouteFixture({ slot: 'second', db: first.db });
+async function setUpPair(freshState = false) {
+  const directory = freshState ? await mkdtemp(join(tmpdir(), 'routed-operator-test-')) : undefined;
+  const allocation = directory ? await openFreshRoutedDatabase(directory) : undefined;
+  const first = await createPinnedRouteFixture({ slot: 'first', testPair: true, db: allocation?.db, initializePolicy: freshState });
+  if (allocation && directory) first.close = async () => {
+    try { await allocation.close(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  };
+  const second = await createPinnedRouteFixture({ slot: 'second', db: first.db, testPair: true });
   fixtures = [first, second];
   const jobs = await Promise.all(fixtures.map(async ({ setup, policies, intake }): Promise<RoutedQualificationJob> => {
     const preview = await previewRoute({ company: setup.company, job: setup.job, sourceRevision: setup.editorialRevision }, policies, intake);
@@ -184,7 +248,7 @@ async function setUpPair() {
   qualification = qualifySigned(jobs);
 }
 
-beforeAll(setUpPair);
+beforeAll(() => setUpPair(true));
 
 afterAll(async () => { await fixtures?.[0].close(); });
 
@@ -694,15 +758,17 @@ it('rechecks setup withdrawal after the last initial journal callback', async ()
   });
 });
 
-const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant', 'replaced artifact', 'replaced artifact after draft', 'stale observation'] as const;
+const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant', 'replaced artifact', 'replaced artifact after draft', 'stale observation', 'moved preparation lane', 'editor rejects'] as const;
 it.each(handoffScenarios)('checks both exact durable packages and the selected singleton (%s)', async scenario => {
   const originalFixtures = fixtures;
   const originalQualification = qualification;
   const originalReady = ready;
   if (scenario !== 'fresh') await setUpPair();
   try {
-    await withPassStore(directory => withPassStore(lateDirectory => verifyDurableHandoff(scenario, directory, lateDirectory)));
+    await withPassStore(directory => withPassStore(lateDirectory => withPassStore(journalRoot =>
+      verifyDurableHandoff(scenario, directory, lateDirectory, journalRoot))));
   } finally {
+    journals.clear();
     if (scenario !== 'fresh') {
       await fixtures[0].close();
       fixtures = originalFixtures;
@@ -712,8 +778,8 @@ it.each(handoffScenarios)('checks both exact durable packages and the selected s
   }
 });
 
-async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], directory: string, lateDirectory: string) {
-  const { preflight, graph, signPass } = compose(false, directory);
+async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], directory: string, lateDirectory: string, journalRoot: string) {
+  const { host, preflight, graph, signPass } = compose(false, directory);
   const initial = timedQualification();
   const scope = routedPassScope(initial.jobs);
   const delaySigner = async (payload: string) => {
@@ -739,32 +805,108 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
     return { folder, originals };
   };
   const rawBefore = await Promise.all(fixtures.map(rawSnapshot));
-  const packages = await Promise.all(fixtures.map(async (fixture, index) => {
+  const completion = new Map<number, Pick<RoutedReadyPreflight['packages'][number], 'editor' | 'producer' | 'preparationStartedAt'>>();
+  const stopped = scenario === 'moved preparation lane' || scenario === 'editor rejects';
+  const useOperator = scenario === 'fresh' || stopped;
+  if (useOperator) now = time + 75;
+  async function prepareFixture(fixture: Fixture, index: number) {
     const { setup, producer: { storage } } = fixture;
     const folders = vi.spyOn(storage, 'folder');
     const readOriginal = vi.spyOn(storage, 'readOriginal');
     const createReady = vi.spyOn(storage, 'createReadyFile');
     let prepared: Awaited<ReturnType<Fixture['prepare']>>;
     try {
-      prepared = await fixture.prepare();
-      expect(folders.mock.calls).toContainEqual([setup, setup.raw.id]);
-      expect(folders.mock.calls).toContainEqual([setup, setup.ready.id]);
-      for (const [approved, id] of folders.mock.calls) {
-        expect(approved).toEqual(setup);
-        expect([setup.raw.id, setup.ready.id]).toContain(id);
+      if (useOperator) {
+        const created: string[] = [];
+        const signAction = (kind: string, role: keyof RoutedTrust) => async (subject: unknown) =>
+          receipt(kind, subject, role, now + 30_000, 1, now);
+        const journalDirectory = await mkdtemp(join(journalRoot, 'producer-'));
+        const subject = { ...binding(initial.jobs[index]), scope, initialPassDigest };
+        const signProducer = vi.fn(async (subject: unknown) => {
+          expect(created.at(-1)).toBe('READY');
+          return signAction('preparedProducer', 'producer')(subject);
+        });
+        const operator: Parameters<typeof createRoutedPreparationStage>[0] = {
+          admission: initial.jobs[index], scope, host, directory: journalDirectory,
+          preparationGrant: receipt('preparationExecution', subject, 'owner', now + 30_000, 2, now),
+          transport: preparationTransport(fixture, created, scenario === 'moved preparation lane' ? () => {
+            fault = { path: '/v1.0/drives/' + setup.destination.drive + '/items/' + setup.ready.parent,
+              change: value => ({ ...(value as object), parentReference: {
+                id: 'other-company', driveId: setup.destination.drive,
+              } }) };
+          } : undefined),
+          requestDecision: async candidate => {
+            const decision = await fixture.producer.review(candidate);
+            return scenario === 'editor rejects' ? { ...decision, action: 'reject' } : decision;
+          },
+          signEditor: signAction('preparedEditor', 'editor'),
+          signProducer,
+          signJournal: async record => {
+            const payload = JSON.stringify(record);
+            return { payload, signature: sign(null, Buffer.from(payload), pairs.get('producer')!.privateKey).toString('base64') };
+          },
+          producerKey: keys.producer,
+        };
+        if (index === 0 && !stopped) {
+          await expect(createRoutedPreparationStage({ ...operator, scope: 'f'.repeat(64) })())
+            .rejects.toThrow('ROUTED_INITIAL_PASS_REQUIRED');
+          await expect(createRoutedPreparationStage({ ...operator,
+            preparationGrant: receipt('preparationExecution', { ...subject, initialPassDigest: 'f'.repeat(64) },
+              'owner', now + 30_000, 2, now),
+          })()).rejects.toThrow('ROUTED_RECEIPT_BINDING_INVALID');
+          await expect(createRoutedPreparationStage({ ...operator,
+            preparationGrant: receipt('preparationExecution', subject, 'owner', now, 2, now - 1),
+          })()).rejects.toThrow('ROUTED_AUTHORITY_STALE');
+          await expect(createRoutedPreparationStage({ ...operator, preparationGrant: initial.approval })())
+            .rejects.toThrow('ROUTED_SIGNATURE_INVALID');
+          expect(created).toEqual([]);
+        }
+        if (stopped) {
+          const run = createRoutedPreparationStage(operator);
+          await expect(run()).rejects.toThrow(scenario === 'editor rejects' ? 'rejected' : 'rejected content upload');
+          expect(created).toEqual([]);
+          expect(fixture.readyBytes.size).toBe(0);
+          expect(signProducer).not.toHaveBeenCalled();
+          if (scenario === 'moved preparation lane') expect(fault).toBeDefined();
+          if (scenario === 'editor rejects') {
+            expect(await readStagingReadyRow(host.db, subject.key)).toMatchObject({ state: 'rejected' });
+            expect((await readdir(journalDirectory)).some(file => file.endsWith('.journal'))).toBe(false);
+          }
+          return;
+        }
+        const result = await createRoutedPreparationStage(operator)();
+        const entries = await readdir(journalDirectory);
+        expect(entries).toHaveLength(1);
+        const journal = JSON.parse(await readFile(join(journalDirectory, entries[0]), 'utf8'));
+        expect(verify(null, Buffer.from(journal.payload), keys.producer, Buffer.from(journal.signature, 'base64'))).toBe(true);
+        expect(JSON.parse(journal.payload)).toMatchObject({ checkpoint: result.evidence.checkpoint, proof: result.evidence.editor });
+        prepared = result;
+        journals.set(subject.key, { directory: journalDirectory, setup });
+        completion.set(index, result.evidence);
+        expect(created).toHaveLength(5);
+        expect(created.at(-1)).toBe('READY');
+        expect(createReady).not.toHaveBeenCalled();
+      } else {
+        prepared = await fixture.prepare();
+        expect(folders.mock.calls).toContainEqual([setup, setup.raw.id]);
+        expect(folders.mock.calls).toContainEqual([setup, setup.ready.id]);
+        for (const [approved, id] of folders.mock.calls) {
+          expect(approved).toEqual(setup);
+          expect([setup.raw.id, setup.ready.id]).toContain(id);
+        }
+        for (const source of setup.originals) {
+          expect(readOriginal.mock.calls).toContainEqual([setup, source.id, source.size]);
+        }
+        expect(createReady.mock.calls).toHaveLength(5);
+        for (const [approved] of createReady.mock.calls) expect(approved).toEqual(setup);
       }
-      for (const source of setup.originals) {
-        expect(readOriginal.mock.calls).toContainEqual([setup, source.id, source.size]);
-      }
-      expect(createReady.mock.calls).toHaveLength(5);
-      for (const [approved] of createReady.mock.calls) expect(approved).toEqual(setup);
       expect(prepared.readyFolderId).toBe(setup.ready.id);
     } finally {
       folders.mockRestore();
       readOriginal.mockRestore();
       createReady.mockRestore();
     }
-    const checkpoint = fixture.getCheckpoint()!;
+    const checkpoint = (await host.journal(prepared.key))!;
     const { contractDigest } = JSON.parse(checkpoint.manifest);
     const ctaDigest = hash(JSON.stringify(['Shop', 'See the range.', 'https://example.com/range', 'Browse', 'featured', 'Visit the shop.']));
     const subject = { ...binding(qualification.jobs[index]), manifestDigest: prepared.manifestDigest, contractDigest,
@@ -776,6 +918,16 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
     const artifacts = await Promise.all((await fixture.provider.files(folder.id)).map(async ({ id, name, parent, etag, size }) =>
       ({ id, name, parent, etag, size, sha256: hash(await fixture.provider.read(id, size)) })));
     return { evidence: { ...subject, checkpoint, editor, producer, inventory: { rawFolder, folder, artifacts } }, subject };
+  }
+  if (stopped) {
+    try { await prepareFixture(fixtures[0], 0); }
+    finally { fault = undefined; now = time; }
+    return;
+  }
+  const packages = await Promise.all(fixtures.map(async (fixture, index) => {
+    const prepared = await prepareFixture(fixture, index);
+    if (!prepared) throw new Error('Expected a prepared fixture');
+    return prepared;
   }));
   const signReady = (observed: RoutedReadyPreflight['packages']) => ({
     qualification, packages: observed,
@@ -859,9 +1011,11 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
   fixtures[1].readyBytes.delete('READY');
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
   fixtures[1].readyBytes.set('READY', readyMarker);
-  fixtures[1].setCheckpoint(null);
-  expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
-  fixtures[1].setCheckpoint(ready.packages[1].checkpoint);
+  if (scenario !== 'fresh') {
+    fixtures[1].setCheckpoint(null);
+    expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
+    fixtures[1].setCheckpoint(ready.packages[1].checkpoint);
+  }
   now = time + 100;
   function readyFor(renewed: RoutedQualification): RoutedReadyPreflight {
     return {
@@ -886,7 +1040,23 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
     }) as unknown as RoutedReadyPreflight['packages'];
     return { ...unbound, packages: boundPackages };
   }
-  const durableReady = bindPreparation();
+  const durableReady = scenario === 'fresh' ? {
+    ...unbound, packages: [
+      { ...unbound.packages[0], ...completion.get(0)! },
+      { ...unbound.packages[1], ...completion.get(1)! },
+    ] as const,
+  } : bindPreparation();
+  if (scenario === 'fresh') {
+    const { directory } = journals.get(selectedKey)!;
+    const path = join(directory, (await readdir(directory))[0]);
+    await rename(path, path + '.saved');
+    try {
+      expect(await preflight.recordReady(durableReady)).toMatchObject({ status: 'BLOCKED' });
+      const signed = JSON.parse(await readFile(path + '.saved', 'utf8'));
+      await writeFile(path, JSON.stringify({ ...signed, payload: signed.payload + ' ' }), { mode: 0o600 });
+      expect(await preflight.recordReady(durableReady)).toMatchObject({ status: 'BLOCKED' });
+    } finally { await rename(path + '.saved', path); }
+  }
   const earlyReady = { ...readyFor(timedQualification(time + 60)), packages: durableReady.packages };
   expect(await preflight.recordReady(earlyReady)).toMatchObject({
     status: 'BLOCKED', code: 'ROUTED_READY_OBSERVATION_BEFORE_COMPLETION',
