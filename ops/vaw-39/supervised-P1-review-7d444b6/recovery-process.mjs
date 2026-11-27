@@ -2,13 +2,13 @@
 export const teamsKey = 'ARTICLE_WATCHER_TEAMS_READ_TOKEN';
 const select = (env, keys) => Object.fromEntries(keys.filter(key => typeof env[key] === 'string' && env[key])
   .map(key => [key, env[key]]));
-export const listenerEnvironment = env => select(env, ['PATH']);
+export const listenerEnvironment = () => ({ PATH: '/usr/bin:/bin' });
 export const wranglerEnvironment = env => ({ ...select(env, [
-  'PATH', 'HOME', 'XDG_CONFIG_HOME', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID',
-]), WRANGLER_SEND_METRICS: 'false', WRANGLER_SEND_ERROR_REPORTS: 'false' });
+  'HOME', 'XDG_CONFIG_HOME', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID',
+]), PATH: '/usr/bin:/bin', WRANGLER_SEND_METRICS: 'false', WRANGLER_SEND_ERROR_REPORTS: 'false' });
 export const startupEnvironment = (env, caPath) => ({
-  ...select(env, ['PATH', 'HOME', 'XDG_CONFIG_HOME']),
-  NODE_EXTRA_CA_CERTS: caPath,
+  ...select(env, ['HOME', 'XDG_CONFIG_HOME']),
+  PATH: '/usr/bin:/bin', NODE_EXTRA_CA_CERTS: caPath,
 });
 export async function withCredentials(parsed, token, caPath, work) {
   const credentials = {

@@ -92,7 +92,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
   const lockBytes = await readFile(join(directory, lock));
   const writer = JSON.parse(lockBytes.toString());
   const grant = {
-    kind: 'supervised-recovery-v1', startup: {envDigest:'e'.repeat(64),caDigest:'c'.repeat(64),caPath:'/offline/cert.pem'}, osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true, attemptId, startsAt, expiresAt,
+    kind: 'supervised-recovery-v1', admission: { allocation: {}, targets: {}, recipient: {}, tools: {nodeDigest:'a'.repeat(64),wranglerDigest:'b'.repeat(64)} }, startup: {envDigest:'e'.repeat(64),caDigest:'c'.repeat(64),caPath:'/offline/cert.pem'}, osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true, attemptId, startsAt, expiresAt,
     operator: prior.operator,
     owner: { actor: 'fixture-owner', approvedAt: new Date(startsAt - 1).toISOString(),
       reference: 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' },

@@ -1,7 +1,9 @@
 """Exercise the actual launcher and trusted wrapper with a Linux PTY and fake binding."""
+from datetime import datetime, timezone
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ssl
+import sqlite3
 import threading
 import hashlib
 import json
@@ -23,9 +25,11 @@ HEAD = '7402e775c952086493a4b38b08888c3d6c461e57'
 TREE = '9f7cb3773889b3fa92d033209690cfd079111907'
 REF = 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 NAME = 'run-supervised-recovery.mjs'
-FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs']
+FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs']
 
 
+
+NODE_DIGEST = hashlib.sha256(Path(NODE).read_bytes()).hexdigest()
 
 def compact(value):
     return json.dumps(value, separators=(',', ':')).encode()
@@ -100,6 +104,8 @@ export async function openSupervisedBinding({{assertCurrent, credentials}}) {{
     accepted = dict(subject)
     # Only the pins are synthesized. The real bootstrap, loader and human gate are unchanged.
     launcher = (BUNDLE / NAME).read_text()
+    # Fixture-only diagnostics contain no real provider data.
+    launcher = launcher.replace('} catch (error) {\n  console.log(JSON.stringify({ status:', '} catch (error) {\n  console.error(error.stack);\n  console.log(JSON.stringify({ status:')
     launcher = re.sub(r"const acceptedOriginalBinding = '[0-9a-f]+';", f"const acceptedOriginalBinding = '{binding_hash}';", launcher)
 
     launcher, count = re.subn(r'const accepted = \{.*?\n\};', 'const accepted = ' + compact(accepted).decode() + ';', launcher, count=1, flags=re.S)
@@ -107,10 +113,7 @@ export async function openSupervisedBinding({{assertCurrent, credentials}}) {{
     launcher, count = re.subn(r'const bindingFiles = \{.*?\n\};', 'const bindingFiles = ' +
                               compact({'supervised-binding.mjs': binding_hash}).decode() + ';', launcher, count=1, flags=re.S)
     assert count == 1
-    for name in FILES:
-        save(directory / name, launcher if name == NAME else (BUNDLE / name).read_bytes())
-    private_digest = sha(compact(source_collection(directory)))
-    subject.update(privateSourceDigest=private_digest, effects=['promotion', 'teams', 'archive'],
+    subject.update( effects=['promotion', 'teams', 'archive'],
                    observed=dict(postId=116552, attachmentId=116553, status='draft', categoryIds=[646],
                                  contentVerified=True, mediaVerified=True, notificationCount=0, notificationId=None,
                                  promotion='VERIFIED_ABSENT', archived=False))
@@ -124,6 +127,69 @@ export async function openSupervisedBinding({{assertCurrent, credentials}}) {{
     env = directory / 'fixture.env'
     save(env, 'MS_CLIENT_SECRET=synthetic-ms\n')
     grant['startup'] = dict(envDigest=sha(env.read_bytes()), caPath=str(ca), caDigest=sha(ca.read_bytes()))
+    at = datetime.fromtimestamp((now - 1000) / 1000, timezone.utc).isoformat()
+    grant['owner']['approvedAt'] = at
+    def pin(path, value):
+        save(path, compact(value))
+        return dict(path=str(path), digest=sha(path.read_bytes()))
+
+    def physical(path):
+        st = path.stat()
+        return dict(path=str(path), device=str(st.st_dev), inode=str(st.st_ino))
+
+    allocation = directory / 'allocation'
+    allocation.mkdir(mode=0o700)
+    locations = {}
+    for key, suffix in [('databaseDirectory','d1'), ('passDirectory','pass'),
+                        ('producerDirectory','producer'), ('dispatchDirectory','dispatch')]:
+        folder = allocation / suffix
+        folder.mkdir(mode=0o700)
+        locations[key] = folder
+    db = locations['databaseDirectory'] / 'd1/miniflare-D1DatabaseObject/72a1933207364f3aa7e313641673a6c2f57558a16dd8da7e5ea525540a6f5807.sqlite'
+    db.parent.mkdir(parents=True, mode=0o700)
+    with sqlite3.connect(db) as connection:
+        connection.execute('create table external_run (id integer primary key, binding text)')
+        connection.execute("insert into external_run values (1, 'synthetic isolated allocation')")
+    db.chmod(0o600)
+    save(locations['dispatchDirectory'] / 'lock', 'synthetic lock')
+    manifest = pin(directory / 'trial-allocation.private.json',
+                   dict(databaseId='fixture-d1', **{key: str(folder) for key, folder in locations.items()}))
+    refs = {name: 'fixture-' + name for name in
+            ['scannerExclusion', 'stagingIsolation', 'teamsBinding', 'sharePointGrant', 'authorization']}
+    targets = dict(site='s', drive='d', root='root', jobId=jobs[0]['setup']['job'],
+                   verification=dict(database='1'*64, uploads='2'*64, **refs),
+                   teams=dict(teamId='t', channelId='c', webhookSha256='5'*64),
+                   entra=dict(tenantId='t'), staging=dict(origin=site['origin'], endpoint=site['endpoint'], category=646))
+    evidence = {name: pin(directory / (name + '.json'),
+                          dict(reference=ref, kind=name, result='PASS', jobKey=keys[0], databaseId='fixture-d1',
+                               destinationsDigest=subject['destinationsDigest'], verifiedBy=grant['operator'],
+                               verifiedAt=at)) for name, ref in refs.items()}
+    recipient = pin(directory / 'recipient.json',
+                    dict(kind='workflow-recipient-observation-v1', verifiedBy=grant['operator'],
+                         verifiedAt=at, tenant='t', team='t', channel='c', workflowReference='fixture',
+                         workflowId='fixture-workflow', webhookSha256='5'*64,
+                         observedAction='post-to-approved-team-channel'))
+    recipient['workflowId'] = 'fixture-workflow'
+    wrangler = Path(ROOT)/'node_modules/wrangler/wrangler-dist/cli.js'
+    grant['admission'] = dict(
+        allocation=dict(manifest=manifest, directories={k: physical(v) for k, v in locations.items()}, database=physical(db)),
+        targets=dict(original=pin(allocation/'targets.json', targets), config=pin(directory/'configured.json', targets),
+                     references=evidence), recipient=recipient,
+        tools=dict(nodeDigest=NODE_DIGEST, wranglerDigest=sha(wrangler.read_bytes())))
+    review_pin = dict(root=str(allocation), manifestDigest=manifest['digest'],
+                      directories={k: dict(name=v.name, identity={key: value for key, value in physical(v).items()
+                                                                 if key != 'path'}) for k,v in locations.items()},
+                      database={key: value for key, value in physical(db).items() if key != 'path'})
+    launcher, count = re.subn(r'const reviewedAllocation = \{.*?\n\};',
+                              'const reviewedAllocation = ' + compact(review_pin).decode() + ';',
+                              launcher, count=1, flags=re.S)
+    assert count == 1
+    launcher = re.sub(r'const configTargetsPath = .*?;', 'const configTargetsPath = ' +
+                      json.dumps(str(directory/'configured.json')) + ';', launcher, count=1)
+    for name in FILES:
+        save(directory / name, launcher if name == NAME else (BUNDLE / name).read_bytes())
+    private_digest = sha(compact(source_collection(directory)))
+    subject['privateSourceDigest'] = private_digest
     grant_path = directory / 'grant.json'
     save(grant_path, compact(grant))
     args = ['/bin/sh', str(BUNDLE / 'verified-recovery-invocation.sh'), NODE,
@@ -132,10 +198,10 @@ export async function openSupervisedBinding({{assertCurrent, credentials}}) {{
     return args, grant, marker, imported
 
 
-def terminal(args, input_line=None, on_prompt=None):
+def terminal(args, input_line=None, on_prompt=None, node_digest=NODE_DIGEST):
     pid, fd = pty.fork()
     if pid == 0:
-        os.execv(args[0], args)
+        os.execv(args[0], args + [node_digest])
     out = b''
     sent = False
     deadline = time.monotonic() + 20
@@ -207,35 +273,104 @@ def test(case, tls_url, cert_path, wrong_cert):
         args, grant, marker, imported = fixture(directory, tls_url, cert_path)
         receipt = directory / ('confirmation-' + '2' * 64 + '.json')
         code = 'RECOVERY_PRIVATE_SOURCE_DRIFT'
-        if case in ['git environment', 'git failure']:
-            parent_env = os.environ.copy()
-            real_git = shutil.which('git')
-            tools = directory / 'tools'
-            tools.mkdir()
-            git = tools / 'git'
-            log = directory / 'git-env'
-            save(git, rf"""#!{NODE}
-const fs = require('node:fs');
-const {{spawnSync}} = require('node:child_process');
-fs.appendFileSync({json.dumps(str(log))}, JSON.stringify(process.env) + '\n');
-if ({str(case == 'git failure').lower()}) process.exit(1);
-process.exit(spawnSync({json.dumps(real_git)}, process.argv.slice(2), {{stdio:'inherit'}}).status ?? 1);
-""")
-            git.chmod(0o700)
+        if case == 'hostile PATH':
+            old = os.environ['PATH']
+            shims = directory / 'tools'
+            shims.mkdir()
+            ran = directory / 'untrusted-executable'
+            for name in ['stat', 'id', 'dirname', 'realpath', 'sha256sum', 'git', 'ss', 'node', 'wrangler', 'Wrangler']:
+                shim = shims / name
+                shim.write_text(f'#!/bin/sh\nprintf "%s" {name} >> "{ran}"\nexit 77\n')
+                shim.chmod(0o700)
+            os.environ['PATH'] = str(shims) + ':' + old
             try:
-                path = str(tools) + ':' + parent_env['PATH']
-                os.environ.update(PATH=path, MS_CLIENT_SECRET='synthetic-ambient-ms',
-                    TEAMS_WEBHOOK_URL='synthetic-ambient-webhook', ARTICLE_WATCHER_STAGING_WP_AUTH='synthetic-ambient-wp')
-                if case == 'git environment':
-                    save(directory / 'grant.json', b'{}')
-                rc, output = terminal(args)
-                assert rc != 0 and ('RECOVERY_GRANT_DIGEST' if case == 'git environment' else 'RECOVERY_GUARD_OR_PROVIDER_HOLD') in output
-                expected = {'PATH': path, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_OPTIONAL_LOCKS': '0'}
-                assert all(json.loads(line) == expected for line in log.read_text().splitlines())
-                assert not marker.exists() and not imported.exists() and not receipt.exists()
+                confirmation = f"CONFIRM {grant['subject']['key']} {REF} {args[-3]}\n".encode()
+                rc, output = terminal(args, confirmation)
+                assert rc != 0 and 'FIXTURE_SYNTHETIC_BOUNDARY' in output, output
+                assert not ran.exists()
             finally:
-                os.environ.clear()
-                os.environ.update(parent_env)
+                os.environ['PATH'] = old
+            return
+        if case == 'Node digest':
+            rc, output = terminal(args, node_digest='0'*64)
+            assert rc != 0 and 'RECOVERY_NODE_DIGEST' in output
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
+            return
+        if case == 'Wrangler digest':
+            grant['admission']['tools']['wranglerDigest'] = '0'*64
+            save(directory/'grant.json', compact(grant))
+            args[-3] = sha((directory/'grant.json').read_bytes())
+            rc, output = terminal(args)
+            assert rc != 0 and 'RECOVERY_TOOLCHAIN_DRIFT' in output, output
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
+            return
+        if case == 'physical clone':
+            original = directory / 'allocation'
+            clone = directory / 'clone'
+            shutil.copytree(original, clone)
+            db = Path(grant['admission']['allocation']['database']['path'])
+            lock = original / 'dispatch/lock'
+            had_db, had_lock = db.read_bytes(), lock.read_bytes()
+            pin = grant['admission']['allocation']
+            manifest = Path(pin['manifest']['path'])
+            value = json.loads(manifest.read_bytes())
+            for key, identity in pin['directories'].items():
+                value[key] = identity['path'] = identity['path'].replace(str(original), str(clone))
+                st = Path(identity['path']).stat()
+                identity.update(device=str(st.st_dev), inode=str(st.st_ino))
+            pin['database']['path'] = str(db).replace(str(original), str(clone))
+            save(manifest, compact(value))
+            pin['manifest']['digest'] = sha(manifest.read_bytes())
+            save(directory/'grant.json', compact(grant))
+            args[-3] = sha((directory/'grant.json').read_bytes())
+            rc, output = terminal(args)
+            assert rc != 0 and 'RECOVERY_ALLOCATION_MANIFEST' in output, output
+            assert db.read_bytes() == had_db and lock.read_bytes() == had_lock
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
+            return
+        if case == 'physical clone in place':
+            original = directory / 'allocation'
+            preserved = directory / 'preserved'
+            original.rename(preserved)
+            shutil.copytree(preserved, original)
+            relative_db = Path(grant['admission']['allocation']['database']['path']).relative_to(original)
+            rc, output = terminal(args)
+            assert rc != 0 and 'RECOVERY_ALLOCATION_DIRECTORY' in output, output
+            assert (original / relative_db).read_bytes() == (preserved / relative_db).read_bytes()
+            assert (original / 'dispatch/lock').read_bytes() == (preserved / 'dispatch/lock').read_bytes()
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
+            return
+        if case in ['missing targets', 'changed target reference', 'changed recipient', 'stale recipient',
+                    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient']:
+            code = 'RECOVERY_RECIPIENT_EVIDENCE'
+            recipient = directory / 'recipient.json'
+            if case == 'missing targets':
+                (directory / 'allocation/targets.json').unlink()
+                code = 'RECOVERY_ORIGINAL_TARGETS_REQUIRED'
+            elif case == 'changed target reference':
+                evidence = directory / 'scannerExclusion.json'
+                value = json.loads(evidence.read_bytes())
+                value['reference'] = 'wrong'
+                save(evidence, compact(value))
+                grant['admission']['targets']['references']['scannerExclusion']['digest'] = sha(evidence.read_bytes())
+                code = 'RECOVERY_TARGET_REFERENCES'
+            elif case == 'missing recipient':
+                recipient.unlink()
+            else:
+                value = json.loads(recipient.read_bytes())
+                patch = {'stale recipient': {'verifiedAt': '2026-01-01T00:00:00Z'},
+                         'wrong team': {'team':'wrong'}, 'wrong channel':{'channel':'wrong'},
+                         'changed workflow':{'workflowId':'changed-workflow'},
+                         'changed recipient':{'observedAction':'changed'}}[case]
+                value.update(patch)
+                save(recipient, compact(value))
+                if case != 'changed recipient':
+                    grant['admission']['recipient']['digest'] = sha(recipient.read_bytes())
+            save(directory/'grant.json', compact(grant))
+            args[-3] = sha((directory/'grant.json').read_bytes())
+            rc, output = terminal(args)
+            assert rc != 0 and code in output, output
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
             return
         if case in FILES[1:] + ['supervised-binding.mjs']:
             module = directory / case
@@ -314,7 +449,7 @@ process.exit(spawnSync({json.dumps(real_git)}, process.argv.slice(2), {{stdio:'i
             save(directory / 'grant.json', compact(grant))
             args[-3] = sha((directory / 'grant.json').read_bytes())
         elif case == 'non-TTY':
-            result = subprocess.run(args, input=b'', capture_output=True, timeout=20)
+            result = subprocess.run(args + [NODE_DIGEST], input=b'', capture_output=True, timeout=20)
             assert result.returncode == 1 and b'RECOVERY_TTY_REQUIRED' in result.stdout
             assert not marker.exists() and not imported.exists() and not receipt.exists()
             return
@@ -372,7 +507,9 @@ cases = FILES[1:] + ['supervised-binding.mjs', 'launcher hash', 'permissions', '
     'WITHDRAWN', 'owner pin', 'old approval', 'operator', 'grant digest', 'original approval', 'HEAD', 'tree',
     'argument', 'relative argument', 'non-TTY', 'wrong answer', 'EOF', 'cancel', 'STOP at prompt', 'withdraw at prompt', 'good',
     'technical release', 'wrong trusted CA', 'missing CA', 'substituted CA', 'substituted environment',
-    'missing loader', 'tampered loader', 'ignored source', 'git environment', 'git failure']
+    'missing loader', 'tampered loader', 'ignored source', 'hostile PATH', 'Node digest', 'Wrangler digest', 'physical clone', 'physical clone in place',
+    'missing targets', 'changed target reference', 'changed recipient', 'stale recipient',
+    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient']
 os.environ['ARTICLE_WATCHER_TEAMS_READ_TOKEN'] = 'synthetic-delegation'
 with tempfile.TemporaryDirectory(prefix='offline-recovery-tls-') as path:
     cert, key = certificate(Path(path), 'approved')

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { recipientGuard } from './recovery-evidence.mjs';
 import { continueHeldDispatch } from './continuation.mjs';
 import { classifyPromotion, privateBytes, readRecoveryGrant, requireRecovery as requireMatch, sha } from './recovery-grant.mjs';
 
@@ -35,7 +36,8 @@ export function assertRecoveryAttempt(grant, original, bytes, attempt, selected,
     (!selected || selected === subject.key) && (!effect || subject.effects.includes(effect)), 'RECOVERY_ATTEMPT_SCOPE');
 }
 
-export async function composeRecovery(mod, host, record, approval, git, grant, assertDecision) {
+export async function composeRecovery(mod, host, record, approval, git, grant, assertDecision, verifyRecipient) {
+  requireMatch(typeof verifyRecipient === 'function', 'RECOVERY_RECIPIENT_REQUIRED');
   const { owner, policy, operator, jobs, teams } = record;
   const subject = grant.subject;
   const db = host.db;
@@ -168,7 +170,9 @@ export async function composeRecovery(mod, host, record, approval, git, grant, a
         }
         return response;
       },
-    } : transport;
+    } : { ...transport, request: (url, init) =>
+      init.method === 'POST' && url !== selected.setup.destination.wpEndpoint ?
+        recipientGuard(verifyRecipient, transport.request.bind(transport))(url, init) : transport.request(url, init) };
     return mod.createDispatchWordPressTeams(originalEntry(selected),
       { ...inputs, webhookSha256: teams.webhookSha256 }, bounded, guard, policy.site, guard);
   }

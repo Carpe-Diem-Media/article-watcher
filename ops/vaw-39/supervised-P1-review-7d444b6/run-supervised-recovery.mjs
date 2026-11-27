@@ -61,6 +61,7 @@ async function confirmHuman(grant, pin, privateSourceDigest, verify) {
       `Operator: ${grant.operator} (${username}, UID ${uid})\n` +
       `Draft ${grant.subject.postId}, attachment ${grant.subject.attachmentId}, effects: ${grant.subject.effects.join(', ')}\n` +
       `Window: ${new Date(grant.startsAt).toISOString()} to ${new Date(grant.expiresAt).toISOString()}\n` +
+      `Review the actual Teams workflow destination and evidence SHA-256 ${grant.admission.recipient.digest}.\n` +
       'Then type this exact line:\n' + prompt + '\n> ', resolve);
   }).finally(() => terminal.close());
   assert(answer === prompt, 'RECOVERY_CONFIRMATION_DENIED');
@@ -69,7 +70,7 @@ async function confirmHuman(grant, pin, privateSourceDigest, verify) {
   const receiptPath = resolve(directory, `confirmation-${grant.subject.lockDigest}.json`);
   const receipt = JSON.stringify({ kind: 'supervised-recovery-confirmation-v1', operator: grant.operator,
     uid, username, confirmedAt: new Date().toISOString(), stdinTTY: true, stdoutTTY: true,
-    ownerDecision: grant.owner.reference, grantDigest: pin.digest, privateSourceDigest, startup: grant.startup,
+    ownerDecision: grant.owner.reference, grantDigest: pin.digest, privateSourceDigest, startup: grant.startup, admission: grant.admission,
     ...Object.fromEntries(['key', 'postId', 'attachmentId', 'lockDigest', 'claimDigest', 'priorAttemptId', 'effects']
       .map(key => [key, grant.subject[key]])), startsAt: grant.startsAt, expiresAt: grant.expiresAt });
   const file = await open(receiptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -102,17 +103,28 @@ const accepted = {
   initialPassDigest: '19354fb45111f1388558ad71db7465a98e443627672e9e192ff0af5de2a8b501',
   finalPassDigest: 'b97abbf09f03d0d70c9a7d3c4f3ec4d21e285b7934a19f781c846c1aa4858528',
 };
+// Independently reconciled host allocation. A replacement grant cannot retarget it.
+const reviewedAllocation = {
+  root: resolve(userInfo().homedir, '.local/state/article-watcher/vaw-39-replacement.fCsSQr'),
+  manifestDigest: '55e8e18dfc8f47ee08a9c0f873f9f397db5d604e91887925d35cd6f2ffae379a',
+  directories: Object.fromEntries([
+    ['databaseDirectory', 'd1', '105828195'], ['passDirectory', 'pass', '105828196'],
+    ['producerDirectory', 'producer', '105828197'], ['dispatchDirectory', 'dispatch', '105828198'],
+  ].map(([key, name, inode]) => [key, { name, identity: { device: '66306', inode } }])),
+  database: { device: '66306', inode: '105828212' },
+};
+const configTargetsPath = resolve(userInfo().homedir, '.config/article-watcher/targets.json');
 const acceptedOriginalBinding = '0e2207f283c272890bbfb75bed2d66ab59789e262abaa63ba96a5bb80b262aaa';
 const approvalLoaderDigest = '5bfef8d2eb1666948157e0d8f8096274108bce5520bc320e4328e60e0876c887';
 const bindingFiles = {
-  'supervised-binding.mjs': '6fd6d9841bcc02107bef69353c1a6b7d335c09a1e6cfe4ac15a7e1f508805952',
+  'supervised-binding.mjs': 'c626b5b3216189b2877b7a2ebe136c66c4bd7cd07c66c05d9d480a5901fd7e3c',
   'routed-providers.mjs': '1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333',
   'supervised-targets.mjs': '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
-  'supervised-staging-observer.mjs': '5f153d307686b2095acf3f130410c3c8b4a3bc04128aed14d20f0da5a0067cd3',
-  'recovery-process.mjs': 'f2741e35e575d5286da1c09e1af4d90d9c2bd0e05fd7cc86d228f4f0578a2d02',
+  'supervised-staging-observer.mjs': 'cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd',
+  'recovery-process.mjs': '497be15c3f7e8fe0f772817dcf853ddee85a6b7435d9f95b310d888db8203f38',
   'replacement-provisioning.json': '727aed0e783581e35de71c05df1f3418244f3aa31148adf0c54e072bec813a48',
 };
-const privateNames = ['run-supervised-recovery.mjs', 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs'];
+const privateNames = ['run-supervised-recovery.mjs', 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs'];
 
 const delegatedTokenKey = 'ARTICLE_WATCHER_TEAMS_READ_TOKEN';
 let inheritedToken = process.env[delegatedTokenKey];
@@ -123,14 +135,24 @@ for (const key of ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID']) {
   delete process.env[key];
 }
 
+const ambientStartup = new Set(['HOME', 'XDG_CONFIG_HOME', 'NODE_EXTRA_CA_CERTS']);
+for (const name of Object.keys(process.env)) if (!ambientStartup.has(name)) delete process.env[name];
+
 async function main(args, inherited) {
-  const [root, originalPath, bindingPath, grantPath, grantDigest, privateSourceDigest, ownerReference, envPath] = args;
-  assert(args.length === 8 && [root, originalPath, bindingPath, grantPath, envPath].every(isAbsolute) &&
+  const [root, originalPath, bindingPath, grantPath, grantDigest, privateSourceDigest, ownerReference, envPath, nodeDigest] = args;
+  assert(args.length === 9 && [root, originalPath, bindingPath, grantPath, envPath].every(isAbsolute) &&
     /^[0-9a-f]{64}$/.test(privateSourceDigest) && bindingPath === resolve(dirname(bindingPath), 'supervised-binding.mjs'),
     'RECOVERY_USAGE');
   assert(process.versions.node.split('.')[0] === '24', 'RECOVERY_NODE_VERSION');
   assert(isatty(process.stdin.fd) && isatty(process.stdout.fd), 'RECOVERY_TTY_REQUIRED');
-  const git = (...words) => execFileSync('git', ['-C', root, ...words], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin',
+  assert(realpathSync(process.execPath) === process.execPath &&
+    sha(readFileSync(process.execPath)) === nodeDigest, 'RECOVERY_NODE_DIGEST');
+  for (const tool of ['/usr/bin/git', '/usr/bin/ss']) {
+    const st = lstatSync(tool);
+    assert(realpathSync(tool) === tool && st.isFile() && st.uid === 0 && !(st.mode & 0o022),
+      'RECOVERY_SYSTEM_TOOL');
+  }
+  const git = (...words) => execFileSync('/usr/bin/git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', root, ...words], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0' } });
   const source = pathToFileURL(resolve(root, 'src') + '/');
   const directory = dirname(fileURLToPath(import.meta.url));
@@ -177,6 +199,7 @@ async function main(args, inherited) {
   assert(ts.version === pinnedTS.version, 'RECOVERY_TYPESCRIPT_VERSION');
   const { readRecoveryGrant } = await import('./recovery-grant.mjs');
   const { composeRecovery, runRecovery } = await import('./recovery-caller.mjs');
+  const { verifyPhysicalAllocation, verifyOriginalTargets, verifyRecipient } = await import('./recovery-evidence.mjs');
   const { startupEnvironment, withCredentials } = await import('./recovery-process.mjs');
   registerHooks({
     resolve(specifier, context, next) {
@@ -242,11 +265,28 @@ async function main(args, inherited) {
     assert(pem?.length, 'RECOVERY_CA_INVALID');
     return { env, fingerprints: pem.map(cert => new X509Certificate(cert).fingerprint256).sort().join(',') };
   };
+  const wrangler = resolve(root, 'node_modules/wrangler/wrangler-dist/cli.js');
+  const manifestPath = resolve(dirname(bindingPath), 'trial-allocation.private.json');
+  let allocation;
+  const verifyTools = async grant => {
+    const config = resolve(root, 'wrangler.jsonc');
+    const configInfo = lstatSync(config);
+    assert(realpathSync(config) === config && configInfo.isFile() && configInfo.nlink === 1 &&
+      sha(readFileSync(config)) === sha(git('show', 'HEAD:wrangler.jsonc')), 'RECOVERY_WRANGLER_CONFIG_DRIFT');
+    const cliInfo = lstatSync(wrangler);
+    assert(cliInfo.isFile() && cliInfo.nlink === 1 && !(cliInfo.mode & 0o022) && realpathSync(wrangler) === wrangler &&
+      grant.admission.tools.nodeDigest === nodeDigest && sha(readFileSync(process.execPath)) === nodeDigest &&
+      sha(readFileSync(wrangler)) === grant.admission.tools.wranglerDigest, 'RECOVERY_TOOLCHAIN_DRIFT');
+  };
   const verify = async () => {
     await verifySources();
     await readSupervisedApproval(approval);
     const grant = await readRecoveryGrant(pin, expected, Date.now);
     await startup(grant);
+    allocation = await verifyPhysicalAllocation(grant.admission.allocation, manifestPath, record.databaseId, reviewedAllocation);
+    await verifyOriginalTargets(grant.admission.targets, allocation, record, grant, configTargetsPath);
+    await verifyRecipient(grant.admission.recipient, record, grant, Date.now());
+    await verifyTools(grant);
     return grant;
   };
   const grant = await verify();
@@ -296,11 +336,12 @@ async function main(args, inherited) {
         core: mod, now: Date.now, expected,
         async assertBaseline() { await verify(); await assertReceipt(); },
         async compose(grant, assertDecision) {
-          const host = await openSupervisedBinding({ approval, record, assertCurrent: assertDecision, credentials,
+          const host = await openSupervisedBinding({ approval, record, assertCurrent: assertDecision, credentials, verifiedAllocation: allocation,
+            tools: { applicationRoot: root, node: process.execPath, wrangler, verify: () => verifyTools(grant) },
             toolEnvironment: { ...process.env, ...inherited.wranglerAuth } });
           try {
             assert(host.databaseId === accepted.databaseId, 'RECOVERY_ALLOCATION_DRIFT');
-            return await composeRecovery(mod, host, record, approval, git, grant, assertDecision);
+            return await composeRecovery(mod, host, record, approval, git, grant, assertDecision, () => verifyRecipient(grant.admission.recipient, record, grant, Date.now()));
           } catch (error) { await host.close(); throw error; }
         },
       }));

@@ -53,7 +53,7 @@
             inventory: finalEntries.map((x: any) => x.inventory) })),
           postId: 101, attachmentId: 201, observed, effects: ['promotion', 'teams', 'archive'],
         };
-        const grant = { kind: 'supervised-recovery-v1', startup: {envDigest:'e'.repeat(64),caDigest:'c'.repeat(64),caPath:'/offline/cert.pem'}, operator: record.operator, osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true,
+        const grant = { kind: 'supervised-recovery-v1', admission: { allocation: {}, targets: {}, recipient: {}, tools: {nodeDigest:'a'.repeat(64),wranglerDigest:'b'.repeat(64)} }, startup: {envDigest:'e'.repeat(64),caDigest:'c'.repeat(64),caPath:'/offline/cert.pem'}, operator: record.operator, osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true,
           owner: { actor: record.owner.actor, approvedAt: new Date(clock - 1).toISOString(),
             reference: 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' },
           attemptId: 'synthetic-continuation', startsAt: clock, expiresAt: clock + 1_200_000, subject };
@@ -68,7 +68,7 @@
             ownerReference: grant.owner.reference, subject },
           assertBaseline: async () => { await readSupervisedApproval(approval); },
           compose: (loaded: typeof grant, verify: () => Promise<void>) =>
-            composeRecovery(mod, { ...changeHost(host), close: async () => {} }, record, approval, () => yaml, loaded, verify),
+            composeRecovery(mod, { ...changeHost(host), close: async () => {} }, record, approval, () => yaml, loaded, verify, async () => {}),
         });
 
         await writeFile(grantPath, grantBytes + ' ');

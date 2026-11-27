@@ -17,10 +17,10 @@ First verify the wrapper against the reviewed commit using an independent truste
 sh <trusted-verified-recovery-invocation.sh> <absolute-node24> <reviewed-launcher-sha256> \
   <existing-staging.env> <private-dir>/run-supervised-recovery.mjs <certified-checkout> \
   <original-approval.json> <installed-supervised-binding.mjs> <separately-approved-recovery-grant.json> \
-  <approved-grant-sha256> <approved-private-source-sha256> <exact-separately-verified-Plane-comment-URL>
+  <approved-grant-sha256> <approved-private-source-sha256> <exact-separately-verified-Plane-comment-URL> <approved-node24-sha256>
 ```
 
-All file paths are absolute. The trusted wrapper checks launcher ownership, permissions, path and exact SHA-256 before starting Node. The launcher does not verify itself before its first instruction. The built-ins-only bootstrap checks source and binding paths, private modes, STOP and WITHDRAWN before importing private code. The private source digest is a trusted invocation input. It is SHA-256 of the compact JSON array of pairs `[filename, sha256]` in launcher order, in the launcher order, including the SHA-256 of the certified tracked approval loader as its final entry. The executable member hashes are calculated at runtime. The reviewed recovery binding file hashes and provisioning manifest are separately hardcoded. The recovery copy of the private binding and observer has new fingerprints. The original approved binding digest stays pinned separately and its approval is never rewritten. Node major 24 is enforced. The installed and loaded TypeScript versions must match the integrity-bearing TypeScript package entry in the certified package lock. Install dependencies using the trusted lockfile before an authorized run.
+All file paths are absolute. The trusted wrapper checks launcher ownership, permissions, path and exact SHA-256 before starting Node. The launcher does not verify itself before its first instruction. The built-ins-only bootstrap checks source and binding paths, private modes, STOP and WITHDRAWN before importing private code. The private source digest is a trusted invocation input. It is SHA-256 of the compact JSON array of pairs `[filename, sha256]` in launcher order, including the SHA-256 of the certified tracked approval loader as its final entry. The executable member hashes are calculated at runtime. The reviewed recovery binding file hashes and provisioning manifest are separately hardcoded. The recovery copy of the private binding and observer has new fingerprints. The original approved binding digest stays pinned separately and its approval is never rewritten. Node major 24 is enforced. The installed and loaded TypeScript versions must match the integrity-bearing TypeScript package entry in the certified package lock. Install dependencies using the trusted lockfile before an authorized run.
 
 The launcher validates the existing approval and exact grant independently of the terminal answer. The human must verify the exact Plane author, content, scope, approval time and OS-to-human operator mapping, then type the full confirmation line on TTY stdin and stdout. The grant's OS UID and username must match the current real user and effective UID. The launcher creates a 0600 write-once confirmation receipt in the grant's 0700 directory before importing the binding or opening D1. It rechecks the receipt digest and authorization at subsequent guarded boundaries. The parent verifies the environment and CA file digests against the grant and starts the Node 24 worker after confirmation. The worker receives the receipt digest and scoped credentials through private IPC, rebinds the parent invocation and current receipt, and verifies the CA fingerprints in Node's actual extra trust store. No startup preload options or provider credentials are put in the worker environment. The worker parses approved dotenv bytes into a scoped credentials object and clears that object in a finally path. The operator must unset the delegated token in the supplying shell after use.
 
@@ -28,7 +28,7 @@ The receipt records the human operator, real UID and username, UTC confirmation 
 
 ## Proposed grant scope, NOT AUTHORIZED
 
-The exact schema is in `recovery-grant.mjs`. The outer fields are `kind`, `owner` (actor, reference, approvedAt), `operator`, `osOperator` (UID and username), `subject`, `attemptId`, `startsAt`, `expiresAt`, `writerSettled` and `startup` (protected dotenv SHA-256, absolute private CA path and CA SHA-256). Store compact UTF-8 JSON with an optional final LF. A separate authenticated owner decision must name the actual operator and attest settlement of the exact stopped writer. No grant bytes, real decision reference, attempt ID or time window have been issued.
+The exact schema is in `recovery-grant.mjs`. The outer fields are `kind`, `owner` (actor, reference, approvedAt), `operator`, `osOperator` (UID and username), `subject`, `attemptId`, `startsAt`, `expiresAt`, `writerSettled` `startup` (protected dotenv SHA-256, absolute private CA path and CA SHA-256), and `admission` (allocation, targets, workflow recipient and executable evidence). Store compact UTF-8 JSON with an optional final LF. A separate authenticated owner decision must name the actual operator and attest settlement of the exact stopped writer. No grant bytes, real decision reference, attempt ID or time window have been issued.
 
 The subject binds the application SHA and tree, private source digest, original approval, allocation, stopped PID and process-identity digest, dispatch claim and prior attempt, exact lock, both snapshots, manifest, both journals, policy, route, both PASS records, destinations and provider evidence. It also binds the exact draft 116552, attachment 116553, category 646 only, verified content/media, current CTA/card classifications, READY location and remaining effects. The prior scope is documented in CONTINUATION-REVIEW.md and pinned in the launcher. The original dispatch claim digest is `7701a164f9a02aad2919bf78386c539bf1266637ab6440d3bbfe93e261c50094`. Destinations digest is `bd7084e38264f9cc6a11662bd8ebe1bc580d449c0a18e8dbfe3dc3f8a8aa8230`. The provider digest derived offline from the prior readback is `903cc5513224241a6f7c896e88f8966c25d0fb9156fa0df3c710a379360d8538`. Refresh scope before authorizing any operation. The prototype evidence recorded promotion, Teams and archive as missing. Only these verified missing effects should be considered for the proposed grant. No draft/media writes, Vakansie writes or publication are covered.
 
@@ -51,26 +51,51 @@ Run the certified regression suites in the unchanged certified checkout.
 npm run test:offline -- test/dispatch-recovery.node.spec.ts test/pinned-route-recovery.node.spec.ts test/dispatch-session.node.spec.ts test/dispatch-wordpress-teams.node.spec.ts test/routed-staging.node.spec.ts
 ```
 
-## Grant lifecycle
+## Pass 4 admission evidence
 
-- **Issued.** An independent owner records the exact recovery scope and operator mapping in Plane. The trusted operator pins the protected grant bytes and exact decision reference. Issuance alone produces no operational effect.
-- **Active.** Inside the fixed window, with current source, scope and no STOP/WITHDRAWN, the matched human confirms in a terminal and creates the receipt. The receipt consumes the invocation opportunity for that stopped-lock digest. Certified ownership and current observations still gate every write.
-- **Withdrawn.** STOP, WITHDRAWN, changed grant bytes or removed authority deny further operations. Withdrawal is terminal for the grant. Keep receipts and any held ownership.
-- **Expired.** At expiry all further mutations are denied. Expiry is terminal, not evidence of writer exit or provider settlement.
-- **Consumed.** The write-once receipt prevents a second start for the original stopped-lock digest. Once the dispatcher records terminal D1 evidence, the claim and terminal state also prevent a repeated write attempt. Interrupted consumption remains held. A later recovery requires a new reconciliation and separate approval of the exact current stopped state.
+- The externally trusted wrapper uses fixed system utility paths and pins the absolute Node executable by SHA-256. The worker uses the same executable. Git and ss are fixed root-owned regular files. Wrangler uses the verified CLI file under the certified checkout and the pinned Node executable, with a restricted environment and no shell wrapper.
+- The grant pins the protected allocation manifest file and the path, device and inode of the four evidence directories and physical SQLite file. The launcher also independently pins the reviewed manifest digest and host identities. It checks the Miniflare parent hierarchy and any SQLite sidecars before opening the binding. The grant and the receipt include these pins. A new clone cannot substitute for the existing physical allocation even with identical bytes.
+- The launcher requires the original job-specific targets next to the allocation, compares the configuration copy's destination fields, and checks five individually pinned PASS observations against the original reference values and approved recovery scope. The local pair allocation has no job-specific `targets.json`. The configuration copy contains only `database` and `uploads` in its verification object. No pair exemption or complete scoped evidence set was established. The caller therefore remains blocked for this allocation.
+- The named operator must inspect the actual Power Automate action and record the exact workflow identity, tenant, team and channel in a protected recipient observation. It binds the approved credential reference and webhook digest, includes the operator and UTC observation time, and must be within 20 minutes when checked and at or before the owner approval timestamp. The separate approved grant pins its digest and workflow identity. The launcher rechecks it before admission and directly before the Teams POST. The historical recipient boolean is insufficient. A fresh authorized observation was outside this offline pass.
+
+## Grant and execution lifecycle
+
+The grant and the execution attempt have separate lifecycles.
+
+- **ISSUED → ACTIVE.** A separate owner decision is recorded in a protected grant. Source, scope, operator, and evidence checks pass inside the fixed 20-minute window. The active grant awaits human TTY confirmation and receipt creation.
+- **ACTIVE → CONSUMED.** The matching operator confirms the exact scope in a real terminal and the write-once private receipt is committed. The receipt binds the allocation and workflow evidence as well as the claim and operator. CONSUMED is terminal even if the worker never starts.
+- **ISSUED or ACTIVE → WITHDRAWN.** A withdrawal, invalidated authority, or STOP blocks consumption and preserves the grant and acquired evidence.
+- **ISSUED or ACTIVE → EXPIRED.** The fixed deadline ends the opportunity to confirm. No renewal is automatic. WITHDRAWN and EXPIRED are terminal for an unconsumed grant.
+
+After consumption, the execution attempt follows the existing evidence:
+
+1. **Confirmed.** The private receipt exists. The worker must revalidate it, the exact operator, grant, startup trust, source, allocation and evidence.
+2. **Preflight.** Fresh scoped read-only checks establish the current providers, staging boundary and prepared package. The previous lock is retained.
+3. **Stopped-owner reconciliation.** Compare the exact writer, lock, snapshots and durable effect records. Require at least 15 minutes remaining before release. The reserve is a conservative guard and carries no completion guarantee.
+4. **Ownership release.** The certified helper may release only the reconciled stopped owner. Preserve the recovery mutex or other held evidence if interrupted.
+5. **New ownership acquisition.** Certified ownership and checkpoint comparisons bind the new attempt. A competing owner or changed state blocks admission.
+6. **Guarded effects.** Adopt verified draft and media. Execute only the separately authorized missing effects, under live scope, checkpoint, recipient, STOP and deadline checks.
+7. **Awaiting editorial review.** Certified terminal D1 and provider evidence establish completion. Publication requires separate human action.
+8. **Held/blocked.** STOP, expiry, lost authority, uncertain effects or state conflicts after receipt halt the attempt. Preserve the receipt, applicable lock or mutex, and checkpoints. Fresh reconciliation and separate authority are required for further writes. The consumed grant stays consumed.
+
+The existing grant, receipt, lock, mutex and D1 evidence record these boundaries. No new lifecycle table is required.
 
 ## Executing source SHA-256
 
-- `run-supervised-recovery.mjs` `ec0eb378ba11d8c9e457fad148981a3a9e6a27d9659e8556d911097e7aa3b940`
-- `recovery-caller.mjs` `3d838bdb834cf7331f485bec5f2250a21bf1b254398ce3eb1a3139ab08773ee8`
-- `recovery-grant.mjs` `4624ea2a16eb23f9c6380ea77c2269f9603a4b9491cc6aa255a0324a7db4be25`
+- `run-supervised-recovery.mjs` `bab1f9b1899e2a5155a1b34289aa0179b6b9d4f84fd4943849a29cec7f5abccb`
+- `recovery-caller.mjs` `11e2c063ae9a18b575d376742033467f0a34c8d4512501637dd75c9ca30f45e6`
+- `recovery-grant.mjs` `d21b08f1c4d7f4e83899a125cb91f0919c195b42f1231d0afb33a02ff8700139`
 - `continuation.mjs` `006b9b0ac8e0dfc8d355fcc5a89d1e27aeb57797e24e7693cc9ef66e2b7526b2`
-- `recovery-process.mjs` `f2741e35e575d5286da1c09e1af4d90d9c2bd0e05fd7cc86d228f4f0578a2d02`
+- `recovery-process.mjs` `497be15c3f7e8fe0f772817dcf853ddee85a6b7435d9f95b310d888db8203f38`
+- `recovery-evidence.mjs` `ae3ecd58efdf742fc5e543a2b3326a41c0416ea096d75bdd8da6e72d107dc261`
 - `src/supervised-approval.ts` `5bfef8d2eb1666948157e0d8f8096274108bce5520bc320e4328e60e0876c887`
-- Source collection `3ab1cf713aef087bc0232eed3210d5084e1072ca511e39ee997a41e396981e7d`
-- `verified-recovery-invocation.sh` `db30addea420f98b198531ad9b2d494d45638f3235b5ed56b6807759b63d0809`
-- `supervised-binding.mjs` `6fd6d9841bcc02107bef69353c1a6b7d335c09a1e6cfe4ac15a7e1f508805952`
-- `supervised-staging-observer.mjs` `5f153d307686b2095acf3f130410c3c8b4a3bc04128aed14d20f0da5a0067cd3`
+- `Source collection` `c2d704025429cb9d4761dbfbe24c0c68083df1ba1933a41376a20be20c0b45f4`
+- `verified-recovery-invocation.sh` `00a0f1ed7fb438099bddd1927bf7114f3621ddeb4b43a360714491cde60aba73`
+- `supervised-binding.mjs` `c626b5b3216189b2877b7a2ebe136c66c4bd7cd07c66c05d9d480a5901fd7e3c`
+- `supervised-staging-observer.mjs` `cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd`
+- `supervised-targets.mjs` `712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd`
+- `routed-providers.mjs` `1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333`
+- Allocation manifest `55e8e18dfc8f47ee08a9c0f873f9f397db5d604e91887925d35cd6f2ffae379a`
 
 ## Master Gate correction tests
 
@@ -88,7 +113,7 @@ The second correction uses a clean detached certified checkout for the PTY comma
 node "$PRIVATE_REVIEW_BUNDLE/test-recovery-process.mjs"
 ```
 
-The process fixture invokes the actual observer with synthetic Wrangler and ss executables and records each received environment. Git receives PATH and noninteractive Git config controls. ss receives PATH only. Wrangler receives PATH, HOME, XDG_CONFIG_HOME, and the optional existing API token and account ID for the scanner read. HOME and XDG_CONFIG_HOME allow existing Wrangler OAuth configuration. Child telemetry is disabled. The provider worker receives the narrowly scoped startup environment and approved CA path. The D1 dependency inherits that credential-free worker environment. Microsoft, Graph, WordPress and Teams webhook credentials stay out of those child environments. The trusted wrapper disables startup overrides. The worker clears scoped provider credentials on success and failure.
+The process fixture invokes the actual observer with a synthetic Wrangler CLI and demonstrates that the hostile ss shim is ignored. It records the Wrangler and worker environments. Git receives PATH and noninteractive Git config controls. ss receives PATH only. Wrangler receives PATH, HOME, XDG_CONFIG_HOME, and the optional existing API token and account ID for the scanner read. HOME and XDG_CONFIG_HOME allow existing Wrangler OAuth configuration. Child telemetry is disabled. The provider worker receives the narrowly scoped startup environment and approved CA path. The D1 dependency inherits that credential-free worker environment. Microsoft, Graph, WordPress and Teams webhook credentials stay out of those child environments. The trusted wrapper disables startup overrides. The worker clears scoped provider credentials on success and failure.
 
 The certified loader is tracked at `7402e775c952086493a4b38b08888c3d6c461e57:src/supervised-approval.ts`, blob `c9ede1ce542daedffef7b7d44fb410aee5a010ca`. No substitute was added. The loader authenticates the exact original approval bytes against the trusted pin and validates approved owner, operator, allocation, pair, destinations, original references and STOP. Grant expiry governs the continuation. Source admission rejects all untracked source including ignored files and validates loaded application modules against tracked blobs. The certified v0.4.0 document also exists in that tree. The review branch carries its unaltered original text and a proposed recovery addendum pending owner approval.
 
@@ -130,3 +155,33 @@ exit 0
 ```
 
 The PTY suite retains the previous 26 cases and adds CA tests, loader integrity tests, technical-release denial and Git environment checks. A synthetic Git recorder fixture initially failed before its assertions due to its generated script; the corrected recorder passed both exact-environment and failing-child cases. No real approval, receipt, installation, lock release, D1 mutation or provider write occurred. Live Cloudflare authentication and end-to-end staging timing were outside the offline release.
+
+
+## Pass 4 offline results
+
+The [18:06 UTC Master Gate decision](https://app.plane.so/symphony-development/browse/VAW-39#comment-a279a85b-c24b-43fc-ab30-943401d62c6d) remains the review authority. The following commands ran under Node 24.14.1. Launcher tests used a separate detached certified checkout, synthetic grant data, a local TLS-only probe, and a synthetic binding. Its Wrangler CLI file was copied from the installed dependency and set to mode 0644 inside that disposable checkout. Other dependencies were resolved from the local certified checkout's existing installation. The real dependency copy has mode 0664 and will fail the CLI write-permissions check until a trusted installation is prepared separately.
+
+```text
+npm run test:offline -- test/dispatch-recovery.node.spec.ts test/pinned-route-recovery.node.spec.ts test/dispatch-session.node.spec.ts test/dispatch-wordpress-teams.node.spec.ts test/routed-staging.node.spec.ts
+Test Files 5 passed (5); Tests 151 passed (151); exit 0
+
+node "$PRIVATE_REVIEW_BUNDLE/install-offline-fixtures.mjs" "$DISPOSABLE_CERTIFIED_CHECKOUT"
+exit 0
+npm run test:offline -- test/support/continuation.node.spec.ts
+Test Files 1 passed (1); Tests 33 passed (33); exit 0
+npm run test:offline -- test/supervised-recovery.generated.node.spec.ts -t "with recovery caller"
+Test Files 1 passed (1); Tests 1 passed, 93 skipped by filter (94); exit 0
+
+python3 "$PRIVATE_REVIEW_BUNDLE/test-recovery-launcher.py" "$CERTIFIED_CHECKOUT" "$ABSOLUTE_NODE24"
+PASS: 49 actual launcher cases, including TLS and the post-receipt worker boundary; exit 0
+"$ABSOLUTE_NODE24" "$PRIVATE_REVIEW_BUNDLE/test-recovery-process.mjs"
+PASS: worker and Wrangler environment readback; fixed ss environment and hostile shim ignored; token cleanup and failure holds; exit 0
+"$ABSOLUTE_NODE24" --test "$PRIVATE_REVIEW_BUNDLE/test-recovery-recipient.mjs"
+Tests 7 passed (7); six denial cases had zero sends; exit 0
+gitleaks git --staged --redact --no-banner
+no leaks found; exit 0
+```
+
+The launcher rejected shims for stat, id, dirname, realpath, sha256sum, git, ss, node and Wrangler without invoking them. Separate checks rejected wrong Node and Wrangler hashes. Both a redirected allocation manifest and a byte-identical SQLite/lock clone substituted at the original path were rejected before binding import or receipt creation. The original synthetic database and lock bytes were preserved. Missing original targets and a nonmatching evidence reference blocked admission. Changed, stale, incomplete or mismatched Teams recipient evidence blocked both admission and the direct send guard.
+
+The operational placement and live workflow recipient remain unverified. The allocation still lacks the original job-specific targets and the five scoped evidence references. This pass did not query the staging services, open the real D1, make an operational grant or receipt, change installation, release ownership, touch STOP or resume either handoff. Independent review and separate owner authorization remain required.

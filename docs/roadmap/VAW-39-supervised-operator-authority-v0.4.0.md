@@ -28,11 +28,26 @@ A separate authenticated owner decision must authorize the exact original claim,
 
 For the interrupted Onderwys TEST, the proposal is to adopt the exact existing draft and attachment and permit only approved missing promotion, Teams notification, and same-ID archival after prerequisite verification. Unclear or conflicting delivery or ownership remains held. Vakansie and read-only replay require their own applicable authority. Production activation, scheduling, publishing, destructive cleanup, duplicate draft and image creation, and historical migration remain outside scope.
 
-- **Issued → Active.** The verified owner decision is recorded in a protected digest-pinned grant. Inside its fixed 20-minute window, the matched human accepts the exact scope using TTY input and the launcher commits the receipt. Current scope, approved source and startup trust, scanner exclusion, and absence of STOP or WITHDRAWN are required. No provider access precedes confirmation. The existing stopped lock remains until certified reconciliation and at least 15 minutes of remaining reserve. This reserve is an admission condition, not a completion guarantee.
-- **Issued → Withdrawn.** Removal of the current decision or creation of STOP or WITHDRAWN blocks activation. Keep the grant and ambiguity evidence. Withdrawal is terminal for that authority.
-- **Issued → Expired.** The fixed deadline prevents activation. There is no automatic renewal.
-- **Active → Consumed.** The write-once receipt consumes the invocation opportunity for the exact stopped lock in the trusted receipt directory. Certified dispatch and its compare-and-swap checkpoints control execution. Verified terminal state releases the new lock under the existing contract. An interrupted attempt retains applicable lock or recovery-mutex evidence and requires fresh reconciliation and separate authority.
-- **Active → Withdrawn.** STOP, WITHDRAWN, revoked scope or changed approval bytes deny further guarded actions. Preserve the receipt, ownership and any uncertain effect. Withdrawal cannot establish provider settlement.
-- **Active → Expired.** After the deadline, all further guarded writes stop. Expiry cannot establish that a writer stopped. Preserve evidence and require reconciliation before any later attempt.
+The grant and the execution attempt have separate lifecycles.
 
-Consumed, withdrawn and expired are terminal for that grant. An authorized later grant cannot reuse the same receipt to turn an interrupted attempt into a retry. Preserve the previous v0.1.0 through v0.3.0 texts and signed-mode boundaries. This addendum needs independent review and a separate owner recovery decision before operational use.
+- **ISSUED → ACTIVE.** A separate owner decision is recorded in a protected grant. Source, scope, operator, and evidence checks pass inside the fixed 20-minute window. The active grant awaits human TTY confirmation and receipt creation.
+- **ACTIVE → CONSUMED.** The matching operator confirms the exact scope in a real terminal and the write-once private receipt is committed. The receipt binds the allocation and workflow evidence as well as the claim and operator. CONSUMED is terminal even if the worker never starts.
+- **ISSUED or ACTIVE → WITHDRAWN.** A withdrawal, invalidated authority, or STOP blocks consumption and preserves the grant and acquired evidence.
+- **ISSUED or ACTIVE → EXPIRED.** The fixed deadline ends the opportunity to confirm. No renewal is automatic. WITHDRAWN and EXPIRED are terminal for an unconsumed grant.
+
+After consumption, the execution attempt follows the existing evidence:
+
+1. **Confirmed.** The private receipt exists. The worker must revalidate it, the exact operator, grant, startup trust, source, allocation and evidence.
+2. **Preflight.** Fresh scoped read-only checks establish the current providers, staging boundary and prepared package. The previous lock is retained.
+3. **Stopped-owner reconciliation.** Compare the exact writer, lock, snapshots and durable effect records. Require at least 15 minutes remaining before release. The reserve is a conservative guard and carries no completion guarantee.
+4. **Ownership release.** The certified helper may release only the reconciled stopped owner. Preserve the recovery mutex or other held evidence if interrupted.
+5. **New ownership acquisition.** Certified ownership and checkpoint comparisons bind the new attempt. A competing owner or changed state blocks admission.
+6. **Guarded effects.** Adopt verified draft and media. Execute only the separately authorized missing effects, under live scope, checkpoint, recipient, STOP and deadline checks.
+7. **Awaiting editorial review.** Certified terminal D1 and provider evidence establish completion. Publication requires separate human action.
+8. **Held/blocked.** STOP, expiry, lost authority, uncertain effects or state conflicts after receipt halt the attempt. Preserve the receipt, applicable lock or mutex, and checkpoints. Fresh reconciliation and separate authority are required for further writes. The consumed grant stays consumed.
+
+The existing grant, receipt, lock, mutex and D1 evidence record these boundaries. No new lifecycle table is required.
+
+The separately approved grant pins the original physical allocation manifest, database and evidence directories. The job-specific targets and all five verified evidence references are required. A new Teams send additionally requires current evidence of the actual configured workflow recipient from the named human operator. The workflow identifier, tenant, team, channel and evidence digest are bound to the grant and receipt. A webhook digest alone cannot establish the workflow destination.
+
+The certified text above this proposed amendment and the v0.1.0 through v0.3.0 authorities are preserved. This amendment remains pending independent review and a separate owner recovery decision.

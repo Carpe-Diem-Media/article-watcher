@@ -1,30 +1,30 @@
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listenerEnvironment, wranglerEnvironment } from './recovery-process.mjs';
 import { promisify } from 'node:util';
 
-const root = fileURLToPath(new URL('../../../projects/current/article-watcher/', import.meta.url));
 const exec = promisify(execFile);
-export async function observeStaging({ site, setups, wordpress, assertCurrent, toolEnvironment = process.env }) {
+export async function observeStaging({ site, setups, wordpress, assertCurrent, toolEnvironment = process.env, tools }) {
   await assertCurrent();
   // Reuse the deployed scanner's own explicit disable flag and fail closed.
-  const reader = root + 'node_modules/.bin/wrangler';
-  const result = await exec(reader, ['d1', 'execute', 'watcher_state', '--remote', '--json', '--command',
+  await tools.verify();
+  const result = await exec(tools.node, [tools.wrangler, 'd1', 'execute', 'watcher_state', '--remote', '--config', fileURLToPath(new URL('wrangler.jsonc', pathToFileURL(tools.applicationRoot + '/'))),
+    '--json', '--command',
     "SELECT key, value FROM sync_state WHERE key = 'auto_scan_enabled'"],
-  { cwd: root, env: wranglerEnvironment(toolEnvironment), timeout: 15_000, maxBuffer: 64 * 1024 }).catch(() => {
+  { cwd: tools.applicationRoot, env: wranglerEnvironment(toolEnvironment), timeout: 15_000, maxBuffer: 64 * 1024 }).catch(() => {
     throw new Error('VAW39_SUPERVISED_SCANNER_READ_UNAVAILABLE');
   });
   const scanner = JSON.parse(result.stdout);
   const observed = Array.isArray(scanner) ? scanner.flatMap(group => group.success ? group.results : []) : [];
   if (observed.length !== 1 || observed[0].key !== 'auto_scan_enabled' || observed[0].value !== '0')
     throw new Error('VAW39_SUPERVISED_SCANNER_EXCLUSION_UNVERIFIED');
-  const listener = await exec('ss', ['-H', '-ltn', 'sport', '=', ':' + new URL(site.origin).port],
+  const listener = await exec('/usr/bin/ss', ['-H', '-ltn', 'sport', '=', ':' + new URL(site.origin).port],
     { env: listenerEnvironment(process.env), timeout: 5_000, maxBuffer: 16 * 1024 });
   const addresses = listener.stdout.trim().split('\n').filter(Boolean).map(row => row.trim().split(/\s+/)[3]);
   const port = new URL(site.origin).port;
   if (!addresses.length || !addresses.every(address => [`127.0.0.1:${port}`, `[::1]:${port}`].includes(address)))
     throw new Error('VAW39_SUPERVISED_LISTENER_NOT_ISOLATED');
-  const { readStaging } = await import(new URL('src/external-e2e-wordpress.ts', 'file://' + root));
+  const { readStaging } = await import(new URL('src/external-e2e-wordpress.ts', pathToFileURL(tools.applicationRoot + '/')));
   const resultWp = await readStaging({
     wp_site_url: site.origin, novamira_mcp_url: site.endpoint,
     default_category_id: setups[0].destination.category, wp_auth_header: '', request_redirect: 'error',

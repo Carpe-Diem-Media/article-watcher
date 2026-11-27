@@ -2,18 +2,23 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { lookup } from 'node:dns/promises';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 const source = new URL('../../../projects/current/article-watcher/src/', import.meta.url);
 const sha = value => createHash('sha256').update(value).digest('hex');
 const requireBinding = (condition, code) => { if (!condition) throw new Error(code); };
 
-export async function openSupervisedBinding({ approval, record, assertCurrent, credentials, toolEnvironment }) {
+export async function openSupervisedBinding({ approval, record, assertCurrent, credentials, toolEnvironment, verifiedAllocation, tools }) {
+  requireBinding(fileURLToPath(new URL('../', source)) === tools.applicationRoot + '/',
+    'RECOVERY_BINDING_APPLICATION_CHECKOUT');
   const targetModule = new URL('./supervised-targets.mjs', import.meta.url);
   requireBinding(sha(await readFile(targetModule)) === '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
     'VAW39_SUPERVISED_TARGET_SOURCE_DRIFT');
   const { supervisedTargets } = await import(targetModule);
   const { allocation, pairs, connection } = supervisedTargets();
+  requireBinding(isDeepStrictEqual(allocation, verifiedAllocation), 'RECOVERY_PHYSICAL_ALLOCATION_CHANGED');
+
   requireBinding(approval.databaseId === allocation.databaseId &&
     record.teams.credentialReference === connection.workflowReference &&
     record.teams.webhookSha256 === connection.webhookSha256, 'VAW39_SUPERVISED_ALLOCATION_OR_TEAMS_DRIFT');
@@ -39,7 +44,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
   // This local module supplies the already-established staging isolation and scanner
   // checks independently of the operator invoking the mutation stages.
   const observerModule = new URL('./supervised-staging-observer.mjs', import.meta.url);
-  requireBinding(sha(await readFile(observerModule)) === '5f153d307686b2095acf3f130410c3c8b4a3bc04128aed14d20f0da5a0067cd3',
+  requireBinding(sha(await readFile(observerModule)) === 'cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd',
     'VAW39_SUPERVISED_OBSERVER_SOURCE_DRIFT');
   const { observeStaging } = await import(observerModule);
   const providerModule = new URL('./routed-providers.mjs', import.meta.url);
@@ -87,7 +92,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
     requireBinding(addressed.length > 0 && addressed.every(({ address }) => ['127.0.0.1', '::1'].includes(address)),
       'VAW39_SUPERVISED_LOOPBACK_DRIFT');
     const observedPrincipal = await observeStaging({ phase, setups: structuredClone(setups), site: structuredClone(site),
-      wordpress: providers.wordpress, assertCurrent, toolEnvironment });
+      wordpress: providers.wordpress, assertCurrent, toolEnvironment, tools });
     requireBinding(!wordpressPrincipal || wordpressPrincipal === observedPrincipal, 'VAW39_SUPERVISED_WORDPRESS_PRINCIPAL_DRIFT');
     wordpressPrincipal = observedPrincipal;
     if (phase === 'preparation-mutation') return;
@@ -101,7 +106,10 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
     }
     await assertCurrent();
   };
+  await assertCurrent();
   const trial = await openLocalDatabase(allocation.databaseDirectory, true);
+  try { await assertCurrent(); }
+  catch (error) { await trial.close(); throw error; }
   return {
     databaseId: allocation.databaseId, ...trial, now: Date.now,
     passDirectory: allocation.passDirectory, producerDirectory: allocation.producerDirectory,

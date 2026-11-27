@@ -9,7 +9,7 @@ const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 
 assert.equal(git('rev-parse', 'HEAD'), '7402e775c952086493a4b38b08888c3d6c461e57');
 assert.equal(git('status', '--porcelain', '--untracked-files=no'), '');
 assert.throws(() => git('symbolic-ref', '-q', 'HEAD'));
-for (const file of ['continuation.mjs', 'continuation.node.spec.ts', 'recovery-caller.mjs', 'recovery-grant.mjs'])
+for (const file of ['continuation.mjs', 'continuation.node.spec.ts', 'recovery-caller.mjs', 'recovery-grant.mjs', 'recovery-evidence.mjs'])
   copyFileSync(new URL(file, import.meta.url), resolve(root, 'test/support', file));
 const pinned = resolve(root, 'test/support/pinned-route-fixture.ts');
 const base = readFileSync(pinned, 'utf8');

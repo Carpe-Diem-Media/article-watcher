@@ -90,7 +90,7 @@ export async function readRecoveryGrant(pin, expected, now) {
   const grant = JSON.parse(serialized);
   assert(serialized === JSON.stringify(grant) || serialized === JSON.stringify(grant) + '\n',
     'RECOVERY_GRANT_ENCODING');
-  assert(exact(grant, ['kind', 'owner', 'operator', 'subject', 'attemptId', 'startsAt', 'expiresAt', 'writerSettled', 'osOperator', 'startup']) &&
+  assert(exact(grant, ['kind', 'owner', 'operator', 'subject', 'attemptId', 'startsAt', 'expiresAt', 'writerSettled', 'osOperator', 'startup', 'admission']) &&
     grant.kind === 'supervised-recovery-v1' && grant.writerSettled === true &&
     grant.operator === expected.operator && text(grant.operator) &&
     exact(grant.owner, ['actor', 'reference', 'approvedAt']) && grant.owner.actor === expected.ownerActor &&
@@ -105,6 +105,9 @@ export async function readRecoveryGrant(pin, expected, now) {
   assert(exact(grant.startup, ['envDigest', 'caPath', 'caDigest']) &&
     hex(grant.startup.envDigest) && hex(grant.startup.caDigest) &&
     typeof grant.startup.caPath === 'string' && isAbsolute(grant.startup.caPath), 'RECOVERY_GRANT_STARTUP');
+  assert(exact(grant.admission, ['allocation', 'targets', 'recipient', 'tools']) &&
+    exact(grant.admission.tools, ['nodeDigest', 'wranglerDigest']) &&
+    hex(grant.admission.tools.nodeDigest) && hex(grant.admission.tools.wranglerDigest), 'RECOVERY_GRANT_ADMISSION');
   validateSubject(grant.subject);
   assert(Object.entries(expected.subject).every(([key, value]) => isDeepStrictEqual(grant.subject[key], value)),
     'RECOVERY_GRANT_SCOPE');
