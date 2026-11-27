@@ -40,7 +40,7 @@ export type DispatchCurrentAuthorityContext = {
 };
 type CurrentContext = DispatchCurrentAuthorityContext;
 
-class HeldDispatchResults extends Error {
+export class HeldDispatchResults extends Error {
   constructor(readonly results: Awaited<ReturnType<typeof dispatchReadyPair>>) { super('DISPATCH_RESULTS_HELD'); }
 }
 

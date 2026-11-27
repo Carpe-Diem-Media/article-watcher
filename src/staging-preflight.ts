@@ -256,7 +256,7 @@ export type RoutedReadyInventory = {
 
 /** Read and validate one signed routed package using injected GET transports only. */
 export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
-  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }) {
+  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }, mode: 'full' | 'metadata' = 'full') {
   const { destination, raw, ready, originals, company, job } = structuredClone(setup);
   const d = destination;
   const origins = [...namespace.downloadOrigins];
@@ -334,6 +334,7 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
     };
     const payload = new Map<string, Uint8Array>();
     await verify();
+    if (mode === 'metadata') return payload;
     for (const file of approved) {
       check(exactFile(await read(file.id), file, parent), 'GRAPH_FILE_IDENTITY_STALE');
       const bytes = await reader.bytes(itemPath(file.id) + '/content', file.size, origins, transport.download);

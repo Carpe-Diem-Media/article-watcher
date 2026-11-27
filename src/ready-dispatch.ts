@@ -133,6 +133,8 @@ export interface Dependencies {
   /** Recheck the active stopped-writer recovery owner immediately before D1 repair. */
   assertRecoveryOwner?(key: string): Promise<void>;
   routing?: RoutePackages;
+  /** Internal to the authenticated routed handoff composition. */
+  routedHandoff?: true;
   /** Check the externally fenced dispatch owner of this approved v2 job. */
   assertRouteOwner?(key: string): Promise<void>;
 }
@@ -244,8 +246,10 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     };
     let guard: (effect: Effect, verifyEvidence?: () => Promise<void>) => Promise<void> = unavailable;
     const provider = await deps.bind(structuredClone(entry), effect => guard(effect), route?.decision.site);
-    const wordpressOnly = provider.supervisedWordPress === true;
-    requireMatch(!wordpressOnly || route && singleton, 'Supervised WordPress requires a pinned singleton');
+    const supervisedWordPress = provider.supervisedWordPress === true;
+    requireMatch(!supervisedWordPress || route && singleton, 'Supervised WordPress requires a pinned singleton');
+    requireMatch(!deps.routedHandoff || supervisedWordPress, 'Routed handoff requires the supervised WordPress adapter');
+    const wordpressOnly = supervisedWordPress && !deps.routedHandoff;
     const d = setup.destination;
     const category = route?.decision.child.termId ?? d.category;
     const client: ClientConfig = {
@@ -366,7 +370,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     };
 
     const recordWordPressIntent = async (operation: 'draft' | 'upload' | 'attach', postId?: number, assetId?: number) => {
-      if (!provider.supervisedWordPress) return;
+      if (!supervisedWordPress) return;
       const stage = 'dispatch:wordpress:' + operation;
       const evidence = JSON.stringify({ manifestDigest, attempt: attempt.id, postId, assetId });
       const result = await deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
@@ -410,7 +414,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           await recordWordPressIntent('draft');
           const postId = await provider.writes.createDraft(...args);
           if (route) await observeDraft(postId);
-          if (wordpressOnly) {
+          if (supervisedWordPress) {
             await assertOperationalOwner();
             await authorize(key, 'draft');
           }
@@ -456,7 +460,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
           const attached = await observe();
           requireMatch(attached?.kind === 'attached' && attached.assetId === assetId,
             'Routed media attachment could not be verified');
-          if (wordpressOnly) {
+          if (supervisedWordPress) {
             await assertOperationalOwner();
             await authorize(key, 'media');
           }

@@ -17,6 +17,7 @@ const roles = {
   observation: 'observer', qualification: 'reviewer', editor: 'editor', producer: 'producer',
   ready: 'reviewer', historical: 'reviewer',
   providerObservation: 'observer', initialPass: 'reviewer', finalPass: 'reviewer', peerDisposition: 'reviewer',
+  handoffExecution: 'owner', handoffEffect: 'reviewer', handoffContinuation: 'reviewer',
   preparedEditor: 'editor', preparedProducer: 'producer',
 } as const;
 type Purpose = keyof typeof roles | 'passAcceptance';
@@ -158,6 +159,6 @@ export function createRoutedStagingAuthority(host: {
     };
   }
 
-  return { admit, bindAcceptanceSigner, authenticate, receiptPayload, routeAuthority, now };
+  return { admit, bindAcceptanceSigner, authenticate, receiptPayload, routeAuthority, now, sourceSha, databaseId };
 }
 export type RoutedStagingAuthority = ReturnType<typeof createRoutedStagingAuthority>;

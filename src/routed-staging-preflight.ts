@@ -1,4 +1,11 @@
-/** Node-only supervised verification. No preparation or dispatch entry point is installed. */
+/** Node-only routed staging verification and supervised editorial handoff. */
+import { HeldDispatchResults } from './dispatch-provider';
+import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
+import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch-wordpress-teams';
+import { dispatchReadyPair, readDispatchRecoverySnapshot, dispatchRecoverySnapshotDigest,
+  type Attempt, type Effect, type Entry } from './ready-dispatch';
+import { withDispatchOwnership } from './dispatch-session';
+import type { Manifest } from './local-article-journey';
 import { createHash, type KeyObject } from 'node:crypto';
 import { createRoutedPassStore } from './routed-pass-store';
 import { isDeepStrictEqual } from 'node:util';
@@ -124,7 +131,7 @@ function validatePair(jobs: RoutedQualification['jobs']) {
   requireRouted([...ids].every(id => !infrastructure.has(id)), 'ROUTED_GRAPH_IDENTITY_COLLISION');
 }
 
-export function createRoutedStagingPreflight(host: {
+interface RoutedPreflightHost {
   authority: RoutedStagingAuthority;
   db: D1Database;
   policies(job: RoutedAdmission): RoutingPolicies;
@@ -143,7 +150,22 @@ export function createRoutedStagingPreflight(host: {
     /** Final withdrawal read over the complete set, in one authoritative snapshot. */
     areCurrent(receipts: readonly RoutedAuthorityRef[]): Promise<boolean>;
   };
+}
+
+export function createRoutedStagingPreflight(host: RoutedPreflightHost) {
+  return createRoutedVerification(host).diagnostics;
+}
+
+export function createRoutedEditorialHandoff(host: RoutedPreflightHost & {
+  /** The existing private dispatch lock directory for this D1 allocation. */
+  directory: string;
+  dispatchGraph(job: RoutedAdmission): DispatchGraphTransport;
+  dispatchWordPressTeams(job: RoutedAdmission): DispatchTransport;
 }) {
+  return createRoutedVerification(host).handoff(host);
+}
+
+function createRoutedVerification(host: RoutedPreflightHost) {
   const { authority, db, policies, intake, graph, wordpress, journal } = host;
   const durable = host.durablePass && { ...host.durablePass };
   const signAcceptance = durable && authority.bindAcceptanceSigner(durable.acceptanceKey);
@@ -317,7 +339,7 @@ export function createRoutedStagingPreflight(host: {
     return { jobs, ready };
   }
 
-  async function checkReadyJob(job: RoutedAdmission, admitted: Admitted, evidence: ReadyEvidence) {
+  async function checkReadyJob(job: RoutedAdmission, admitted: Admitted, evidence: ReadyEvidence, existingPostId?: number) {
     const { setup, key, route } = admitted;
     const row = await readStagingReadyRow(db, key);
     const checkpoint = await journal(key);
@@ -331,7 +353,11 @@ export function createRoutedStagingPreflight(host: {
       categoryIds: [route.decision.child.termId], title: parsed.headline, excerpt: parsed.summary,
       content: buildArticleHtml(parsed), focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
     });
-    requireRouted(sameSite(observed.site, route.decision.site) && observed.complete && observed.matches.length === 0,
+    requireRouted(sameSite(observed.site, route.decision.site) && observed.complete &&
+      (existingPostId === undefined ? observed.matches.length === 0 :
+        observed.matches.length === 1 && observed.matches[0].postId === existingPostId &&
+        observed.matches[0].status === 'draft' && observed.matches[0].categoryVerified &&
+        observed.matches[0].contentVerified),
       'ROUTED_EXISTING_OR_UNCERTAIN_DRAFT');
     await routing(job).qualify(setup, route, job.namespace, checkpoint);
     requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, key), row) &&
@@ -565,7 +591,7 @@ export function createRoutedStagingPreflight(host: {
 
   }
 
-  async function renew(input: RoutedSingletonRenewal) {
+  async function renew(input: RoutedSingletonRenewal, existingPostId?: number) {
     const { scope, job, peer, peerReceipt } = input;
     const initial = await readInitial(scope);
     const stored = await store?.read(scope, 'finalPass');
@@ -618,7 +644,8 @@ export function createRoutedStagingPreflight(host: {
     }
 
     await current();
-    const verifiedEvidence = await checkReadyJob(job, admitted, approved.packages[index]);
+    const evidence = approved.packages[index];
+    const verifiedEvidence = await checkReadyJob(job, admitted, evidence, existingPostId);
     requireRouted(isDeepStrictEqual(await readStagingReadyRow(db, peerKey), peerRow), 'ROUTED_PEER_DISPOSITION_CHANGED');
     const { observation, disposition } = await current();
     const currentInitial = await readInitial(scope);
@@ -634,9 +661,9 @@ export function createRoutedStagingPreflight(host: {
     requireRouted(Number.isSafeInteger(now) && now >= observation.providerTime && now >= observation.issuedAt && now >= disposition.issuedAt &&
       now - observation.providerTime <= 60_000 && now < observation.expiresAt && now < disposition.expiresAt &&
       Object.values(job.receipts).every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_RENEWAL_STALE');
-    return { kind: 'freshRenewal' as const, checkedAt: now, finalAcceptedIdentity: accepted.digest,
+    return { evidence, providerTime: observation.providerTime, refs: [...currentFinal.refs, ...jobRefs(job), ref('peerDisposition', peerReceipt)], result: { kind: 'freshRenewal' as const, checkedAt: now, finalAcceptedIdentity: accepted.digest,
       evidenceDigest: digest({ scope, finalAcceptedIdentity: accepted.digest, key: admitted.key, observationDigest: observation.digest,
-        dispositionDigest: disposition.digest, verifiedEvidence, localDigest, checkedAt: now }) };
+        dispositionDigest: disposition.digest, verifiedEvidence, localDigest, checkedAt: now }) } };
   }
 
   async function result<T extends { evidenceDigest: string }>(run: () => Promise<T>) {
@@ -648,7 +675,154 @@ export function createRoutedStagingPreflight(host: {
     }
   }
 
-  return {
+  function handoff(transports: Parameters<typeof createRoutedEditorialHandoff>[0]) {
+    return async (request: {
+      renewal: RoutedSingletonRenewal;
+      attempt: Attempt;
+      execution: SignedReceipt;
+      teamsCredentialReference: string;
+      webhookSha256: string;
+      continuation?: { receipt: SignedReceipt; snapshotDigest: string; postId: number; attachmentId: number | null };
+    }, effectReceipt: (subject: { executionDigest: string; effect: Effect }) => Promise<SignedReceipt>) => {
+      const { renewal, attempt, execution, teamsCredentialReference, webhookSha256, continuation } = structuredClone(request);
+      const { job, scope } = renewal;
+      const { setup, key, route } = await authority.admit(job);
+      const remaining: Effect[] = ['promotion', 'teams', 'archive'];
+      const required: Effect[] = continuation ? remaining : ['draft', 'media', ...remaining];
+      requireRouted(isDeepStrictEqual(attempt.keys, [key]) && isDeepStrictEqual([...attempt.effects].sort(), [...required].sort()) &&
+        /^[a-zA-Z0-9_-]{1,128}$/.test(attempt.id) && attempt.operator &&
+        attempt.sourceSha === authority.sourceSha, 'ROUTED_EXECUTION_SCOPE_INVALID');
+      const renewed = await renew(renewal, continuation?.postId);
+      const { evidence, result: renewalResult } = renewed;
+      const entry: Entry = { setup, manifestDigest: evidence.manifestDigest,
+        rowDigest: evidence.rowDigest, ctaDigest: evidence.ctaDigest, teamsCredentialReference };
+      const approval = JSON.stringify([entry]);
+      requireRouted(attempt.approvalDigest === hash(approval), 'ROUTED_EXECUTION_SCOPE_INVALID');
+      const executionSubject = { scope, finalAcceptedIdentity: renewalResult.finalAcceptedIdentity,
+        observationDigest: hash(job.observationReceipt.payload), peerDigest: hash(renewal.peerReceipt.payload),
+        route: route.decisionDigest, namespace: digest(job.namespace), attempt, webhookSha256,
+        continuation: continuation ? hash(continuation.receipt.payload) : null };
+      const assertFreshExecution = (expiresAt: number) => {
+        const now = authority.now();
+        requireRouted(Number.isSafeInteger(now) && Number.isSafeInteger(attempt.validFrom) && Number.isSafeInteger(attempt.expiresAt) &&
+          now >= renewalResult.checkedAt && now >= attempt.validFrom && now < attempt.expiresAt &&
+          now < expiresAt && now - renewed.providerTime <= 60_000 &&
+          [job.observationReceipt, renewal.peerReceipt, ...Object.values(job.receipts)]
+            .every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_EXECUTION_STALE');
+      };
+      const assertExecution = async () => {
+        await finalWithdrawalCheck(renewed.refs);
+        const checked = await authority.authenticate('handoffExecution', execution, executionSubject);
+        assertFreshExecution(checked.expiresAt);
+        return checked;
+      };
+      await assertExecution();
+      return withDispatchOwnership({ directory: transports.directory, databaseId: authority.databaseId,
+        keys: [key], assertAuthority: assertExecutionThenVoid }, async session => {
+        await session.assertOwner();
+        const manifest = JSON.parse(evidence.checkpoint.manifest) as Manifest;
+        const assertContinuation = async () => {
+          if (!continuation) throw new Error('ROUTED_CONTINUATION_REQUIRED');
+          await authority.authenticate('handoffContinuation', continuation.receipt, {
+            scope, key, manifestDigest: entry.manifestDigest, attemptId: attempt.id,
+            checkpointDigest: continuation.snapshotDigest, postId: continuation.postId,
+            attachmentId: continuation.attachmentId, remainingEffects: remaining, previousOwnerStopped: true,
+            wordpressOperationsSettled: true,
+          });
+          await session.assertOwner();
+        };
+        const routeAuthority = authority.routeAuthority(job);
+        const dispatchRouting = new RoutePackages(db, policies(structuredClone(job)), intake(structuredClone(job)), {
+          mode: routeAuthority.mode,
+          async authorize({ setup: candidate, route: candidateRoute, phase, checkpoint }) {
+            if (!isDeepStrictEqual(candidate, setup) || !isDeepStrictEqual(candidateRoute, route) ||
+                !isDeepStrictEqual(checkpoint, evidence.checkpoint)) return false;
+            await session.assertOwner();
+            if (phase === 'dispatch' || phase === 'handoff' || phase === 'terminal') return true;
+            if (phase === 'reconcile') return continuation !== undefined;
+            return required.includes(phase as Effect);
+          },
+        });
+        if (continuation) await assertContinuation();
+        const results = await dispatchReadyPair(approval, attempt, {
+          db, databaseId: authority.databaseId, sourceSha: authority.sourceSha, now: authority.now,
+          routing: dispatchRouting, routedHandoff: true,
+          assertRouteOwner: session.assertOwner,
+          async verifyAuthority(bytes, supplied, selected, effect) {
+            requireRouted(bytes === approval && isDeepStrictEqual(attempt, supplied) &&
+              (!selected || selected === key), 'ROUTED_EXECUTION_SCOPE_INVALID');
+            if (continuation) await assertContinuation();
+            const checked = await assertExecution();
+            if (effect) {
+              requireRouted(selected === key && required.includes(effect), 'ROUTED_EFFECT_SCOPE_INVALID');
+              const subject = { executionDigest: checked.digest, effect };
+              const receipt = await effectReceipt(subject);
+              await verifyRoutedGraph(setup, job.namespace, evidence.inventory, graph(structuredClone(job)), 'metadata');
+              const effectGrant = await authority.authenticate('handoffEffect', receipt, subject);
+              const executionGrant = await assertExecution();
+              await session.assertLockOwner();
+              assertFreshExecution(Math.min(executionGrant.expiresAt, effectGrant.expiresAt));
+            } else await session.assertLockOwner();
+          },
+          producer: journal,
+          async bind(bound, guard, site) {
+            requireRouted(site && sameSite(site, route.decision.site) && isDeepStrictEqual(bound, entry),
+              'ROUTED_EXECUTION_SCOPE_INVALID');
+            const graph = createDispatchGraph(entry, transports.dispatchGraph(structuredClone(job)), guard,
+              { transferOrigins: job.namespace.downloadOrigins, articleName: manifest.article.name,
+                imageName: 'name' in manifest.featured ? manifest.featured.name : undefined });
+            const files = await graph.files(setup.ready.id);
+            async function artifact(expected: { name: string; sha256: string }) {
+              const matches = files.filter(file => file.kind === 'file' && file.name === expected.name);
+              requireRouted(matches.length === 1, 'ROUTED_ARTIFACT_MISSING');
+              const bytes = await graph.read(matches[0].id, matches[0].size);
+              requireRouted(hash(bytes) === expected.sha256, 'ROUTED_ARTIFACT_CHANGED');
+              return bytes;
+            }
+            const canonical = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await artifact(manifest.article));
+            const featured = manifest.featured;
+            const image = 'name' in featured ? { ...featured, bytes: await artifact(featured) } : undefined;
+            return { ...graph, ...createDispatchWordPressTeams(entry, { canonical, image, webhookSha256 },
+              transports.dispatchWordPressTeams(structuredClone(job)), guard, site, guard) };
+          },
+          ...(continuation && {
+            async recover({ snapshot, snapshotDigest, provider }) {
+              await assertContinuation();
+              const previous = JSON.parse(snapshot.claim ?? 'null')?.attempt as Attempt | undefined;
+              const current = snapshot.job;
+              requireRouted(snapshotDigest === continuation.snapshotDigest && previous &&
+                previous.id !== attempt.id && Array.isArray(previous.effects) &&
+                isDeepStrictEqual([...previous.effects].sort(), ['draft', 'media']) && current &&
+                current.wp_post_id === continuation.postId && current.wp_attachment_id === continuation.attachmentId &&
+                current.media_status === (continuation.attachmentId ? 'attached' : 'missing') &&
+                current.promo_status === 'pending' && current.notification_status === 'pending',
+              'ROUTED_CONTINUATION_CHECKPOINT_INVALID');
+              const observed = await provider.inspect?.();
+              requireRouted(observed?.draft?.postId === continuation.postId &&
+                observed.draft.attachmentId === continuation.attachmentId && observed.draft.mediaVerified &&
+                !observed.draft.promotionVerified && observed.notification.count === 0 &&
+                dispatchRecoverySnapshotDigest(await readDispatchRecoverySnapshot(db, key)) === snapshotDigest,
+              'ROUTED_CONTINUATION_READBACK_INVALID');
+              return { recoveryAttemptId: attempt.id, observedPostId: continuation.postId,
+                ...(continuation.attachmentId !== null && { observedAttachmentId: continuation.attachmentId }),
+                remainingEffects: remaining };
+            },
+            assertRecoveryOwner: assertContinuation,
+          }),
+        });
+        if (results.some(item => item.status === 'rejected' || item.value.outcome === 'held'))
+          throw new HeldDispatchResults(results);
+        return results;
+      }).catch(error => {
+        if (error instanceof HeldDispatchResults) return error.results;
+        throw error;
+      });
+
+      async function assertExecutionThenVoid() { await assertExecution(); }
+    };
+  }
+
+  const diagnostics = {
     qualify(input: RoutedQualification) { return result(async () => ({ evidenceDigest: (await inspect(structuredClone(input))).approvalDigest })); },
     preflight(input: RoutedReadyPreflight) { return result(async () => ({ evidenceDigest: (await final(structuredClone(input))).approvalDigest })); },
     recheckSingleton(input: RoutedReadyPreflight, key: string) { return result(async () => ({ evidenceDigest: (await final(structuredClone(input), key)).approvalDigest })); },
@@ -673,8 +847,9 @@ export function createRoutedStagingPreflight(host: {
       });
     },
     renewSingleton(input: RoutedSingletonRenewal) {
-      return result(() => renew(structuredClone(input)));
+      return result(async () => (await renew(structuredClone(input))).result);
     },
     execute(): never { throw new Error('ROUTED_PROVIDER_WRITES_DISABLED'); },
   };
+  return { diagnostics, handoff };
 }
