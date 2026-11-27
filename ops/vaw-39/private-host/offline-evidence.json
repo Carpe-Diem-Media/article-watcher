@@ -1,0 +1,42 @@
+{
+  "provenance": {
+    "commit": "d4c3e2fbc7ace6d3b7be6c7af5644b30132eb9ca",
+    "path": "ops/vaw-39/test-routing-policy.yaml",
+    "sourceDigest": "9f0030ad30f41ceeb708057a2461a857eae54bb3f1c96eb5ae2a99c03f92191e",
+    "policyDigest": "0f3b4755de6c308ab9c12e0da2693988c44ac9adf4b718e7965aa8fc7c395808",
+    "revision": "vaw-39-test-1",
+    "siteKey": "voelgoed-staging",
+    "environment": "staging"
+  },
+  "intake": [
+    {
+      "company": "onderwys-test-1",
+      "job": "vaw-39-onderwys-test-001",
+      "sourceRevision": "09d74db2d2c670f43ab2ffeb521803fcf758def66537ffcc3bd0d531c61feb85",
+      "rawHashes": [
+        "f8097970234b1392bddacc613580b488fba65a1a297a90446dfc6631fe1674af",
+        "364478e23436420b95b6c0e24d0ae9872e235dc3ec6fbdce0e6a990928f7a525"
+      ],
+      "unsignedIntakeSubjectDigest": "6f69743cc784871cf21ab0d39ca8a520880ebd24b5ee8234d3f93f54238f534b"
+    },
+    {
+      "company": "vakansie-test-2",
+      "job": "vaw-39-vakansie-test-002",
+      "sourceRevision": "6cea1e9eed9e71f3f5a52c39bc88b515ceef09d71c7c829c579ca33d01a2c49e",
+      "rawHashes": [
+        "2450e6037df40d29ae0b4986459b912119be6746f8fb77645f22f478e3eabb09",
+        "4ee3bfa8dc541a298ed45858953d0623d0cf042efbf69e8c68eb9a2191e3559c"
+      ],
+      "unsignedIntakeSubjectDigest": "0e124824a00ab7ab3beb235ad2ae21f5f3b13da92289ce15430c93858fd6726c"
+    }
+  ],
+  "offlineChecks": {
+    "emptyD1": true,
+    "missingCustodyDenied": true,
+    "missingSnapshotDenied": true,
+    "withdrawnDigestDenied": true,
+    "incorrectAllocationAndJobDenied": true,
+    "providerScopeDenied": true,
+    "providerCalls": 0
+  }
+}
