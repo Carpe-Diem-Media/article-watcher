@@ -58,43 +58,40 @@ npm run test:offline -- test/dispatch-recovery.node.spec.ts test/pinned-route-re
 - The launcher requires the original job-specific targets next to the allocation, compares the configuration copy's destination fields, and checks five individually pinned PASS observations against the original reference values and approved recovery scope. The local pair allocation has no job-specific `targets.json`. The configuration copy contains only `database` and `uploads` in its verification object. No pair exemption or complete scoped evidence set was established. The caller therefore remains blocked for this allocation.
 - The named operator must inspect the actual Power Automate action and record the exact workflow identity, tenant, team and channel in a protected recipient observation. It binds the approved credential reference and webhook digest, includes the operator and UTC observation time, and must be within 20 minutes when checked and at or before the owner approval timestamp. The separate approved grant pins its digest and workflow identity. The launcher rechecks it before admission and directly before the Teams POST. The historical recipient boolean is insufficient. A fresh authorized observation was outside this offline pass.
 
-## Grant and execution lifecycle
+## Execution-attempt transitions
 
-The grant and the execution attempt have separate lifecycles.
+The grant moves from ISSUED to ACTIVE when its scope and fixed window validate. Human confirmation and a durable write-once receipt move ACTIVE to CONSUMED. Withdrawal or expiry before consumption terminates the grant as WITHDRAWN or EXPIRED. CONSUMED is terminal even if worker startup fails.
 
-- **ISSUED → ACTIVE.** A separate owner decision is recorded in a protected grant. Source, scope, operator, and evidence checks pass inside the fixed 20-minute window. The active grant awaits human TTY confirmation and receipt creation.
-- **ACTIVE → CONSUMED.** The matching operator confirms the exact scope in a real terminal and the write-once private receipt is committed. The receipt binds the allocation and workflow evidence as well as the claim and operator. CONSUMED is terminal even if the worker never starts.
-- **ISSUED or ACTIVE → WITHDRAWN.** A withdrawal, invalidated authority, or STOP blocks consumption and preserves the grant and acquired evidence.
-- **ISSUED or ACTIVE → EXPIRED.** The fixed deadline ends the opportunity to confirm. No renewal is automatic. WITHDRAWN and EXPIRED are terminal for an unconsumed grant.
+- **Start → CONFIRMED.** Exact TTY confirmation under the pinned, active grant writes the private receipt. A refused or failed confirmation leaves execution unstarted. An ambiguous receipt write must be reconciled as potentially consumed before any further action.
+- **CONFIRMED → PREFLIGHTED.** The worker verifies receipt, source, authority and allocation, then reads staging and verifies the package, routes and provider state. The receipt and existing PASS evidence identify the admission. Preflight never releases ownership. Any mismatch or inconclusive read holds the attempt.
+- **PREFLIGHTED → STOPPED_OWNER_RECONCILED.** The certified release helper's reconciliation callback compares stopped writer, claim, lock, both snapshots and live effects under current authority and the 15-minute reserve. The existing release mutex and rechecked evidence identify the reconciliation. Any mismatch or uncertain settlement holds ownership and the attempt.
+- **STOPPED_OWNER_RECONCILED → OLD_OWNER_RELEASED.** The certified helper must return success after releasing the exact stopped lock. The lock and mutex filesystem state supply evidence. If release fails or its outcome is unclear, hold and inspect both before any new attempt.
+- **OLD_OWNER_RELEASED → NEW_OWNER_ACQUIRED.** Current authority and exclusive singleton ownership admit the callback under the new lock. A competing owner or failed acquisition holds the attempt. An ambiguous acquisition requires lock reconciliation.
+- **NEW_OWNER_ACQUIRED → EFFECTS_IN_PROGRESS.** The dispatcher matches the original approval and recovered checkpoint to the authorized attempt, rechecks peer and provider evidence, then adopts existing effects or executes permitted missing effects. Certified D1 events and intents record progress. Conflicts or uncertain writes hold the attempt and preserve the outstanding intent.
+- **EFFECTS_IN_PROGRESS → AWAITING_EDITOR.** The sole recovered result must be archived with required provider effects verified and terminal D1 evidence for the existing unpublished draft. Any failure or uncertain readback holds instead. Publication requires separate human action.
+- **Any nonterminal attempt state → HELD.** STOP, expiry, withdrawn authority, scope drift, ownership conflicts and uncertain provider effects stop further writes. Preserve the receipt, applicable locks and mutex, and existing D1 checkpoint and intents. HELD is terminal for the attempt. A later write requires fresh reconciliation and a separately authorized attempt. Never reuse the consumed receipt or automatically retry or roll back an uncertain effect.
 
-After consumption, the execution attempt follows the existing evidence:
-
-1. **Confirmed.** The private receipt exists. The worker must revalidate it, the exact operator, grant, startup trust, source, allocation and evidence.
-2. **Preflight.** Fresh scoped read-only checks establish the current providers, staging boundary and prepared package. The previous lock is retained.
-3. **Stopped-owner reconciliation.** Compare the exact writer, lock, snapshots and durable effect records. Require at least 15 minutes remaining before release. The reserve is a conservative guard and carries no completion guarantee.
-4. **Ownership release.** The certified helper may release only the reconciled stopped owner. Preserve the recovery mutex or other held evidence if interrupted.
-5. **New ownership acquisition.** Certified ownership and checkpoint comparisons bind the new attempt. A competing owner or changed state blocks admission.
-6. **Guarded effects.** Adopt verified draft and media. Execute only the separately authorized missing effects, under live scope, checkpoint, recipient, STOP and deadline checks.
-7. **Awaiting editorial review.** Certified terminal D1 and provider evidence establish completion. Publication requires separate human action.
-8. **Held/blocked.** STOP, expiry, lost authority, uncertain effects or state conflicts after receipt halt the attempt. Preserve the receipt, applicable lock or mutex, and checkpoints. Fresh reconciliation and separate authority are required for further writes. The consumed grant stays consumed.
-
-The existing grant, receipt, lock, mutex and D1 evidence record these boundaries. No new lifecycle table is required.
+AWAITING_EDITOR is terminal for this attempt. These states describe existing evidence and require no new table.
 
 ## Executing source SHA-256
 
-- `run-supervised-recovery.mjs` `bab1f9b1899e2a5155a1b34289aa0179b6b9d4f84fd4943849a29cec7f5abccb`
-- `recovery-caller.mjs` `11e2c063ae9a18b575d376742033467f0a34c8d4512501637dd75c9ca30f45e6`
+- `recovery-toolchain-manifest.json` `385171c4cececca4a53836ca9520deb0f953eca22c0d5ded2d77f6a4af029425`
+
+- `fingerprint-recovery-toolchain.mjs` `30afffa5cacf39e7097de240cb61429e80217a03010c6e5b560c71f48b0d1d39`
+
+- `run-supervised-recovery.mjs` `ed9ed464941d01e5f188b43732f299fb5cdafe211876ba8c30636367477c964a`
+- `recovery-caller.mjs` `8bb090ca207ebf16ed23a0bfac77d0dab002ca2b4223402a175b35b6edcec1d3`
 - `recovery-grant.mjs` `d21b08f1c4d7f4e83899a125cb91f0919c195b42f1231d0afb33a02ff8700139`
 - `continuation.mjs` `006b9b0ac8e0dfc8d355fcc5a89d1e27aeb57797e24e7693cc9ef66e2b7526b2`
-- `recovery-process.mjs` `497be15c3f7e8fe0f772817dcf853ddee85a6b7435d9f95b310d888db8203f38`
+- `recovery-process.mjs` `3ef1f0fec150d77dbcd2dee0eca1b392702c7599aa135bd2811847cddd292407`
 - `recovery-evidence.mjs` `ae3ecd58efdf742fc5e543a2b3326a41c0416ea096d75bdd8da6e72d107dc261`
 - `src/supervised-approval.ts` `5bfef8d2eb1666948157e0d8f8096274108bce5520bc320e4328e60e0876c887`
-- `Source collection` `226222099e8b798aacaeeb4e0ebd35902335972d3efa555c53e296f8f5e23671`
+- `Source collection` `c1cd2e84bff52a0ad4cdca86534a5b478071160c401f3698bc4bdafe15217f6e`
 - `verified-recovery-invocation.sh` `00a0f1ed7fb438099bddd1927bf7114f3621ddeb4b43a360714491cde60aba73`
-- `supervised-binding.mjs` `c626b5b3216189b2877b7a2ebe136c66c4bd7cd07c66c05d9d480a5901fd7e3c`
+- `supervised-binding.mjs` `b61bcf860903f9cdbf3c61603bea13fd1ccf268790829f6665e4ae3b070af693`
 - `supervised-staging-observer.mjs` `cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd`
 - `supervised-targets.mjs` `712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd`
-- `routed-providers.mjs` `1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333`
+- `routed-providers.mjs` `2fe482df2b90de92f895c1435ca8b33f66c30ccb416d3fe01b38a548b213e0d4`
 - Allocation manifest `55e8e18dfc8f47ee08a9c0f873f9f397db5d604e91887925d35cd6f2ffae379a`
 
 ## Master Gate correction tests
@@ -185,3 +182,37 @@ no leaks found; exit 0
 The launcher rejected shims for stat, id, dirname, realpath, sha256sum, git, ss, node and Wrangler without invoking them. Separate checks rejected wrong Node and Wrangler hashes. Both a redirected allocation manifest and a byte-identical SQLite/lock clone substituted at the original path were rejected before binding import or receipt creation. The original synthetic database and lock bytes were preserved. Missing original targets and a nonmatching evidence reference blocked admission. Changed, stale, incomplete or mismatched Teams recipient evidence blocked both admission and the direct send guard.
 
 The operational placement and live workflow recipient remain unverified. The allocation still lacks the original job-specific targets and the five scoped evidence references. This pass did not query the staging services, open the real D1, make an operational grant or receipt, change installation, release ownership, touch STOP or resume either handoff. Independent review and separate owner authorization remain required.
+
+## Pass 5 notification hold
+
+The private recovery binding rejects a grant containing a Teams send before provider initialization. Recovery credentials exclude the webhook and its provider transport rejects webhook resolution and POST. Normal production dispatch retains the existing webhook path.
+
+The certified dispatch helper couples notification to a workflow URL and its approved digest. The smallest follow-up seam is a recovery-only send callback behind the existing exact-card preflight and readback, alongside explicit adoption of a single exact existing card. The Graph callback must use a separately authorized delegated ChannelMessage.Send credential and deliver a chatMessage with an Adaptive Card attachment to the exact channel. Keep ChannelMessage.Read.All credentials restricted to reads and hold after any uncertain POST without a second send. Permission and consent were not verified and no tenant access was requested. The original workflow observation is historical evidence and cannot authorize Graph sending.
+
+### Final focused pass evidence
+
+The proposed v0.4.1 appendix uses the two reported historical cards as corroboration. Preserved approval, target and historical recipient records agree on credential reference, digest and destination. The cards alone cannot establish current trigger compatibility or identify a workflow ID. The proposal still needs a fresh human observation and formal owner decision. The production binding still denies a Teams effect.
+
+Node 24.14.1 ran the generated synthetic scenario from a detached certified worktree using `npm run test:offline -- test/supervised-recovery.generated.node.spec.ts -t 'with recovery caller'`. Three cases passed, 93 were filtered, exit 0. The cases exercised success, lost response with exact readback, and lost response without readback. The last case retained the unknown notification checkpoint and rejected replay. All admitted cases asserted one webhook request after the sending checkpoint. The synthetic transport did not contact Teams.
+
+`./node_modules/.bin/tsc --noEmit` exited 0 on certified main. `node --test test-fingerprint-recovery-toolchain.mjs` exited 0 with one case. A disposable offline `npm ci --offline --ignore-scripts --no-audit --no-fund` exited 0. After removing group and other write bits inside that disposable installation, the prototype generator emitted 113 package records and 12,130 file fingerprints. That initial output was diagnostic. The enforcement section below describes the subsequent change.
+
+### Toolchain enforcement
+
+The launcher independently pins the reviewed summary manifest and includes it and the verifier in the private source collection. The manifest is generated from the certified lockfile with Node 24.14.1 on Linux x64. It lists the resolved package and optional dependency relationships, package-lock metadata, and a SHA-256 over the deterministic complete relative-path and file-digest inventory. The full inventory can be regenerated by omitting `--summary`. A verifier compares the entire summary before loading TypeScript via its checked absolute entry point. The scanner guard checks the same closure immediately before invoking Wrangler through the pinned Node executable.
+
+Use a fresh disposable checkout. Install with `npm ci --offline --ignore-scripts --no-audit --no-fund`. Remove group and other write bits from that disposable installation and lockfile before running `node fingerprint-recovery-toolchain.mjs <absolute-checkout> --summary`. Compare the output to `recovery-toolchain-manifest.json`. This mode normalization applies only to the test installation.
+
+Checks reject linked or redirected package roots, shadow files in dependency lookup directories, group- or world-writable ancestors (apart from root-owned sticky directories), untrusted ownership, multiply linked files and file-inventory drift. The process admits root- or operator-owned paths. It relies on the trusted operator account and assumes no concurrent same-UID writer, including during the verification-to-execution interval. The checks are not a same-user filesystem sandbox. Operational installation and scanner proof remain out of scope. The closure follows the certified lock dependency graph and ordinary Node package resolution. A separate runtime execution trace of every Wrangler import was not taken.
+
+#### Pass 5 toolchain verification
+
+The compiler and Wrangler summary manifest reproduced byte-for-byte from two clean offline installs. Its digest is recorded above. The verifier admitted the protected disposable package tree and the fixed Node invocation of the verified Wrangler CLI reported 4.165.0. TypeScript compilation used `./node_modules/.bin/tsc --noEmit` on certified main and exited 0.
+
+Run the focused Node tests from the bundle with `node --test test-fingerprint-recovery-toolchain.mjs test-recovery-webhook-denial.mjs test-recovery-recipient.mjs test-recovery-process.mjs`. Eleven passed, none skipped, exit 0. The launcher PTY command above passed 57 cases with exit 0. Its certified test checkout used a real copy of the verified npm installation and had group/other write bits removed from the lockfile and installed dependency files and directories. The PTY adversarial cases prove denied admission happens before binding import. The standalone verifier tests additionally cover a missing dependency, linked package parent, dependency shadow, and hardlinked or symlinked package files.
+
+The certified five-file regression command above passed 151 tests, none skipped, exit 0. `node transfer-regression.mjs <disposable-certified-checkout>` exited 0. `git diff --cached --check` and `gitleaks git --staged --redact --no-banner` exited 0. Gitleaks found no leaks.
+
+The first unfiltered generated recovery run passed 128 cases and failed one inherited fixture case. The installer aligned the fixture source SHA to `b…b`, and the inherited wrong-candidate test also substituted `b…b`. The installer now selects a genuinely different SHA for the generated copy. No certified assertions or files changed.
+
+After regenerating the fixture in a clean detached checkout, `npm run test:offline -- test/support/continuation.node.spec.ts test/supervised-recovery.generated.node.spec.ts` passed all 129 cases (33 continuation and 96 generated suite), no filters or skips, exit 0 in 302.34 seconds. The independent certified regression command passed 151 tests in 248.42 seconds. These are local author-side results. The actual operator installation, workflow recipient observation and separate recovery authority remain pending.

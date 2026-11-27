@@ -12,7 +12,7 @@ export const startupEnvironment = (env, caPath) => ({
 });
 export async function withCredentials(parsed, token, caPath, work) {
   const credentials = {
-    ...select(parsed, ['MS_CLIENT_ID', 'MS_TENANT_ID', 'MS_CLIENT_SECRET', 'ARTICLE_WATCHER_STAGING_WP_AUTH', 'TEAMS_WEBHOOK_URL']),
+    ...select(parsed, ['MS_CLIENT_ID', 'MS_TENANT_ID', 'MS_CLIENT_SECRET', 'ARTICLE_WATCHER_STAGING_WP_AUTH']),
     [teamsKey]: token, NODE_EXTRA_CA_CERTS: caPath,
   };
   try { return await work(credentials); }

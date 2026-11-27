@@ -24,7 +24,10 @@ const point = "      await expect(handoff(second, 'wrong-order')).rejects.toThro
 assert.equal(text.split(marker).length, 2);
 assert.equal(text.split(point).length, 2);
 const body = readFileSync(new URL('supervised-recovery.fixture.inc', import.meta.url), 'utf8');
-const fixture = text.replace(marker, marker.replace("['terminal replay'", "['recovery caller', 'terminal replay'"))
+const fixture = text.replace(marker, marker.replace("['terminal replay'", "['recovery caller', 'recovery caller lost response with card', 'recovery caller lost response without card', 'terminal replay'"))
+  // Keep the inherited negative case distinct from the aligned synthetic SHA.
+  .replace("if (attack === 'wrong candidate') parsed.sourceSha = 'b'.repeat(40);",
+    "if (attack === 'wrong candidate') parsed.sourceSha = (parsed.sourceSha === 'b'.repeat(40) ? 'a' : 'b').repeat(40);")
   .replace('      let clock = time;', '      let clock = time;\n      let interruptPromotion = false;')
   .replace('        async verifyStaging() {\n          if (stagingLost)', "        async verifyStaging(phase) {\n          if (interruptPromotion && phase === 'promotion') clock += 31_000;\n          if (stagingLost)")
   .replace(point, body + '\n' + point);

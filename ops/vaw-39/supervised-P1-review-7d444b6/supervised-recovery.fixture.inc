@@ -1,4 +1,4 @@
-      if (scenario === 'recovery caller') {
+      if (scenario.startsWith('recovery caller')) {
         interruptPromotion = true;
         await handoff(first, 'interrupted');
         interruptPromotion = false;
@@ -110,7 +110,37 @@
           expect(await readFile(lockPath, 'utf8')).toBe(lockBytes);
           expect(await readDispatchRecoverySnapshot(allocation.db, key)).toEqual(original);
         }
-        expect(await invoke()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        let posts = 0;
+        const result = invoke(grantBytes, candidate => ({
+          ...candidate,
+          dispatchWordPressTeams(job) {
+            const transport = candidate.dispatchWordPressTeams(job);
+            return { ...transport, async request(url, init) {
+              if (url !== fixtureWebhook || init.method !== 'POST') return transport.request(url, init);
+              posts++;
+              expect(new Headers(init.headers).has('Authorization')).toBe(false);
+              const sending = await readDispatchRecoverySnapshot(allocation.db, key);
+              expect(sending.job?.notification_status).toBe('sending');
+              if (scenario === 'recovery caller lost response without card') throw new Error('Synthetic lost response');
+              const response = await transport.request(url, init);
+              if (scenario === 'recovery caller lost response with card') throw new Error('Synthetic lost response');
+              return response;
+            } };
+          },
+        }));
+        if (scenario === 'recovery caller lost response without card') {
+          await expect(result).rejects.toThrow('CONTINUATION_HELD');
+          expect(posts).toBe(1);
+          expect(channel).toHaveLength(0);
+          const held = await readDispatchRecoverySnapshot(allocation.db, key);
+          expect(held.job?.notification_status).toBe('unknown');
+          expect(held.journey?.state).not.toBe('awaiting_editor');
+          await expect(invoke()).rejects.toThrow();
+          expect(channel).toHaveLength(0);
+          return;
+        }
+        expect(await result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        expect(posts).toBe(1);
         expect((await readDispatchRecoverySnapshot(allocation.db, key)).journey?.state).toBe('awaiting_editor');
         expect(await readDispatchRecoverySnapshot(allocation.db, peerKey)).toEqual(peer);
         expect(channel).toHaveLength(1);

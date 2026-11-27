@@ -67,3 +67,18 @@ Final focused run exited 0 with 14 tests in 61.00 seconds. The fixture uses a 30
 - Focused fixture SHA-256 `bdc625d69f04e357d20a4d6fd543aa6e28d8e37493aef246434071570306576a`
 
 The next independent decision is whether to accept the tested core composition and authorize review of the exact operational caller and ordinary decision record. This commit does not release a real writer or authorize provider effects.
+
+## Execution-attempt transitions
+
+The grant moves from ISSUED to ACTIVE when its scope and fixed window validate. Human confirmation and a durable write-once receipt move ACTIVE to CONSUMED. Withdrawal or expiry before consumption terminates the grant as WITHDRAWN or EXPIRED. CONSUMED is terminal even if worker startup fails.
+
+- **Start → CONFIRMED.** Exact TTY confirmation under the pinned, active grant writes the private receipt. A refused or failed confirmation leaves execution unstarted. An ambiguous receipt write must be reconciled as potentially consumed before any further action.
+- **CONFIRMED → PREFLIGHTED.** The worker verifies receipt, source, authority and allocation, then reads staging and verifies the package, routes and provider state. The receipt and existing PASS evidence identify the admission. Preflight never releases ownership. Any mismatch or inconclusive read holds the attempt.
+- **PREFLIGHTED → STOPPED_OWNER_RECONCILED.** The certified release helper's reconciliation callback compares stopped writer, claim, lock, both snapshots and live effects under current authority and the 15-minute reserve. The existing release mutex and rechecked evidence identify the reconciliation. Any mismatch or uncertain settlement holds ownership and the attempt.
+- **STOPPED_OWNER_RECONCILED → OLD_OWNER_RELEASED.** The certified helper must return success after releasing the exact stopped lock. The lock and mutex filesystem state supply evidence. If release fails or its outcome is unclear, hold and inspect both before any new attempt.
+- **OLD_OWNER_RELEASED → NEW_OWNER_ACQUIRED.** Current authority and exclusive singleton ownership admit the callback under the new lock. A competing owner or failed acquisition holds the attempt. An ambiguous acquisition requires lock reconciliation.
+- **NEW_OWNER_ACQUIRED → EFFECTS_IN_PROGRESS.** The dispatcher matches the original approval and recovered checkpoint to the authorized attempt, rechecks peer and provider evidence, then adopts existing effects or executes permitted missing effects. Certified D1 events and intents record progress. Conflicts or uncertain writes hold the attempt and preserve the outstanding intent.
+- **EFFECTS_IN_PROGRESS → AWAITING_EDITOR.** The sole recovered result must be archived with required provider effects verified and terminal D1 evidence for the existing unpublished draft. Any failure or uncertain readback holds instead. Publication requires separate human action.
+- **Any nonterminal attempt state → HELD.** STOP, expiry, withdrawn authority, scope drift, ownership conflicts and uncertain provider effects stop further writes. Preserve the receipt, applicable locks and mutex, and existing D1 checkpoint and intents. HELD is terminal for the attempt. A later write requires fresh reconciliation and a separately authorized attempt. Never reuse the consumed receipt or automatically retry or roll back an uncertain effect.
+
+AWAITING_EDITOR is terminal for this attempt. These states describe existing evidence and require no new table.

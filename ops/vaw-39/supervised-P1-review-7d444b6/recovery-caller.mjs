@@ -187,10 +187,6 @@ export async function composeRecovery(mod, host, record, approval, git, grant, a
     const captures = [];
     const scoped = provider(job, inputs, denyWrite, captures);
     const peerProvider = provider(peer, peerInputs, denyWrite);
-    const workflow = await host.dispatchWordPressTeams(job).resolveWorkflowWebhook(teams.credentialReference, {
-      tenantId: setup.destination.tenant, teamId: setup.destination.team, channelId: setup.destination.channel,
-    });
-    requireMatch(sha(workflow.url) === teams.webhookSha256, 'RECOVERY_WORKFLOW_DRIFT');
     const [wp, wpPeer] = await Promise.all([scoped.inspect(), peerProvider.inspect()]);
     const routeObservation = await scoped.inspectRoute();
     const [draft] = routeObservation.matches;

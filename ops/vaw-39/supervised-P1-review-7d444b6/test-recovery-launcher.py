@@ -25,7 +25,7 @@ HEAD = '7402e775c952086493a4b38b08888c3d6c461e57'
 TREE = '9f7cb3773889b3fa92d033209690cfd079111907'
 REF = 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 NAME = 'run-supervised-recovery.mjs'
-FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs']
+FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs', 'fingerprint-recovery-toolchain.mjs', 'recovery-toolchain-manifest.json']
 
 
 
@@ -268,6 +268,39 @@ def test(case, tls_url, cert_path, wrong_cert):
                     loader.write_bytes(original)
         return
 
+    if case in ['compiler fingerprint', 'Wrangler dependency fingerprint', 'unexpected toolchain file', 'toolchain ancestor mode']:
+        with tempfile.TemporaryDirectory(prefix='offline-recovery-toolchain-') as path:
+            directory = Path(path)
+            args, _, marker, imported = fixture(directory, tls_url, cert_path)
+            modules = Path(ROOT) / 'node_modules'
+            paths = {
+                'compiler fingerprint': modules / 'typescript/lib/typescript.js',
+                'Wrangler dependency fingerprint': modules / '@cloudflare/kv-asset-handler/package.json',
+                'unexpected toolchain file': modules / 'typescript/lib/foreign.js',
+                'toolchain ancestor mode': modules / '@cloudflare',
+            }
+            target = paths[case]
+            original = target.read_bytes() if target.is_file() else None
+            old_mode = target.stat().st_mode if target.exists() else None
+            try:
+                if case == 'toolchain ancestor mode':
+                    target.chmod(0o777)
+                else:
+                    with target.open('ab') as stream:
+                        stream.write(b'\nthrow Error("UNVERIFIED_TOOLCHAIN_EXECUTED");')
+                rc, output = terminal(args)
+                assert rc != 0 and 'RECOVERY_TOOLCHAIN_' in output, output
+                assert 'UNVERIFIED_TOOLCHAIN_EXECUTED' not in output
+                assert not marker.exists() and not imported.exists()
+            finally:
+                if case == 'toolchain ancestor mode':
+                    target.chmod(old_mode)
+                elif original is None:
+                    target.unlink()
+                else:
+                    target.write_bytes(original)
+        return
+
     with tempfile.TemporaryDirectory(prefix='offline-recovery-launcher-') as path:
         directory = Path(path)
         args, grant, marker, imported = fixture(directory, tls_url, cert_path)
@@ -341,7 +374,8 @@ def test(case, tls_url, cert_path, wrong_cert):
             assert not marker.exists() and not imported.exists() and not receipt.exists()
             return
         if case in ['missing targets', 'changed target reference', 'changed recipient', 'stale recipient',
-                    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient']:
+                    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient',
+    'compiler fingerprint', 'Wrangler dependency fingerprint', 'unexpected toolchain file', 'toolchain ancestor mode']:
             code = 'RECOVERY_RECIPIENT_EVIDENCE'
             recipient = directory / 'recipient.json'
             if case == 'missing targets':
@@ -368,6 +402,19 @@ def test(case, tls_url, cert_path, wrong_cert):
                     grant['admission']['recipient']['digest'] = sha(recipient.read_bytes())
             save(directory/'grant.json', compact(grant))
             args[-3] = sha((directory/'grant.json').read_bytes())
+            rc, output = terminal(args)
+            assert rc != 0 and code in output, output
+            assert not marker.exists() and not imported.exists() and not receipt.exists()
+            return
+        if case in ['missing toolchain manifest', 'repinned toolchain manifest']:
+            manifest = directory / 'recovery-toolchain-manifest.json'
+            if case == 'missing toolchain manifest':
+                manifest.unlink()
+                code = 'RECOVERY_GUARD_OR_PROVIDER_HOLD'
+            else:
+                save(manifest, manifest.read_bytes() + b' ')
+                args[-2] = sha(compact(source_collection(directory)))
+                code = 'RECOVERY_TOOLCHAIN_MANIFEST_DIGEST'
             rc, output = terminal(args)
             assert rc != 0 and code in output, output
             assert not marker.exists() and not imported.exists() and not receipt.exists()
@@ -509,7 +556,9 @@ cases = FILES[1:] + ['supervised-binding.mjs', 'launcher hash', 'permissions', '
     'technical release', 'wrong trusted CA', 'missing CA', 'substituted CA', 'substituted environment',
     'missing loader', 'tampered loader', 'ignored source', 'hostile PATH', 'Node digest', 'Wrangler digest', 'physical clone', 'physical clone in place',
     'missing targets', 'changed target reference', 'changed recipient', 'stale recipient',
-    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient']
+    'wrong team', 'wrong channel', 'changed workflow', 'missing recipient',
+    'compiler fingerprint', 'Wrangler dependency fingerprint', 'unexpected toolchain file', 'toolchain ancestor mode',
+    'missing toolchain manifest', 'repinned toolchain manifest']
 os.environ['ARTICLE_WATCHER_TEAMS_READ_TOKEN'] = 'synthetic-delegation'
 with tempfile.TemporaryDirectory(prefix='offline-recovery-tls-') as path:
     cert, key = certificate(Path(path), 'approved')

@@ -9,7 +9,7 @@ function parseBody(body) {
 }
 
 /** Credentials are read only when an admitted transport actually runs. */
-export function routedProviders({ appAccessToken, connection, env, request = fetch, assertCurrent, readJsonBounded }) {
+export function routedProviders({ appAccessToken, connection, env, request = fetch, assertCurrent, readJsonBounded, recoveryOnly = false }) {
   const { site, tenant, drive, endpoint, team, channel, webhookSha256, appId } = connection;
   const drivePath = '/v1.0/drives/' + enc(drive);
   const itemPath = id => drivePath + '/items/' + enc(id);
@@ -46,6 +46,7 @@ export function routedProviders({ appAccessToken, connection, env, request = fet
     return request(url, withAuth(init, env.ARTICLE_WATCHER_STAGING_WP_AUTH));
   };
   function workflow() {
+    if (recoveryOnly) deny();
     const url = env.TEAMS_WEBHOOK_URL;
     if (!url || sha(url) !== webhookSha256 || new URL(url).protocol !== 'https:') deny();
     return url;

@@ -9,9 +9,11 @@ const source = new URL('../../../projects/current/article-watcher/src/', import.
 const sha = value => createHash('sha256').update(value).digest('hex');
 const requireBinding = (condition, code) => { if (!condition) throw new Error(code); };
 
-export async function openSupervisedBinding({ approval, record, assertCurrent, credentials, toolEnvironment, verifiedAllocation, tools }) {
+export async function openSupervisedBinding({ approval, record, assertCurrent, credentials, toolEnvironment, verifiedAllocation, tools, recoveryEffects }) {
   requireBinding(fileURLToPath(new URL('../', source)) === tools.applicationRoot + '/',
     'RECOVERY_BINDING_APPLICATION_CHECKOUT');
+  requireBinding(Array.isArray(recoveryEffects) && !recoveryEffects.includes('teams'),
+    'RECOVERY_GRAPH_SEND_AUTHORITY_REQUIRED');
   const targetModule = new URL('./supervised-targets.mjs', import.meta.url);
   requireBinding(sha(await readFile(targetModule)) === '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
     'VAW39_SUPERVISED_TARGET_SOURCE_DRIFT');
@@ -38,7 +40,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
 
   const env = credentials ?? process.env;
   requireBinding(env.MS_TENANT_ID === connection.tenant && env.MS_CLIENT_ID === connection.appId &&
-    env.MS_CLIENT_SECRET && env.ARTICLE_WATCHER_STAGING_WP_AUTH && env.TEAMS_WEBHOOK_URL &&
+    env.MS_CLIENT_SECRET && env.ARTICLE_WATCHER_STAGING_WP_AUTH &&
     env.NODE_EXTRA_CA_CERTS && env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'VAW39_SUPERVISED_CONNECTION_MISSING');
 
   // This local module supplies the already-established staging isolation and scanner
@@ -48,7 +50,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
     'VAW39_SUPERVISED_OBSERVER_SOURCE_DRIFT');
   const { observeStaging } = await import(observerModule);
   const providerModule = new URL('./routed-providers.mjs', import.meta.url);
-  requireBinding(sha(await readFile(providerModule)) === '1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333',
+  requireBinding(sha(await readFile(providerModule)) === '2fe482df2b90de92f895c1435ca8b33f66c30ccb416d3fe01b38a548b213e0d4',
     'VAW39_SUPERVISED_PROVIDER_SOURCE_DRIFT');
   const { routedProviders } = await import(providerModule);
   requireBinding(typeof observeStaging === 'function', 'VAW39_SUPERVISED_CURRENT_OBSERVERS_MISSING');
@@ -61,7 +63,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent, c
 
   await assertCurrent();
   const appAccessToken = await getGraphToken(env);
-  const providers = routedProviders({ appAccessToken, connection, env, assertCurrent, readJsonBounded });
+  const providers = routedProviders({ appAccessToken, connection, env, assertCurrent, readJsonBounded, recoveryOnly: true });
   let wordpressPrincipal;
   const principalReference = 'approved-staging-novamira-connection';
   const wordpress = createRoutedWordPressReader(site, providers.wordpress, {

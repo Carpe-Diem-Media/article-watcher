@@ -117,26 +117,32 @@ const configTargetsPath = resolve(userInfo().homedir, '.config/article-watcher/t
 const acceptedOriginalBinding = '0e2207f283c272890bbfb75bed2d66ab59789e262abaa63ba96a5bb80b262aaa';
 const approvalLoaderDigest = '5bfef8d2eb1666948157e0d8f8096274108bce5520bc320e4328e60e0876c887';
 const bindingFiles = {
-  'supervised-binding.mjs': 'c626b5b3216189b2877b7a2ebe136c66c4bd7cd07c66c05d9d480a5901fd7e3c',
-  'routed-providers.mjs': '1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333',
+  'supervised-binding.mjs': 'b61bcf860903f9cdbf3c61603bea13fd1ccf268790829f6665e4ae3b070af693',
+  'routed-providers.mjs': '2fe482df2b90de92f895c1435ca8b33f66c30ccb416d3fe01b38a548b213e0d4',
   'supervised-targets.mjs': '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
   'supervised-staging-observer.mjs': 'cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd',
-  'recovery-process.mjs': '497be15c3f7e8fe0f772817dcf853ddee85a6b7435d9f95b310d888db8203f38',
+  'recovery-process.mjs': '3ef1f0fec150d77dbcd2dee0eca1b392702c7599aa135bd2811847cddd292407',
   'replacement-provisioning.json': '727aed0e783581e35de71c05df1f3418244f3aa31148adf0c54e072bec813a48',
 };
-const privateNames = ['run-supervised-recovery.mjs', 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs'];
+const toolchainManifestDigest = '385171c4cececca4a53836ca9520deb0f953eca22c0d5ded2d77f6a4af029425';
+const privateNames = ['run-supervised-recovery.mjs', 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs', 'recovery-evidence.mjs',
+  'fingerprint-recovery-toolchain.mjs', 'recovery-toolchain-manifest.json'];
 
 const delegatedTokenKey = 'ARTICLE_WATCHER_TEAMS_READ_TOKEN';
-let inheritedToken = process.env[delegatedTokenKey];
-delete process.env[delegatedTokenKey];
+let inheritedToken;
 const wranglerAuth = {};
-for (const key of ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID']) {
-  if (process.env[key]) wranglerAuth[key] = process.env[key];
-  delete process.env[key];
-}
-
-const ambientStartup = new Set(['HOME', 'XDG_CONFIG_HOME', 'NODE_EXTRA_CA_CERTS']);
+const scopedKeys = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'];
+const ambientStartup = new Set(['HOME', 'XDG_CONFIG_HOME', 'NODE_EXTRA_CA_CERTS', delegatedTokenKey, ...scopedKeys]);
 for (const name of Object.keys(process.env)) if (!ambientStartup.has(name)) delete process.env[name];
+
+function captureCredentials() {
+  inheritedToken = process.env[delegatedTokenKey];
+  delete process.env[delegatedTokenKey];
+  for (const key of scopedKeys) {
+    if (process.env[key]) wranglerAuth[key] = process.env[key];
+    delete process.env[key];
+  }
+}
 
 async function main(args, inherited) {
   const [root, originalPath, bindingPath, grantPath, grantDigest, privateSourceDigest, ownerReference, envPath, nodeDigest] = args;
@@ -191,12 +197,13 @@ async function main(args, inherited) {
   };
   await verifySources();
   const require = createRequire(resolve(root, 'package.json'));
-  const pinnedTS = JSON.parse(git('show', 'HEAD:package-lock.json')).packages['node_modules/typescript'];
-  const installedTS = JSON.parse(readFileSync(require.resolve('typescript/package.json'), 'utf8'));
-  assert(installedTS.name === 'typescript' && installedTS.version === pinnedTS.version &&
-    /^sha512-/.test(pinnedTS.integrity), 'RECOVERY_TYPESCRIPT_VERSION');
-  const ts = require('typescript');
-  assert(ts.version === pinnedTS.version, 'RECOVERY_TYPESCRIPT_VERSION');
+  const manifestBytes = await privateBytes(resolve(directory, 'recovery-toolchain-manifest.json'));
+  assert(sha(manifestBytes) === toolchainManifestDigest, 'RECOVERY_TOOLCHAIN_MANIFEST_DIGEST');
+  const manifest = JSON.parse(manifestBytes);
+  const { verifyToolchain } = await import('./fingerprint-recovery-toolchain.mjs');
+  const { compiler, wrangler } = verifyToolchain(root, manifest);
+  captureCredentials();
+  const ts = require(compiler);
   const { readRecoveryGrant } = await import('./recovery-grant.mjs');
   const { composeRecovery, runRecovery } = await import('./recovery-caller.mjs');
   const { verifyPhysicalAllocation, verifyOriginalTargets, verifyRecipient } = await import('./recovery-evidence.mjs');
@@ -265,7 +272,6 @@ async function main(args, inherited) {
     assert(pem?.length, 'RECOVERY_CA_INVALID');
     return { env, fingerprints: pem.map(cert => new X509Certificate(cert).fingerprint256).sort().join(',') };
   };
-  const wrangler = resolve(root, 'node_modules/wrangler/wrangler-dist/cli.js');
   const manifestPath = resolve(dirname(bindingPath), 'trial-allocation.private.json');
   let allocation;
   const verifyTools = async grant => {
@@ -337,7 +343,11 @@ async function main(args, inherited) {
         async assertBaseline() { await verify(); await assertReceipt(); },
         async compose(grant, assertDecision) {
           const host = await openSupervisedBinding({ approval, record, assertCurrent: assertDecision, credentials, verifiedAllocation: allocation,
-            tools: { applicationRoot: root, node: process.execPath, wrangler, verify: () => verifyTools(grant) },
+            recoveryEffects: grant.subject.effects,
+            tools: { applicationRoot: root, node: process.execPath, wrangler, verify: async () => {
+              await verifyTools(grant);
+              assert(verifyToolchain(root, manifest).wrangler === wrangler, 'RECOVERY_TOOLCHAIN_DRIFT');
+            } },
             toolEnvironment: { ...process.env, ...inherited.wranglerAuth } });
           try {
             assert(host.databaseId === accepted.databaseId, 'RECOVERY_ALLOCATION_DRIFT');
