@@ -177,9 +177,10 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     if (manifest.featured.name) prepared.set(manifest.featured.name, manifest.featured.sha256);
     const snapshot = await verifyRoutedGraph(setup, namespace, accepted?.inventory ?? null, binding.graph(job),
       'full', accepted ? undefined : prepared);
-    requireScope(snapshot.inventory);
+    const inventory = accepted?.inventory ?? snapshot.inventory;
+    requireScope(inventory);
     const evidence = { checkpoint, manifestDigest, rowDigest, ctaDigest: parsedCta,
-      contractDigest: manifest.contractDigest, inventory: snapshot.inventory };
+      contractDigest: manifest.contractDigest, inventory };
     requireScope(!accepted || isDeepStrictEqual(accepted, evidence));
     const { article } = await verifyRoutedReadyPackage(setup, evidence, row, checkpoint, route, snapshot, provenance);
     const parsed = parseAdvertorial(article.text);

@@ -369,7 +369,7 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
   const preparedBytes = await load(ready.id, inventory?.artifacts ?? []);
   const [rawAfter, readyAfter] = await checkHierarchy();
   check(rawFolder.eTag === rawAfter.eTag && readyFolder.eTag === readyAfter.eTag, 'GRAPH_FOLDER_REVISION_CHANGED');
-  return { originals: originalBytes, prepared: preparedBytes, inventory };
+  return { originals: originalBytes, prepared: preparedBytes, ...(preparedDigests && { inventory }) };
 }
 
 function approvedEntries(bytes: string, authority: Authority, databaseId: string): Target[] {
