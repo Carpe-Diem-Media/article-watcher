@@ -366,7 +366,7 @@ export class LocalArticleJourney {
     return this.verifyReleasedPackage('archived');
   }
 
-  async ingest(options?: { now: () => number }) {
+  async ingest(options?: { now: () => number; wordpressOnly?: boolean }) {
     const row = await this.row();
     if (['awaiting_editor', 'schedule_requested', 'scheduled', 'published'].includes(row.state)) {
       await this.verifyArchivedPackage();
@@ -382,6 +382,7 @@ export class LocalArticleJourney {
     }
     const job = await importPreparedArticle(this.env, this.client, {
       key: this.key, digest: row.manifest_digest!, article, image, readyFolder: this.ready, archiveFolder: this.archive,
+      wordpressOnly: options?.wordpressOnly,
       featuredImageWaived: 'waiver' in manifest.featured && Boolean(manifest.featured.waiver.trim()),
       requestedDate: manifest.publication.exception || (options &&
         evaluatePublication(manifest.publication.requested ?? undefined, options.now()).exception)
