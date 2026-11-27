@@ -66,10 +66,11 @@ async function fixture(company = 'company-1', routed?: { company: string; job: s
   });
   const transport = { graph: request, transfer, transferOrigins: ['https://files.sharepoint.com'] };
   const authorize = vi.fn(async (bound: ReadySetup) => { expect(bound).toEqual(setup); });
-  const storage = routed ? createRoutedTrustedReadyGraphStorage(setup, transport, authorize)
+  const hierarchy = vi.fn(async () => {});
+  const storage = routed ? createRoutedTrustedReadyGraphStorage(setup, transport, authorize, hierarchy)
     : createTrustedReadyGraphStorage(setup, transport);
   const assertOwner = vi.fn(async () => {});
-  return { setup, storage, request, transfer, source, assertOwner, authorize };
+  return { setup, storage, request, transfer, source, assertOwner, authorize, hierarchy };
 }
 
 it.each(['company-1', 'company-2'])('reads only the bound RAW folder and exact originals for %s', async company => {
@@ -162,9 +163,27 @@ it.each([
   await f.storage.createReadyFile(f.setup, approvedName, rawImage, f.assertOwner);
   expect(await f.storage.readReady(f.setup, approvedName)).toEqual(rawImage);
   expect(f.writes()).toBe(1);
-  expect(f.authorize).toHaveBeenCalledTimes(f.request.mock.calls.length + f.transfer.mock.calls.length);
+  expect(f.hierarchy).toHaveBeenCalledTimes(2);
   expect(f.request.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url))
     .toEqual([expect.stringContaining('/items/' + f.setup.ready.id + ':/' + approvedName + ':/createUploadSession')]);
+});
+
+it('rejects ownership lost during the final hierarchy read without PUT or adopting matching content', async () => {
+  const f = await writableFixture('company-1', { company: 'onderwys-test-1', job: 'vaw-39-onderwys-test-001' });
+  const bytes = new TextEncoder().encode('matching bytes deposited by another writer');
+  let owned = true;
+  f.hierarchy.mockImplementationOnce(async () => {}).mockImplementationOnce(async () => {
+    owned = false;
+    f.files.set('READY', { id: 'competing-marker', name: 'READY', eTag: 'v1', size: bytes.length, file: {},
+      parentReference: { id: f.setup.ready.id, driveId: 'drive' }, bytes });
+  });
+  f.assertOwner.mockImplementation(async () => {
+    if (!owned) throw new Error('OWNERSHIP_LOST');
+  });
+  await expect(f.storage.createReadyFile(f.setup, 'READY', bytes, f.assertOwner))
+    .rejects.toThrow(DefinitiveReadyCreateError);
+  expect(f.writes()).toBe(0);
+  expect(f.transfer).not.toHaveBeenCalled();
 });
 
 const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');

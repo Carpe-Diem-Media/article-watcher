@@ -138,6 +138,27 @@ async function createPrivate(path: string, bytes: string, directory: string) {
   await syncDirectory(directory);
 }
 
+async function readProducerRecord(path: string, scope: string, setup: ReadySetup, producerKey: KeyObject) {
+  let text: string;
+  try { text = await readPrivate(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  const record = checked<ProducerRecord>(JSON.parse(text), producerKey);
+  if (record.kind !== 'article-watcher-producer-v1' || record.scope !== scope ||
+      record.checkpoint.key !== preparedArticleKey(setup.company, setup.job) ||
+      record.checkpoint.setupDigest !== digest(setup) || record.databaseId !== setup.databaseId ||
+      record.sourceSha !== setup.sourceSha || record.rowDigest !== checkpointRowDigest(record.checkpoint))
+    fail('JOURNAL_BINDING_INVALID');
+  return record;
+}
+
+/** Reads the immutable producer record without taking a producer lock. */
+export async function readFileProducerRecord(directory: string, setup: ReadySetup, producerKey: KeyObject) {
+  await privateDirectory(directory);
+  if (producerKey.type !== 'public') fail('PRODUCER_TRUST_KEY_INVALID');
+  const scope = digest({ databaseId: setup.databaseId, company: setup.company, job: setup.job });
+  return readProducerRecord(join(directory, scope + '.journal'), scope, setup, producerKey);
+}
+
 /** Local pilot only: all writers share one private filesystem directory. Failed runs retain the lock. */
 export function createFileProducerSession(options: {
   directory: string; setup: ReadySetup; producerKey: KeyObject;
@@ -167,13 +188,8 @@ export function createFileProducerSession(options: {
     };
     const read = async () => {
       await assertOwner();
-      let text: string;
-      try { text = await readPrivate(journalPath); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
-      const payload = checked<ProducerRecord>(JSON.parse(text), options.producerKey);
-      if (payload.kind !== 'article-watcher-producer-v1' || payload.scope !== scope || payload.checkpoint.key !== key ||
-          payload.checkpoint.setupDigest !== digest(setup) || payload.databaseId !== setup.databaseId ||
-          payload.sourceSha !== setup.sourceSha || payload.rowDigest !== checkpointRowDigest(payload.checkpoint)) fail('JOURNAL_BINDING_INVALID');
+      const payload = await readProducerRecord(journalPath, scope, setup, options.producerKey);
+      if (!payload) return null;
       await options.validateCheckpoint(payload.checkpoint, payload.proof, 'read');
       return structuredClone(payload.checkpoint);
     };

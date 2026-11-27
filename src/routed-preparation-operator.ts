@@ -6,6 +6,7 @@ import { createFileProducerSession, type ProducerRecord, type SignedReceipt } fr
 import { createRoutedTrustedReadyGraphStorage, type TrustedReadyGraphTransport } from './trusted-ready-graph';
 import { RoutePackages, type RoutePackageAuthority } from './routing/route-package';
 import { routedStagingReceiptDigest, type RoutedAdmission } from './routed-staging-authority';
+import { verifyRoutedGraph } from './staging-preflight';
 import { createRoutedStagingPreflight } from './routed-staging-preflight';
 import type { ReviewDecision } from './local-article-journey';
 import { parsePromotionCtaLines } from './promo-cta';
@@ -78,7 +79,11 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
   const storage = createRoutedTrustedReadyGraphStorage(setup, options.transport, async bound => {
     if (!isDeepStrictEqual(bound, setup)) throw new Error('ROUTED_PREPARATION_BINDING_INVALID');
     await assertCurrent();
-  });
+  }, () => verifyRoutedGraph(setup, admission.namespace, null, {
+    tenant: setup.destination.tenant,
+    request: (url, init) => options.transport.graph(String(url), init),
+    download: () => Promise.reject(new Error('Hierarchy verification cannot download content')),
+  }, 'hierarchy'));
   const exclusive = createFileProducerSession({
     directory: options.directory,
     setup,
@@ -120,7 +125,7 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
       if (!Number.isSafeInteger(preparationStartedAt) || preparationStartedAt < currentPass.acceptedAt)
         throw new Error('ROUTED_PREPARATION_CHRONOLOGY_INVALID');
       const decision = structuredClone(await options.requestDecision(structuredClone(candidate)));
-      if (decision.action !== 'approve' || decision.actor !== setup.editor || !decision.reason.trim() ||
+      if ((decision.action !== 'approve' && decision.action !== 'reject') || decision.actor !== setup.editor || !decision.reason.trim() ||
           decision.binding.admissionMode !== 'route-aware-v2' || decision.binding.routeDecisionDigest !== admission.route.decisionDigest ||
           decision.binding.companyId !== setup.company || decision.binding.jobId !== setup.job ||
           decision.binding.revision !== setup.editorialRevision) throw new Error('ROUTED_EDITOR_BINDING_INVALID');

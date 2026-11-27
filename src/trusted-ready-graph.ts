@@ -92,18 +92,19 @@ export function createRoutedTrustedReadyGraphStorage(
   setup: ReadySetup,
   transport: TrustedReadyGraphTransport,
   authorizeRouted: (setup: ReadySetup) => Promise<void>,
+  verifyHierarchy: () => Promise<unknown>,
 ): PreparationStorage {
   const [article, image] = setup.originals;
   const extension = image?.name.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase();
   requireThat(setup.admissionMode === 'route-aware-v2' && isKey(setup.company) && isKey(setup.job) &&
-    typeof authorizeRouted === 'function', 'Routed preparation authority is required');
+    typeof authorizeRouted === 'function' && typeof verifyHierarchy === 'function', 'Routed preparation authority is required');
   requireThat(article && /\.(txt|md|rtf|docx)$/i.test(article.name) && extension &&
     'sourceId' in setup.featured && setup.featured.sourceId === image.id, 'Routed article or selected image is invalid');
-  return bindStorage(setup, transport, extension, authorizeRouted);
+  return bindStorage(setup, transport, extension, authorizeRouted, verifyHierarchy);
 }
 
 function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, extension: string,
-  authorizeRouted?: (setup: ReadySetup) => Promise<void>): PreparationStorage {
+  authorizeRouted?: (setup: ReadySetup) => Promise<void>, verifyHierarchy?: () => Promise<unknown>): PreparationStorage {
   setup = structuredClone(setup);
   const transport: TrustedReadyGraphTransport = {
     transferOrigins: [...supplied.transferOrigins],
@@ -117,6 +118,13 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
       try { return await supplied.transfer(url, { ...init, signal: AbortSignal.timeout(30_000) }); }
       catch { throw new Error('Graph transfer outcome is uncertain'); }
     },
+  };
+  const authorizeMutation = async (assertOwner: () => Promise<void>) => {
+    if (authorizeRouted) {
+      await authorizeRouted(structuredClone(setup));
+      await verifyHierarchy!();
+    }
+    await assertOwner();
   };
   const ids = [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, setup.destination.archiveParent,
     ...setup.originals.map(file => file.id)];
@@ -275,9 +283,9 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
       // establish a successful content commit, even if another file appears.
       let uploadUrl: string;
       try {
-        await assertOwner();
-        const response = await transport.graph(itemPath(setup, setup.ready.id) + ':/' + segment(name) + ':/createUploadSession', {
-          method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+        await authorizeMutation(assertOwner);
+        const response = await supplied.graph(itemPath(setup, setup.ready.id) + ':/' + segment(name) + ':/createUploadSession', {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail' } }),
         });
         if (!response.ok) throw new Error();
@@ -288,22 +296,22 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
       }
       try { await checkedFolder(setup.ready.id); }
       catch { throw new DefinitiveReadyCreateError('Graph READY folder changed before upload'); }
-      try { await assertOwner(); }
+      try { await authorizeMutation(assertOwner); }
       catch { throw new DefinitiveReadyCreateError('Active producer session rejected content upload'); }
-      let failure: unknown;
+      let failure: Error | undefined;
+      let upload: Response | undefined;
       try {
-        const upload = await transport.transfer(uploadUrl, {
-          method: 'PUT', redirect: 'error', headers: { 'Content-Range': `bytes 0-${bytes.length - 1}/${bytes.length}` },
+        upload = await supplied.transfer(uploadUrl, {
+          method: 'PUT', redirect: 'error', signal: AbortSignal.timeout(30_000), headers: { 'Content-Range': `bytes 0-${bytes.length - 1}/${bytes.length}` },
           body: Uint8Array.from(bytes),
         });
-        if (upload.status !== 200 && upload.status !== 201) {
-          const message = `Graph create-only upload failed with HTTP ${upload.status}`;
-          if (upload.status !== 408 && upload.status < 500) throw new DefinitiveReadyCreateError(message);
-          throw new Error(message);
-        }
-      } catch (error) {
-        if (error instanceof DefinitiveReadyCreateError) throw error;
-        failure = error;
+      } catch {
+        failure = new Error('Graph transfer outcome is uncertain');
+      }
+      if (upload && upload.status !== 200 && upload.status !== 201) {
+        const message = `Graph create-only upload failed with HTTP ${upload.status}`;
+        if (upload.status !== 408 && upload.status < 500) throw new DefinitiveReadyCreateError(message);
+        failure = new Error(message);
       }
       const readback = await readReady(name);
       if (readback && digest(readback) === digest(bytes)) return;
