@@ -89,7 +89,7 @@ The existing grant, receipt, lock, mutex and D1 evidence record these boundaries
 - `recovery-process.mjs` `497be15c3f7e8fe0f772817dcf853ddee85a6b7435d9f95b310d888db8203f38`
 - `recovery-evidence.mjs` `ae3ecd58efdf742fc5e543a2b3326a41c0416ea096d75bdd8da6e72d107dc261`
 - `src/supervised-approval.ts` `5bfef8d2eb1666948157e0d8f8096274108bce5520bc320e4328e60e0876c887`
-- `Source collection` `c2d704025429cb9d4761dbfbe24c0c68083df1ba1933a41376a20be20c0b45f4`
+- `Source collection` `226222099e8b798aacaeeb4e0ebd35902335972d3efa555c53e296f8f5e23671`
 - `verified-recovery-invocation.sh` `00a0f1ed7fb438099bddd1927bf7114f3621ddeb4b43a360714491cde60aba73`
 - `supervised-binding.mjs` `c626b5b3216189b2877b7a2ebe136c66c4bd7cd07c66c05d9d480a5901fd7e3c`
 - `supervised-staging-observer.mjs` `cd945f9c6a853860122066a628c786290cea706c4a661e412ff774d6e8a740dd`
