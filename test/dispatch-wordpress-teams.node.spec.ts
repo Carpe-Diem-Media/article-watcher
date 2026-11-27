@@ -442,7 +442,10 @@ describe('WordPress and Teams dispatch adapter', () => {
     expect(h.writes()).toBe(0);
   });
 
-  it.each([false, true])('runs the pinned singleton and holds a duplicate dispatch (uncertain draft: %s)', async unresolved => {
+  it.each(['lost upload', 'uncertain draft', 'expired upload intent'] as const)(
+    'runs the pinned singleton with %s', async scenario => {
+    const unresolved = scenario === 'uncertain draft';
+    const expireDuringIntent = scenario === 'expired upload intent';
     const fixture = await createPinnedRouteFixture();
     try {
       const prepared = await fixture.prepare();
@@ -451,6 +454,22 @@ describe('WordPress and Teams dispatch adapter', () => {
       const image = fixture.readyBytes.get(manifest.featured.name)!;
       let active: ReturnType<typeof harness> | undefined;
       const dispatch = () => fixture.dispatch({
+        db: {
+          ...fixture.db,
+          prepare(sql) {
+            const statement = fixture.db.prepare(sql);
+            if (!expireDuringIntent || !sql.includes('INSERT INTO local_article_events')) return statement;
+            return { bind(...values: unknown[]) {
+              const bound = statement.bind(...values);
+              if (values[1] !== 'dispatch:wordpress:upload') return bound;
+              return { async run() {
+                const result = await bound.run();
+                fixture.expireAttempt();
+                return result;
+              } } as D1PreparedStatement;
+            } } as D1PreparedStatement;
+          },
+        },
         bind: async (entry, guard, site) => {
           active ??= harness(entry, inputsFor(entry, image, manifest.featured.name, manifest.featured.sourceId,
             manifest.featured.sourceETag, canonical), {
@@ -472,12 +491,17 @@ describe('WordPress and Teams dispatch adapter', () => {
           .bind(prepared.key).first()).toMatchObject({
           status: 'needs_attention', wp_post_id: null, last_error: expect.stringContaining('manual review'),
         });
+      } else if (expireDuringIntent) {
+        expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held',
+          job: { wp_post_id: 101, wp_attachment_id: null, media_status: 'needs_attention' } } }]);
+        expect(await fixture.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
+          .bind(prepared.key, 'dispatch:wordpress:upload').first()).toBeTruthy();
       } else {
         expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'wordpress_ready',
           job: { wp_post_id: 101, wp_attachment_id: 201, media_status: 'attached' } } }]);
       }
-      expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
-      expect(active!.writes()).toBe(unresolved ? 1 : 3);
+      if (!expireDuringIntent) expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+      expect(active!.writes()).toBe(unresolved || expireDuringIntent ? 1 : 3);
       expect(active!.calls.every(call => call.url === fixture.setup.destination.wpEndpoint)).toBe(true);
       expect(fixture.effects()).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0, archive: 0 });
     } finally {

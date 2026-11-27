@@ -436,17 +436,23 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
             assetId = approvedAsset;
           } else {
             requireMatch(provider.uploadRouteMedia, 'Routed media requires a conditional upload');
-            assetId = await provider.uploadRouteMedia(structuredClone(binding), name, bytes.slice(), () => guard('media', async () => {
-              requireMatch((await observe())?.kind === 'absent', 'Definitive routed media absence required before upload');
-            }).then(() => recordWordPressIntent('upload', postId)));
+            assetId = await provider.uploadRouteMedia(structuredClone(binding), name, bytes.slice(), async () => {
+              await recordWordPressIntent('upload', postId);
+              await guard('media', async () => {
+                requireMatch((await observe())?.kind === 'absent', 'Definitive routed media absence required before upload');
+              });
+            });
             requireMatch(Number.isSafeInteger(assetId) && assetId > 0, 'Invalid routed upload identity');
           }
-          await attach(structuredClone(binding), assetId, () => guard('media', async () => {
-            const media = await observe();
-            requireMatch(media?.kind === 'unattached' && media.assetId === assetId,
-              approvedAsset === undefined ? 'Newly uploaded media identity changed before attachment' :
-                'Approved existing media identity changed before attachment');
-          }).then(() => recordWordPressIntent('attach', postId, assetId)));
+          await attach(structuredClone(binding), assetId, async () => {
+            await recordWordPressIntent('attach', postId, assetId);
+            await guard('media', async () => {
+              const media = await observe();
+              requireMatch(media?.kind === 'unattached' && media.assetId === assetId,
+                approvedAsset === undefined ? 'Newly uploaded media identity changed before attachment' :
+                  'Approved existing media identity changed before attachment');
+            });
+          });
           const attached = await observe();
           requireMatch(attached?.kind === 'attached' && attached.assetId === assetId,
             'Routed media attachment could not be verified');
