@@ -1,10 +1,76 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { constants, existsSync, readFileSync } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { userInfo } from 'node:os';
+import { createInterface } from 'node:readline';
+import { isatty } from 'node:tty';
 import { createRequire, registerHooks } from 'node:module';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { composeRecovery, runRecovery } from './recovery-caller.mjs';
-import { noStop, privateBytes, requireRecovery as assert, sha } from './recovery-grant.mjs';
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+function assert(condition, code) { if (!condition) throw new Error(code); }
+async function privateDirectory(path) {
+  const info = await lstat(path);
+  assert(await realpath(path) === path && info.isDirectory() && info.uid === process.getuid() &&
+    (info.mode & 0o7777) === 0o700, 'RECOVERY_PRIVATE_DIRECTORY');
+}
+async function noStop(directory) {
+  for (const marker of ['STOP', 'WITHDRAWN']) {
+    const info = await lstat(resolve(directory, marker)).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    assert(!info, 'RECOVERY_STOPPED');
+  }
+}
+async function privateBytes(path) {
+  await privateDirectory(dirname(path));
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    assert(info.isFile() && info.nlink === 1 && info.uid === process.getuid() &&
+      (info.mode & 0o7777) === 0o600 && info.size > 0 && info.size <= 262144, 'RECOVERY_PRIVATE_FILE');
+    const bytes = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    assert(bytesRead === info.size, 'RECOVERY_PRIVATE_FILE');
+    return bytes.subarray(0, bytesRead);
+  } finally { await handle.close(); }
+}
+
+async function confirmHuman(grant, pin, privateSourceDigest, verify) {
+  const { uid, username } = userInfo();
+  assert(uid > 0 && uid === process.getuid() && uid === process.geteuid() &&
+    uid === grant.osOperator.uid && username === grant.osOperator.username, 'RECOVERY_OPERATOR_IDENTITY');
+  assert(isatty(process.stdin.fd) && isatty(process.stdout.fd), 'RECOVERY_TTY_REQUIRED');
+  const prompt = `CONFIRM ${grant.subject.key} ${grant.owner.reference} ${pin.digest}`;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise(resolve => {
+    terminal.once('close', () => resolve(undefined));
+    terminal.once('SIGINT', () => terminal.close());
+    terminal.question(
+      'Verify the separate Plane decision author, recovery scope, operator mapping and approval time.\n' +
+      `Owner: ${grant.owner.actor}, approved: ${grant.owner.approvedAt}\n` +
+      `Operator: ${grant.operator} (${username}, UID ${uid})\n` +
+      `Draft ${grant.subject.postId}, attachment ${grant.subject.attachmentId}, effects: ${grant.subject.effects.join(', ')}\n` +
+      `Window: ${new Date(grant.startsAt).toISOString()} to ${new Date(grant.expiresAt).toISOString()}\n` +
+      'Then type this exact line:\n' + prompt + '\n> ', resolve);
+  }).finally(() => terminal.close());
+  assert(answer === prompt, 'RECOVERY_CONFIRMATION_DENIED');
+  await verify();
+  const directory = dirname(pin.path);
+  const receiptPath = resolve(directory, `confirmation-${grant.subject.lockDigest}.json`);
+  const receipt = JSON.stringify({ kind: 'supervised-recovery-confirmation-v1', operator: grant.operator,
+    uid, username, confirmedAt: new Date().toISOString(), stdinTTY: true, stdoutTTY: true,
+    ownerDecision: grant.owner.reference, grantDigest: pin.digest, privateSourceDigest,
+    ...Object.fromEntries(['key', 'postId', 'attachmentId', 'lockDigest', 'claimDigest', 'priorAttemptId', 'effects']
+      .map(key => [key, grant.subject[key]])), startsAt: grant.startsAt, expiresAt: grant.expiresAt });
+  const file = await open(receiptPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { await file.writeFile(receipt); await file.sync(); } finally { await file.close(); }
+  const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await parent.sync(); } finally { await parent.close(); }
+  return async () => assert(sha(await privateBytes(receiptPath)) === sha(receipt), 'RECOVERY_CONFIRMATION_CHANGED');
+}
 
 const accepted = {
   sourceSha: '7402e775c952086493a4b38b08888c3d6c461e57',
@@ -39,15 +105,20 @@ const bindingFiles = {
 const privateNames = ['run-supervised-recovery.mjs', 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs'];
 
 async function main(args) {
-  const [root, originalPath, bindingPath, grantPath, grantDigest, privateSourceDigest] = args;
-  assert(args.length === 6 && [root, originalPath, bindingPath, grantPath].every(isAbsolute) &&
+  const [root, originalPath, bindingPath, grantPath, grantDigest, privateSourceDigest, ownerReference, envPath] = args;
+  assert(args.length === 8 && [root, originalPath, bindingPath, grantPath, envPath].every(isAbsolute) &&
     /^[0-9a-f]{64}$/.test(privateSourceDigest) && bindingPath === resolve(dirname(bindingPath), 'supervised-binding.mjs'),
     'RECOVERY_USAGE');
+  assert(process.versions.node.split('.')[0] === '24', 'RECOVERY_NODE_VERSION');
+  assert(isatty(process.stdin.fd) && isatty(process.stdout.fd), 'RECOVERY_TTY_REQUIRED');
   const git = (...words) => execFileSync('git', ['-C', root, ...words], { encoding: 'utf8' });
   const source = pathToFileURL(resolve(root, 'src') + '/');
   const directory = dirname(fileURLToPath(import.meta.url));
   const verifySources = async () => {
-    await noStop(directory);
+    for (const dir of [directory, dirname(bindingPath), dirname(originalPath), dirname(grantPath)]) {
+      await privateDirectory(dir);
+      await noStop(dir);
+    }
     assert(git('rev-parse', 'HEAD').trim() === accepted.sourceSha &&
       git('rev-parse', 'HEAD^{tree}').trim() === accepted.sourceTree &&
       !git('status', '--porcelain', '--untracked-files=no').trim() &&
@@ -60,7 +131,15 @@ async function main(args) {
     }
   };
   await verifySources();
-  const ts = createRequire(resolve(root, 'package.json'))('typescript');
+  const require = createRequire(resolve(root, 'package.json'));
+  const pinnedTS = JSON.parse(git('show', 'HEAD:package-lock.json')).packages['node_modules/typescript'];
+  const installedTS = JSON.parse(readFileSync(require.resolve('typescript/package.json'), 'utf8'));
+  assert(installedTS.name === 'typescript' && installedTS.version === pinnedTS.version &&
+    /^sha512-/.test(pinnedTS.integrity), 'RECOVERY_TYPESCRIPT_VERSION');
+  const ts = require('typescript');
+  assert(ts.version === pinnedTS.version, 'RECOVERY_TYPESCRIPT_VERSION');
+  const { readRecoveryGrant } = await import('./recovery-grant.mjs');
+  const { composeRecovery, runRecovery } = await import('./recovery-caller.mjs');
   registerHooks({
     resolve(specifier, context, next) {
       if (specifier.startsWith('.') && context.parentURL?.startsWith(source.href)) {
@@ -90,13 +169,30 @@ async function main(args) {
     'routing/lifecycle', 'routing/store', 'routing/policy', 'routing/route-package', 'staging-preflight',
     'trusted-ready-provider', 'routed-pass-store',
   ].map(src)));
+  const pin = { path: grantPath, digest: grantDigest };
+  const expected = { ownerActor: record.owner.actor, operator: record.operator, ownerReference,
+    subject: { ...accepted, privateSourceDigest } };
+  assert(![record.owner.reference, ...record.jobs.map(({ setup }) => setup.decision),
+    'https://app.plane.so/symphony-development/browse/VAW-39#comment-84a65bf2-cebb-4db8-acc3-59b6960b6bda',
+    'https://app.plane.so/symphony-development/browse/VAW-39#comment-e316ed56-9fb5-48b1-93c8-ca3a2d9ea01a',
+    'https://app.plane.so/symphony-development/browse/VAW-39#comment-2f8156e3-c557-40a8-89e1-97bb31de14fc',
+    'https://app.plane.so/symphony-development/browse/VAW-39#comment-a05f1da0-fba1-4be5-bd9a-2e0da1fa83d8']
+    .includes(ownerReference), 'RECOVERY_OWNER_REFERENCE');
+  const verify = async () => {
+    await verifySources();
+    await readSupervisedApproval(approval);
+    return readRecoveryGrant(pin, expected, Date.now);
+  };
+  const grant = await verify();
+  const receipt = await confirmHuman(grant, pin, privateSourceDigest, verify);
+  await verify();
+  await receipt();
+  await privateBytes(envPath);
+  process.loadEnvFile(envPath);
   const { openSupervisedBinding } = await import(pathToFileURL(bindingPath).href);
-  return runRecovery({ path: grantPath, digest: grantDigest }, {
-    core: mod, now: Date.now,
-    expected: { ownerActor: record.owner.actor, operator: record.operator, subject: { ...accepted, privateSourceDigest },
-      excludedReferences: [record.owner.reference, ...record.jobs.map(({ setup }) => setup.decision),
-        'https://app.plane.so/symphony-development/browse/VAW-39#comment-f36df16c-af95-4eb3-b33b-9a8d73753745'] },
-    async assertBaseline() { await verifySources(); await readSupervisedApproval(approval); },
+  return runRecovery(pin, {
+    core: mod, now: Date.now, expected,
+    async assertBaseline() { await verify(); await receipt(); },
     async compose(grant, assertDecision) {
       const host = await openSupervisedBinding({ approval, record, assertCurrent: assertDecision });
       try {

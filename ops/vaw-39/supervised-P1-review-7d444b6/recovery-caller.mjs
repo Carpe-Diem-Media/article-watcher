@@ -19,7 +19,7 @@ export async function runRecovery(pin, context) {
   const composed = await context.compose(grant, assertDecision);
   try {
     return await continueHeldDispatch(context.core, composed.dependencies, {
-      directory: composed.directory, key: decision.key, peerKey: decision.peerKey, decision, assertDecision,
+      directory: composed.directory, key: decision.key, peerKey: decision.peerKey, decision, assertDecision, operator: grant.operator,
       observe: composed.observe,
     });
   } finally { await composed.close(); }
@@ -231,6 +231,7 @@ export async function composeRecovery(mod, host, record, approval, git, grant, a
   });
   return { directory: host.dispatchDirectory, close: host.close, observe,
     dependencies: {
+      originalApproval: JSON.stringify([originalEntry(job)]),
       db, now: host.now, databaseId: approval.databaseId, sourceSha: approval.sourceSha, routing,
       routedHandoff: true, supervisedRelease: provenance,
       async verifyAuthority(bytes, attempt, selected, effect) {

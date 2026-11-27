@@ -90,12 +90,14 @@ export async function readRecoveryGrant(pin, expected, now) {
   const grant = JSON.parse(serialized);
   assert(serialized === JSON.stringify(grant) || serialized === JSON.stringify(grant) + '\n',
     'RECOVERY_GRANT_ENCODING');
-  assert(exact(grant, ['kind', 'owner', 'operator', 'subject', 'attemptId', 'startsAt', 'expiresAt', 'writerSettled']) &&
+  assert(exact(grant, ['kind', 'owner', 'operator', 'subject', 'attemptId', 'startsAt', 'expiresAt', 'writerSettled', 'osOperator']) &&
     grant.kind === 'supervised-recovery-v1' && grant.writerSettled === true &&
     grant.operator === expected.operator && text(grant.operator) &&
     exact(grant.owner, ['actor', 'reference', 'approvedAt']) && grant.owner.actor === expected.ownerActor &&
     /^https:\/\/app\.plane\.so\/symphony-development\/browse\/VAW-39#comment-[a-f0-9-]{36}$/.test(grant.owner.reference) &&
-    !expected.excludedReferences.includes(grant.owner.reference) &&
+    grant.owner.reference === expected.ownerReference &&
+    exact(grant.osOperator, ['uid', 'username']) && Number.isSafeInteger(grant.osOperator.uid) &&
+    grant.osOperator.uid > 0 && text(grant.osOperator.username) &&
     Number.isFinite(Date.parse(grant.owner.approvedAt)) && Date.parse(grant.owner.approvedAt) <= grant.startsAt &&
     /^[A-Za-z0-9_-]{1,128}$/.test(grant.attemptId) && grant.attemptId !== grant.subject?.priorAttemptId &&
     Number.isSafeInteger(grant.startsAt) && Number.isSafeInteger(grant.expiresAt) &&

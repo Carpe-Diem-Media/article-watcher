@@ -80,7 +80,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
   };
   if (already === 'teams') await first.provider.writes.notify(...([null, null, first.setup.job + '.txt', 88201] as any));
   const facts = await observed();
-  let time = prior.expiresAt + 1;
+  let time = Math.max(prior.expiresAt, Date.parse(original.job?.retry_after ?? "") || 0) + 1;
   const decision = { databaseId: first.setup.databaseId, sourceSha: prior.sourceSha, key, peerKey,
     startsAt: time, expiresAt: time + 1200000, attemptId: 'fixture-continuation', priorAttemptId: prior.id,
     lockDigest, snapshotDigest: dispatch.dispatchRecoverySnapshotDigest(original),
@@ -92,7 +92,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
   const lockBytes = await readFile(join(directory, lock));
   const writer = JSON.parse(lockBytes.toString());
   const grant = {
-    kind: 'supervised-recovery-v1', writerSettled: true, attemptId, startsAt, expiresAt,
+    kind: 'supervised-recovery-v1', osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true, attemptId, startsAt, expiresAt,
     operator: prior.operator,
     owner: { actor: 'fixture-owner', approvedAt: new Date(startsAt - 1).toISOString(),
       reference: 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' },
@@ -103,7 +103,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
         'providerEvidenceDigest'].map(name => [name, sha(name)])),
     },
   };
-  const expected = { operator: prior.operator, ownerActor: 'fixture-owner', excludedReferences: [],
+  const expected = { operator: prior.operator, ownerActor: 'fixture-owner', ownerReference: grant.owner.reference,
     subject: { databaseId: first.setup.databaseId, sourceSha: prior.sourceSha, key, peerKey } };
   const pin = { path: join(directory, 'grant.json'), digest: '' };
   const issue = async () => {
@@ -119,7 +119,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
       core: transform({ ...core, ...session }), expected, now: () => time,
       assertBaseline: opts.assertBaseline,
       compose: async (loaded: typeof grant) => ({
-        dependencies: configure({ ...dependencies, now: () => time,
+        dependencies: configure({ ...dependencies, originalApproval: claimApproval, now: () => time,
           async verifyAuthority(bytes: string, attempt: any, selected?: string, effect?: string) {
             assertRecoveryAttempt(loaded, claimApproval, bytes, attempt, selected, effect);
             await dependencies.verifyAuthority(bytes, attempt, selected, effect);
@@ -130,7 +130,7 @@ async function arrange(already: 'none' | 'promotion' | 'teams' = 'none') {
     try { return await first.dispatch(); } finally { intercept.run = undefined; }
   };
   return { first, peer, original, untouched, opts, directory, lock, lockBytes, pin, grant, issue, expected, run, read, key, peerKey,
-    now: () => time, changeProbe: (value: any) => { probe = value; }, changeRaw: () => { rawChanged = true; },
+    advance: (ms: number) => { time += ms; }, now: () => time, changeProbe: (value: any) => { probe = value; }, changeRaw: () => { rawChanged = true; },
     expire: () => { time = grant.expiresAt; } };
 }
 
@@ -283,5 +283,82 @@ it('rejects a still-live writer without changing its lock or checkpoints', async
   await f.issue();
   await expect(f.run()).rejects.toThrow('PREVIOUS_WRITER_STILL_RUNNING');
   expect(await readFile(path, 'utf8')).toBe(current);
+  expect(await f.read(f.key)).toEqual(f.original);
+});
+
+it('rejects semantic D1 and original-claim conflicts even when the synthetic snapshot is repinned', async () => {
+  const f = await arrange();
+  const db = f.first.db;
+  const originalClaim = JSON.parse(f.original.claim!);
+  const claimEvent = f.original.events.find(x => x.stage === 'dispatch:claimed')!;
+  const cases = [
+    { apply: "UPDATE article_jobs SET promo_status='written' WHERE file_id=?", undo: "UPDATE article_jobs SET promo_status='pending' WHERE file_id=?" },
+    { apply: "UPDATE article_jobs SET lease_until='2099-01-01' WHERE file_id=?", undo: "UPDATE article_jobs SET lease_until=NULL WHERE file_id=?" },
+    { apply: "UPDATE article_jobs SET retry_after='2099-01-01' WHERE file_id=?", undo: "UPDATE article_jobs SET retry_after=NULL WHERE file_id=?" },
+    { apply: "INSERT INTO processed_files VALUES (?,'etag','draft_created',88201,'2026-01-01')", undo: "DELETE FROM processed_files WHERE file_id=?" },
+    { apply: "INSERT INTO local_article_events(job_key,stage,evidence) VALUES (?,'dispatch:notification_verified','{}')", undo: "DELETE FROM local_article_events WHERE job_key=? AND stage='dispatch:notification_verified'" },
+    { apply: "INSERT INTO local_article_events(job_key,stage,evidence) VALUES (?,'dispatch:claimed','{}')", undo: "DELETE FROM local_article_events WHERE job_key=? AND stage='dispatch:claimed' AND evidence='{}'" },
+  ];
+  async function deny() {
+    const snapshot = await f.read(f.key);
+    f.grant.subject.snapshotDigest = dispatch.dispatchRecoverySnapshotDigest(snapshot);
+    f.grant.subject.claimDigest = sha(snapshot.claim!);
+    await f.issue();
+    await expect(f.run()).rejects.toThrow();
+    expect(await readFile(join(f.directory, f.lock))).toEqual(f.lockBytes);
+    expect(await f.read(f.key)).toEqual(snapshot);
+    expect(f.first.effects()).toEqual({ draft: 1, media: 1, promotion: 0, teams: 0, archive: 0 });
+  }
+  for (const { apply, undo } of cases) {
+    await db.prepare(apply).bind(f.key).run();
+    await deny();
+    await db.prepare(undo).bind(f.key).run();
+  }
+  const changedEntry = JSON.parse(originalClaim.approval);
+  changedEntry[0].rowDigest = '0'.repeat(64);
+  const changedApproval = JSON.stringify(changedEntry);
+  for (const claim of [
+    { ...originalClaim, attempt: { ...originalClaim.attempt, operator: 'other operator' } },
+    { ...originalClaim, approval: changedApproval, attempt: { ...originalClaim.attempt, approvalDigest: sha(changedApproval) } },
+  ]) {
+    await db.prepare('UPDATE local_article_events SET evidence=? WHERE sequence=?')
+      .bind(JSON.stringify(claim), claimEvent.sequence).run();
+    await deny();
+  }
+});
+
+it('preserves the original lock if the peer changes during pre-release observations', async () => {
+  const f = await arrange();
+  const observe = f.opts.observe;
+  f.opts.observe = async () => {
+    const facts = await observe();
+    await f.first.db.prepare("UPDATE local_article_journeys SET state='needs_attention' WHERE job_key=?").bind(f.peerKey).run();
+    return facts;
+  };
+  await expect(f.run()).rejects.toThrow('CONTINUATION_CHECKPOINT_CHANGED');
+  expect(await readFile(join(f.directory, f.lock))).toEqual(f.lockBytes);
+  expect(await f.read(f.key)).toEqual(f.original);
+});
+
+it('holds the new owner and blocks further writes if the peer changes after the CTA', async () => {
+  const f = await arrange();
+  f.first.hooks.afterProviderMutation = async effect => {
+    if (effect === 'promotion') await f.first.db.prepare("UPDATE local_article_journeys SET state='needs_attention' WHERE job_key=?").bind(f.peerKey).run();
+  };
+  await expect(f.run()).rejects.toThrow();
+  expect(await readFile(join(f.directory, f.lock))).not.toEqual(f.lockBytes);
+  expect(f.first.effects()).toEqual({ draft: 1, media: 1, promotion: 1, teams: 0, archive: 0 });
+});
+
+it('retains the exact stopped lock if reconciliation consumes the release reserve', async () => {
+  const f = await arrange();
+  const observe = f.opts.observe;
+  let reads = 0;
+  f.opts.observe = async () => {
+    if (++reads === 2) f.advance(6 * 60 * 1000);
+    return observe();
+  };
+  await expect(f.run()).rejects.toThrow('CONTINUATION_RELEASE_BUDGET');
+  expect(await readFile(join(f.directory, f.lock))).toEqual(f.lockBytes);
   expect(await f.read(f.key)).toEqual(f.original);
 });

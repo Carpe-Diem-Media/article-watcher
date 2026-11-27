@@ -2,6 +2,7 @@
         interruptPromotion = true;
         await handoff(first, 'interrupted');
         interruptPromotion = false;
+        clock += 6 * 60 * 1000;
         const key = preparedArticleKey(first.setup.company, first.setup.job);
         const peerKey = preparedArticleKey(second.setup.company, second.setup.job);
         const original = await readDispatchRecoverySnapshot(allocation.db, key);
@@ -52,7 +53,7 @@
             inventory: finalEntries.map((x: any) => x.inventory) })),
           postId: 101, attachmentId: 201, observed, effects: ['promotion', 'teams', 'archive'],
         };
-        const grant = { kind: 'supervised-recovery-v1', operator: record.operator, writerSettled: true,
+        const grant = { kind: 'supervised-recovery-v1', operator: record.operator, osOperator: { uid: 1000, username: 'fixture-operator' }, writerSettled: true,
           owner: { actor: record.owner.actor, approvedAt: new Date(clock - 1).toISOString(),
             reference: 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' },
           attemptId: 'synthetic-continuation', startsAt: clock, expiresAt: clock + 1_200_000, subject };
@@ -64,7 +65,7 @@
         const invoke = (pinnedBytes = grantBytes, changeHost = (candidate: typeof host) => candidate) =>
           runRecovery({ path: grantPath, digest: hash(pinnedBytes) }, {
           core: mod, now: () => clock, expected: { ownerActor: record.owner.actor, operator: record.operator,
-            excludedReferences: [record.owner.reference], subject },
+            ownerReference: grant.owner.reference, subject },
           assertBaseline: async () => { await readSupervisedApproval(approval); },
           compose: (loaded: typeof grant, verify: () => Promise<void>) =>
             composeRecovery(mod, { ...changeHost(host), close: async () => {} }, record, approval, () => yaml, loaded, verify),

@@ -3,6 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const duration = 20 * 60 * 1000;
+// Previous media-only execution took five minutes. Reserve fifteen minutes
+// for repeated source reads, the three remaining effects and terminal checks.
+const releaseReserve = 15 * 60 * 1000;
+const elapsedOrUnset = (value, now) => value === null ||
+  typeof value === 'string' && Number.isFinite(Date.parse(value)) && Date.parse(value) <= now;
 function requireMatch(condition, code) {
   if (!condition) throw new Error(code);
 }
@@ -31,20 +36,49 @@ export async function continueHeldDispatch(core, dependencies, options) {
   };
   const authorizeOwner = async lockDigest => {
     await current();
+    requireMatch(decision.expiresAt - now() >= releaseReserve, 'CONTINUATION_RELEASE_BUDGET');
+    await checkPeer();
     requireMatch(lockDigest === decision.lockDigest, 'CONTINUATION_LOCK_CHANGED');
+  };
+  const checkPeer = async () => {
+    const peer = await snapshot(db, peerKey);
+    requireMatch(digest(peer) === decision.peerSnapshotDigest && peer.journey?.state === 'ready' &&
+      !peer.claim && !peer.job && !peer.processed, 'CONTINUATION_CHECKPOINT_CHANGED');
   };
   const before = async () => {
     await current();
-    const [held, peer] = await Promise.all([snapshot(db, key), snapshot(db, peerKey)]);
-    requireMatch(digest(held) === decision.snapshotDigest && digest(peer) === decision.peerSnapshotDigest &&
+    await checkPeer();
+    const held = await snapshot(db, key);
+    requireMatch(digest(held) === decision.snapshotDigest &&
       held.claim && held.journey?.state === 'ready' && held.job?.status === 'media_complete' &&
       held.job.wp_post_id === decision.postId && held.job.wp_attachment_id === decision.attachmentId &&
-      held.job.media_status === 'attached' && held.job.notification_status === 'pending' &&
-      held.journey.manifest_digest === decision.manifestDigest && peer.journey?.state === 'ready' &&
-      !peer.claim && !peer.job, 'CONTINUATION_CHECKPOINT_CHANGED');
+      held.job.media_status === 'attached' && held.job.attempts === 1 && !held.processed &&
+      elapsedOrUnset(held.job.lease_until, now()) && elapsedOrUnset(held.job.retry_after, now()) &&
+      (held.job.promo_status === 'pending' ||
+        held.job.promo_status === 'written' && decision.observed.promotion === 'VERIFIED_PRESENT') &&
+      (held.job.notification_status === 'pending' ||
+        held.job.notification_status === 'sent' && decision.observed.notificationId) &&
+      held.job.source_move_status === 'pending' && held.journey.manifest_digest === decision.manifestDigest, 'CONTINUATION_CHECKPOINT_CHANGED');
+    const claims = held.events.filter(event => event.stage === 'dispatch:claimed');
+    requireMatch(claims.length === 1 && claims[0].evidence === held.claim, 'CONTINUATION_CLAIM_HISTORY');
+    for (const event of held.events) {
+      requireMatch(event.stage !== 'dispatch:recovered' && !event.stage.startsWith('dispatch:reconciled_hold'),
+        'CONTINUATION_RECOVERY_HISTORY');
+      if (event.stage === 'dispatch:notification_verified') {
+        const identity = JSON.parse(event.evidence);
+        requireMatch(decision.observed.notificationId && identity.messageId === decision.observed.notificationId &&
+          identity.postId === decision.postId, 'CONTINUATION_NOTIFICATION_HISTORY');
+      }
+      if (/^import:notification_|^import:archive/.test(event.stage)) {
+        const evidence = JSON.parse(event.evidence);
+        requireMatch(decision.observed.notificationId && evidence.postId === decision.postId &&
+          evidence.notification === 'sent', 'CONTINUATION_NOTIFICATION_HISTORY');
+      }
+    }
     const recorded = JSON.parse(held.claim);
     requireMatch(recorded.attempt.id === decision.priorAttemptId &&
       sha(held.claim) === decision.claimDigest &&
+      recorded.attempt.operator === options.operator && recorded.approval === dependencies.originalApproval &&
       recorded.attempt.approvalDigest === sha(recorded.approval) && recorded.attempt.expiresAt <= now() &&
       recorded.attempt.sourceSha === sourceSha && isDeepStrictEqual(recorded.attempt.keys, [key]),
     'CONTINUATION_PRIOR_ATTEMPT_CHANGED');
@@ -94,6 +128,7 @@ export async function continueHeldDispatch(core, dependencies, options) {
     const verifyOwner = async selected => {
       requireMatch(selected === key, 'CONTINUATION_JOB_CHANGED');
       await owner.assertOwner();
+      await checkPeer();
     };
     const results = await dispatchReadyPair(recorded.approval, attempt, {
       ...dependencies,
