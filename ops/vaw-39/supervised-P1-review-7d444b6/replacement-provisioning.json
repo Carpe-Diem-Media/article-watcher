@@ -1,0 +1,38 @@
+{
+  "drive": "b!05OHXGjVLUKE9J58BwTLUPqzYYP1gXtPoI0NCowSKIbKPBlPDqqGRZ4JUvTckPVx",
+  "root": "01LCOY4GQIU4P5TVWLJBHZHEWSXGF6MAVP",
+  "record": [
+    {
+      "op": "folder",
+      "name": "vaw-39-onderwys-test-003",
+      "id": "01LCOY4GTB74VZI32CJFCYVI37RST4F5CN",
+      "parent": "01LCOY4GSAZZP2MLA42RDYWRKLQCFD5V47"
+    },
+    {
+      "op": "folder",
+      "name": "vaw-39-onderwys-test-003",
+      "id": "01LCOY4GX3U3GJZ2YIYJAIE7P7DR5SJEGX",
+      "parent": "01LCOY4GT2C7JJPITAZ5D22IDWY7BUBL5K"
+    },
+    {
+      "op": "upload",
+      "company": "onderwys-test-1",
+      "name": "artikel-test.txt",
+      "id": "01LCOY4GWGZ2CWGNZ7KNCYAIS33MFKXPO7",
+      "parent": "01LCOY4GTB74VZI32CJFCYVI37RST4F5CN",
+      "etag": "\"{6385CEC6-3F37-4553-8022-5BDB0AABBDDF},2\"",
+      "sha256": "f8097970234b1392bddacc613580b488fba65a1a297a90446dfc6631fe1674af",
+      "bytes": 696
+    },
+    {
+      "op": "upload",
+      "company": "onderwys-test-1",
+      "name": "featured-test.png",
+      "id": "01LCOY4GWREQOPI6AWSZD3ONPFVTB5ZQ5P",
+      "parent": "01LCOY4GTB74VZI32CJFCYVI37RST4F5CN",
+      "etag": "\"{F41C24D1-1678-4796-B735-E5ACC3DCC3AF},2\"",
+      "sha256": "364478e23436420b95b6c0e24d0ae9872e235dc3ec6fbdce0e6a990928f7a525",
+      "bytes": 18013
+    }
+  ]
+}

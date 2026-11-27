@@ -10,7 +10,7 @@ const requireBinding = (condition, code) => { if (!condition) throw new Error(co
 
 export async function openSupervisedBinding({ approval, record, assertCurrent }) {
   const targetModule = new URL('./supervised-targets.mjs', import.meta.url);
-  requireBinding(sha(await readFile(targetModule)) === '68a5cd5c70ffcfbb4b5006b548e64a226b07921023e90acf7b8f162f23b0acff',
+  requireBinding(sha(await readFile(targetModule)) === '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
     'VAW39_SUPERVISED_TARGET_SOURCE_DRIFT');
   const { supervisedTargets } = await import(targetModule);
   const { allocation, pairs, connection } = supervisedTargets();

@@ -23,13 +23,21 @@ failUnless(saved.site === sharePoint.site && provisioned.drive === saved.drive &
   [saved.verification.database, saved.verification.uploads].every(x => /^[a-f0-9]{64}$/.test(x)),
   'VAW39_APPROVED_DESTINATION_DRIFT');
 
+const replacementBytes = readFileSync(new URL('./replacement-provisioning.json', import.meta.url));
+failUnless(createHash('sha256').update(replacementBytes).digest('hex') === '727aed0e783581e35de71c05df1f3418244f3aa31148adf0c54e072bec813a48',
+  'VAW39_REPLACEMENT_EVIDENCE_DRIFT');
+const replacement = JSON.parse(replacementBytes);
+failUnless(replacement.drive === provisioned.drive && replacement.root === provisioned.root,
+  'VAW39_REPLACEMENT_DESTINATION_DRIFT');
+const records = [...provisioned.record, ...replacement.record];
+
 function folder(name, parent) {
-  const matching = provisioned.record.filter(x => x.op === 'folder' && x.name === name && x.parent === parent);
+  const matching = records.filter(x => x.op === 'folder' && x.name === name && x.parent === parent);
   failUnless(matching.length === 1 && matching[0].id, 'VAW39_PROVISIONED_FOLDER_MISSING');
   return matching[0].id;
 }
 const pairs = [
-  ['onderwys-test-1', 'vaw-39-onderwys-test-001', 'aanlyn-onderwys', 646, 'leefstyl', 633],
+  ['onderwys-test-1', 'vaw-39-onderwys-test-003', 'aanlyn-onderwys', 646, 'leefstyl', 633],
   ['vakansie-test-2', 'vaw-39-vakansie-test-002', 'vakansie-vennoot', 581, 'vennote', 630],
 ].map(([company, job, slug, termId, parentSlug, parentId]) => {
   const companyId = folder(company, saved.root);
@@ -37,7 +45,7 @@ const pairs = [
   const raw = { id: folder(job, lanes['00-raw-unedited']), parent: lanes['00-raw-unedited'] };
   const ready = { id: folder(job, lanes['01-ready-for-wp']), parent: lanes['01-ready-for-wp'] };
   const originals = ['artikel-test.txt', 'featured-test.png'].map(name => {
-    const matches = provisioned.record.filter(x => x.op === 'upload' && x.company === company && x.name === name && x.parent === raw.id);
+    const matches = records.filter(x => x.op === 'upload' && x.company === company && x.name === name && x.parent === raw.id);
     failUnless(matches.length === 1, 'VAW39_PROVISIONED_UPLOAD_MISSING');
     const { id, etag, parent, bytes: size, sha256 } = matches[0];
     const local = readFileSync(join(repo, 'examples/vaw-39', company, name));
