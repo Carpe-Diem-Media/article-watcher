@@ -1,4 +1,5 @@
 /** Node-only routed staging verification and supervised editorial handoff. */
+import { HeldDispatchResults } from './dispatch-provider';
 import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
 import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch-wordpress-teams';
 import { dispatchReadyPair, readDispatchRecoverySnapshot, dispatchRecoverySnapshotDigest,
@@ -660,7 +661,7 @@ function createRoutedVerification(host: RoutedPreflightHost) {
     requireRouted(Number.isSafeInteger(now) && now >= observation.providerTime && now >= observation.issuedAt && now >= disposition.issuedAt &&
       now - observation.providerTime <= 60_000 && now < observation.expiresAt && now < disposition.expiresAt &&
       Object.values(job.receipts).every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_RENEWAL_STALE');
-    return { evidence, refs: [...currentFinal.refs, ...jobRefs(job), ref('peerDisposition', peerReceipt)], result: { kind: 'freshRenewal' as const, checkedAt: now, finalAcceptedIdentity: accepted.digest,
+    return { evidence, providerTime: observation.providerTime, refs: [...currentFinal.refs, ...jobRefs(job), ref('peerDisposition', peerReceipt)], result: { kind: 'freshRenewal' as const, checkedAt: now, finalAcceptedIdentity: accepted.digest,
       evidenceDigest: digest({ scope, finalAcceptedIdentity: accepted.digest, key: admitted.key, observationDigest: observation.digest,
         dispositionDigest: disposition.digest, verifiedEvidence, localDigest, checkedAt: now }) } };
   }
@@ -701,14 +702,18 @@ function createRoutedVerification(host: RoutedPreflightHost) {
         observationDigest: hash(job.observationReceipt.payload), peerDigest: hash(renewal.peerReceipt.payload),
         route: route.decisionDigest, namespace: digest(job.namespace), attempt, webhookSha256,
         continuation: continuation ? hash(continuation.receipt.payload) : null };
+      const assertFreshExecution = (expiresAt: number) => {
+        const now = authority.now();
+        requireRouted(Number.isSafeInteger(now) && Number.isSafeInteger(attempt.validFrom) && Number.isSafeInteger(attempt.expiresAt) &&
+          now >= renewalResult.checkedAt && now >= attempt.validFrom && now < attempt.expiresAt &&
+          now < expiresAt && now - renewed.providerTime <= 60_000 &&
+          [job.observationReceipt, renewal.peerReceipt, ...Object.values(job.receipts)]
+            .every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_EXECUTION_STALE');
+      };
       const assertExecution = async () => {
         await finalWithdrawalCheck(renewed.refs);
         const checked = await authority.authenticate('handoffExecution', execution, executionSubject);
-        const now = authority.now();
-        requireRouted(Number.isSafeInteger(attempt.validFrom) && Number.isSafeInteger(attempt.expiresAt) &&
-          now >= renewalResult.checkedAt && now >= attempt.validFrom && now < attempt.expiresAt && now - renewalResult.checkedAt <= 60_000 &&
-          [job.observationReceipt, renewal.peerReceipt, ...Object.values(job.receipts)]
-            .every(receipt => now < JSON.parse(receipt.payload).expiresAt), 'ROUTED_EXECUTION_STALE');
+        assertFreshExecution(checked.expiresAt);
         return checked;
       };
       await assertExecution();
@@ -739,7 +744,7 @@ function createRoutedVerification(host: RoutedPreflightHost) {
           },
         });
         if (continuation) await assertContinuation();
-        return dispatchReadyPair(approval, attempt, {
+        const results = await dispatchReadyPair(approval, attempt, {
           db, databaseId: authority.databaseId, sourceSha: authority.sourceSha, now: authority.now,
           routing: dispatchRouting, routedHandoff: true,
           assertRouteOwner: session.assertOwner,
@@ -752,11 +757,12 @@ function createRoutedVerification(host: RoutedPreflightHost) {
               requireRouted(selected === key && required.includes(effect), 'ROUTED_EFFECT_SCOPE_INVALID');
               const subject = { executionDigest: checked.digest, effect };
               const receipt = await effectReceipt(subject);
-              if (effect === 'archive') await verifyRoutedGraph(setup, job.namespace, evidence.inventory, graph(structuredClone(job)));
-              await assertExecution();
-              await authority.authenticate('handoffEffect', receipt, subject);
-            }
-            await session.assertLockOwner();
+              await verifyRoutedGraph(setup, job.namespace, evidence.inventory, graph(structuredClone(job)), 'metadata');
+              const effectGrant = await authority.authenticate('handoffEffect', receipt, subject);
+              const executionGrant = await assertExecution();
+              await session.assertLockOwner();
+              assertFreshExecution(Math.min(executionGrant.expiresAt, effectGrant.expiresAt));
+            } else await session.assertLockOwner();
           },
           producer: journal,
           async bind(bound, guard, site) {
@@ -804,6 +810,12 @@ function createRoutedVerification(host: RoutedPreflightHost) {
             assertRecoveryOwner: assertContinuation,
           }),
         });
+        if (results.some(item => item.status === 'rejected' || item.value.outcome === 'held'))
+          throw new HeldDispatchResults(results);
+        return results;
+      }).catch(error => {
+        if (error instanceof HeldDispatchResults) return error.results;
+        throw error;
       });
 
       async function assertExecutionThenVoid() { await assertExecution(); }

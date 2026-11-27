@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { preparedArticleKey } from '../src/article-pipeline';
-import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
+import { fixtureWebhook, harness, providerKey } from './support/dispatch-transport-fixture';
 import type { Manifest } from '../src/local-article-journey';
 import { dispatchReadyPair, dispatchRecoverySnapshotDigest, readDispatchRecoverySnapshot,
   type Attempt, type Entry } from '../src/ready-dispatch';
@@ -80,6 +80,7 @@ function graphNamespace(setup: ReadySetup): RoutedGraphNamespace {
 
 type GraphFault = { path: string; change(value: unknown): unknown };
 let fault: GraphFault | undefined;
+let replacementArtifact: { folderId: string; name: string } | undefined;
 const download = vi.fn<typeof fetch>(async () => { throw new Error('Unexpected download'); });
 
 function graphTransport(fixture: Fixture) {
@@ -108,13 +109,14 @@ function graphTransport(fixture: Fixture) {
       return folder(current.id, current.name, current.parent, current.etag);
     }));
     const files = (await Promise.all(jobFolders.map(async ({ id: key }) => (await provider.files(key)).map(file =>
-      ({ id: file.id, name: file.name, size: file.size, eTag: file.etag, file: {},
+      ({ id: replacementArtifact?.folderId === key && replacementArtifact.name === file.name
+          ? file.id + '-replacement' : file.id, originalId: file.id, name: file.name, size: file.size, eTag: file.etag, file: {},
         parentReference: { id: key, driveId: d.drive } }))))).flat();
     if (path.endsWith('/children')) return respond({ value: [...laneFolders, ...companyFolders, ...jobFolders, ...files]
       .filter(item => item.parentReference.id === id) });
     const file = files.find(item => item.id === id);
     if (path.endsWith('/content') && file) {
-      const bytes = await provider.read(file.id, file.size);
+      const bytes = await provider.read(file.originalId, file.size);
       const checked = path === fault?.path ? fault.change(bytes) : bytes;
       return checked instanceof Response ? checked : new Response(Uint8Array.from(checked as Uint8Array));
     }
@@ -692,7 +694,7 @@ it('rechecks setup withdrawal after the last initial journal callback', async ()
   });
 });
 
-const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant'] as const;
+const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant', 'replaced artifact', 'replaced artifact after draft', 'stale observation'] as const;
 it.each(handoffScenarios)('checks both exact durable packages and the selected singleton (%s)', async scenario => {
   const originalFixtures = fixtures;
   const originalQualification = qualification;
@@ -987,6 +989,8 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
   now = time;
 
   const first = fixtures[0];
+  const channel: NonNullable<Parameters<typeof harness>[2]>['channel'] = [];
+  const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
   async function handoffFixture(index: number, renewal: RoutedSingletonRenewal) {
     const fixture = fixtures[index];
     const evidence = durableReady.packages[index];
@@ -1000,7 +1004,8 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
     const inputs = { canonical, image, webhookSha256 };
     const routeSite = renewal.job.route.decision.site;
     const branch = index === 1 ? scenario : 'fresh';
-    const wp = harness(entry, inputs, { routeSite, wrongDraftCategory: branch === 'wrong category',
+    const identities = { postId: 101 + index, attachmentId: 201 + index, messageId: 'sent-message-' + index };
+    const wp = harness(entry, inputs, { routeSite, identities, channel, drafts, wrongDraftCategory: branch === 'wrong category',
       loseTeamsResponse: branch === 'uncertain Teams' });
     const readOnlyWp = createDispatchWordPressTeams(entry, inputs, wp.transport, async () => {
       throw new Error('Diagnostic may not mutate');
@@ -1079,7 +1084,36 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
         expect(move).not.toHaveBeenCalled();
         return;
       }
-      const result = await execute(request, effect);
+      let draftAdmissionChecks = 0;
+      const result = await execute(request, async subject => {
+        const atDraftWrite = subject.effect === 'draft' && ++draftAdmissionChecks === 2;
+        const grant = await effect(subject);
+        if (branch === 'replaced artifact' && atDraftWrite ||
+            branch === 'replaced artifact after draft' && subject.effect === 'media')
+          replacementArtifact = { folderId: folder.id, name: manifest.article.name };
+        if (branch === 'stale observation' && atDraftWrite) now = attempt.validFrom + 2_000;
+        return grant;
+      });
+      if (branch === 'replaced artifact after draft') {
+        expect(wp.writes()).toBe(1);
+        expect(move).not.toHaveBeenCalled();
+        expect(result).toMatchObject([{ status: 'rejected' }]);
+        const checkpoint = await readDispatchRecoverySnapshot(fixture.db, attempt.keys[0]);
+        expect(checkpoint.job).toMatchObject({ wp_post_id: identities.postId, media_status: 'needs_attention',
+          wp_attachment_id: null });
+        return;
+      }
+      if (branch === 'replaced artifact' || branch === 'stale observation') {
+        expect(wp.writes()).toBe(0);
+        expect(result).toMatchObject([{ status: 'rejected', reason: expect.objectContaining({
+          message: 'WordPress operation admission failed; manual review required',
+          cause: expect.objectContaining({
+            message: branch === 'replaced artifact' ? 'GRAPH_INVENTORY_MISMATCH' : 'ROUTED_EXECUTION_STALE',
+          }),
+        }) }]);
+        expect(move).not.toHaveBeenCalled();
+        return;
+      }
       if (branch === 'wrong category' || branch === 'uncertain Teams') {
         if (branch === 'wrong category') expect(result).toMatchObject([{ status: 'rejected', reason: expect.objectContaining({
           message: 'WordPress draft differs from the approved package; manual review required',
@@ -1088,6 +1122,7 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
         const expectedWrites = branch === 'wrong category' ? 1 : 5;
         expect(wp.writes()).toBe(expectedWrites);
         expect(move).not.toHaveBeenCalled();
+        expect((await readdir(directory)).filter(name => name.endsWith('.lock'))).toHaveLength(1);
         await expect(execute(request, effect)).rejects.toThrow(/ROUTED_EXISTING_OR_UNCERTAIN_DRAFT/);
         expect(wp.writes()).toBe(expectedWrites);
         return;
@@ -1095,6 +1130,12 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
       if (result[0]?.status === 'rejected') throw result[0].reason;
       expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
       expect(wp.writes()).toBe(5);
+      expect((await readdir(directory)).filter(name => name.endsWith('.lock'))).toEqual([]);
+      expect(drafts!.get(providerKey(entry))).toEqual({ postId: identities.postId,
+        category: renewal.job.route.decision.child.termId, attachmentId: identities.attachmentId });
+      const card = channel!.find(message => message.id === identities.messageId);
+      expect(JSON.stringify(card)).toContain('/wp-admin/post.php?post=' + identities.postId + '&action=edit');
+      expect(channel).toHaveLength(index + 1);
       expect(move).toHaveBeenCalledExactlyOnceWith(folder, fixture.setup.destination.archiveParent);
       expect(await fixture.provider.folder(folder.id)).toMatchObject({ id: folder.id, parent: fixture.setup.destination.archiveParent });
       expect(await readStagingReadyRow(fixture.db, binding(renewal.job).key)).toMatchObject({ state: 'awaiting_editor' });
@@ -1104,7 +1145,7 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
       expect(await readDispatchRecoverySnapshot(fixture.db, key)).toEqual(checkpoint);
       expect(wp.writes()).toBe(5);
       expect(move).toHaveBeenCalledTimes(1);
-    } finally { move.mockRestore(); }
+    } finally { move.mockRestore(); replacementArtifact = undefined; }
   }
 
   now = accepted.acceptedAt + 1;
@@ -1129,7 +1170,7 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
   // The recorded pair observations and original current setup receipts have expired.
   now = time + 120_000;
   try {
-    const job = timedJob(selected);
+    const job = scenario === 'stale observation' ? timedJob(selected, now - 59_000) : timedJob(selected);
     for (const kind of ['setup', 'policyApproval', 'policyActivation'] as const) {
       const subject = JSON.parse(job.receipts[kind].payload).subject;
       if (kind === 'policyActivation') subject.approvalDigest = hash(job.receipts.policyApproval.payload);
@@ -1199,6 +1240,10 @@ async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], d
     fault = undefined;
     withdrawn = '';
     await handoffFixture(1, renewal);
+    if (scenario === 'fresh') {
+      expect(new Set([...drafts!.values()].map(draft => draft.category)).size).toBe(2);
+      expect(new Set(channel!.map(message => message.id)).size).toBe(2);
+    }
     expect(await Promise.all(fixtures.map(rawSnapshot))).toEqual(rawBefore);
   } finally { now = time; fault = undefined; withdrawn = ''; }
 }

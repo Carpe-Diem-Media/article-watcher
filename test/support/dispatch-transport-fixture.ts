@@ -16,6 +16,9 @@ function response(data: unknown, headers?: Record<string, string>) {
 export function harness(entry: Entry, inputs: DispatchInputs, options: {
   existingDraft?: boolean; existingMedia?: boolean; existingPromo?: boolean; cards?: unknown[][]; failEffect?: string;
   wrongDraftCategory?: boolean;
+  identities?: { postId: number; attachmentId: number; messageId: string };
+  channel?: Array<{ id: string; attachments: unknown[] }>;
+  drafts?: Map<string, { postId: number; category: number; attachmentId: number | null }>;
   loseTeamsResponse?: boolean;
   invalidStaging?: boolean; wrongTeamsTarget?: boolean;
   racePromotion?: boolean;
@@ -23,8 +26,10 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
   beforeWrite?: (operation: 'draft' | 'upload' | 'attach') => Promise<void>;
   guardFailsAt?: number; pages?: Array<{ value: unknown[]; next?: string }>;
 } = {}) {
-  let postId = 101;
-  let attachmentId = 201;
+  const { postId, attachmentId, messageId } = options.identities ?? {
+    postId: 101, attachmentId: 201, messageId: 'sent-message-id',
+  };
+  let submittedCategory = entry.setup.destination.category;
   let writes = 0;
   let guards = 0;
   let promotionPresent = Boolean(options.existingPromo);
@@ -55,11 +60,13 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
             uploads: entry.setup.destination.uploadsFingerprint };
         } else if (code.includes("'matches' => array_map")) {
           const parsed = parseAdvertorial(inputs.canonical);
-          data = { matches: draftPresent && ++draftReads > (options.delayedDraftReads ?? 0) ? [{ id: postId, status: 'draft', sourceETag: entry.manifestDigest,
+          const storedDraft = options.drafts?.get(providerKey(entry));
+          const exists = options.drafts ? Boolean(storedDraft) : draftPresent;
+          data = { matches: exists && ++draftReads > (options.delayedDraftReads ?? 0) ? [{ id: postId, status: 'draft', sourceETag: entry.manifestDigest,
             title: parsed.headline, excerpt: parsed.summary, content: buildArticleHtml(parsed),
             focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
             editorial: 'approved_canonical', rawThumbnail: thumbnail ? [String(thumbnail)] : [],
-            category: [entry.setup.destination.category + (options.wrongDraftCategory ? 1 : 0)], thumbnail }] : [] };
+            category: [(storedDraft?.category ?? submittedCategory) + (options.wrongDraftCategory ? 1 : 0)], thumbnail }] : [] };
         } else if (code.includes("'matches' => $items")) {
           data = { matches: mediaPresent ? [{ id: attachmentId, etag: inputs.image?.sourceETag, status: 'inherit', mime: expectedImageMime(inputs.image?.name ?? ''), parent: postId,
             thumbnail, source: inputs.image?.sourceId, hash: inputs.image?.sha256, name: inputs.image?.name,
@@ -68,6 +75,14 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
           data = { present: promotionPresent, verified: promotionPresent };
         } else if (code.includes("'post_id' => (int) $post")) {
           await options.beforeWrite?.('draft');
+          const encoded = code.match(/\$p = json_decode\(base64_decode\('([^']+)'/)?.[1];
+          if (!encoded) throw new Error('Missing submitted draft payload');
+          const draft = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+          expect(draft.sourceId).toBe(providerKey(entry));
+          expect(draft.sourceETag).toBe(entry.manifestDigest);
+          expect(draft.category).toBe(entry.setup.destination.category);
+          submittedCategory = draft.category;
+          options.drafts?.set(draft.sourceId, { postId, category: submittedCategory, attachmentId: null });
           writes++; draftPresent = true; data = { post_id: postId };
           if (options.failEffect === 'draft') throw new Error('lost provider response');
         } else if (code.includes("'attachment_id' => (int) $id")) {
@@ -79,6 +94,8 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
           await options.beforeWrite?.('attach');
           if (thumbnail) data = { error: 'Featured image is already set' };
           else {
+            const draft = options.drafts?.get(providerKey(entry));
+            if (draft) draft.attachmentId = attachmentId;
             writes++; thumbnail = attachmentId; data = { attachment_id: attachmentId };
             if (options.failEffect === 'attach') throw new Error('lost attach response');
           }
@@ -91,19 +108,23 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
         return response({ result: { structuredContent: { data: { return_value: data } } } });
       }
       if (url.startsWith('https://graph.microsoft.com/')) {
+        if (options.channel) {
+          const { team, channel } = entry.setup.destination;
+          expect(new URL(url).pathname).toBe('/v1.0/teams/' + encodeURIComponent(team) + '/channels/' + encodeURIComponent(channel) + '/messages');
+        }
         if (url.includes('$top=50')) graphPageIndex = 0;
         else graphPageIndex++;
         const page = cardPages[graphPageIndex] ?? { value: [] };
-        return response({ value: page.value, ...(page.next ? { '@odata.nextLink': page.next } : {}) });
+        return response({ value: options.channel ?? page.value, ...(page.next ? { '@odata.nextLink': page.next } : {}) });
       }
       if (url.startsWith('https://prod-12.westus.logic.azure.com/')) {
         writes++;
         if (options.loseTeamsResponse) throw new Error('Teams response lost before the card was observable');
         const payload = JSON.parse(String(init.body));
-        const card = payload.attachments[0].content;
+        if (options.channel) options.channel.push({ id: messageId, attachments: payload.attachments });
         const cardPagesNow = cardPages;
         if (!cardPagesNow.length) cardPages = [{ value: [] }];
-        cardPages[0].value.push({ id: 'sent-message-id', attachments: payload.attachments });
+        cardPages[0].value.push({ id: messageId, attachments: payload.attachments });
         return response({ accepted: true });
       }
       throw new Error('Unexpected transport URL');
