@@ -1,0 +1,44 @@
+schemaVersion: 1
+policyKey: vaw-39-test-pair
+revision: vaw-39-test-1
+site:
+  siteKey: "voelgoed-staging"
+  environment: "staging"
+  origin: "https://localhost:10443"
+  endpoint: "https://localhost:10443/wp-json/mcp/novamira"
+  databaseFingerprint: "6174f9554b80f686c99034ea1a07cd5abe8f9fb41d8361533b37c2cc7330544b"
+  uploadsFingerprint: "595352eb8280d028a2ce8f4a8f19e6cc489c2f50d07616d785860184dbb570ed"
+categories:
+  - key: leefstyl
+    termId: 633
+    slug: leefstyl
+    taxonomy: category
+    parentId: 0
+    eligibility: hierarchy
+  - key: aanlyn-onderwys
+    termId: 646
+    slug: aanlyn-onderwys
+    taxonomy: category
+    parentId: 633
+    parentKey: leefstyl
+    eligibility: assignment
+  - key: vennote
+    termId: 630
+    slug: vennote
+    taxonomy: category
+    parentId: 0
+    eligibility: hierarchy
+  - key: vakansie-vennoot
+    termId: 581
+    slug: vakansie-vennoot
+    taxonomy: category
+    parentId: 630
+    parentKey: vennote
+    eligibility: assignment
+fixedSponsorRules:
+  - key: onderwys-test-1
+    company: onderwys-test-1
+    categoryKey: aanlyn-onderwys
+  - key: vakansie-test-2
+    company: vakansie-test-2
+    categoryKey: vakansie-vennoot
