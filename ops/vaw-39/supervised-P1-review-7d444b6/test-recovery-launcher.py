@@ -1,5 +1,8 @@
 """Exercise the actual launcher and trusted wrapper with a Linux PTY and fake binding."""
 import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ssl
+import threading
 import hashlib
 import json
 import os
@@ -8,6 +11,7 @@ import pty
 import pwd
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +23,8 @@ HEAD = '7402e775c952086493a4b38b08888c3d6c461e57'
 TREE = '9f7cb3773889b3fa92d033209690cfd079111907'
 REF = 'https://app.plane.so/symphony-development/browse/VAW-39#comment-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
 NAME = 'run-supervised-recovery.mjs'
-FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs']
+FILES = [NAME, 'recovery-caller.mjs', 'recovery-grant.mjs', 'continuation.mjs', 'recovery-process.mjs']
+
 
 
 def compact(value):
@@ -35,15 +40,21 @@ def save(path, value):
     path.chmod(0o600)
 
 
-def fixture(directory):
+def fixture(directory, tls_url, cert_path):
     fake = directory / 'supervised-binding.mjs'
     marker = directory / 'connection'
     imported = directory / 'binding-import'
     save(fake, f"""import {{writeFileSync, existsSync}} from 'node:fs';
 writeFileSync({json.dumps(str(imported))}, 'synthetic import');
-export async function openSupervisedBinding({{assertCurrent}}) {{
+export async function openSupervisedBinding({{assertCurrent, credentials}}) {{
   await assertCurrent();
   if(!existsSync({json.dumps(str(directory / ('confirmation-' + '2' * 64 + '.json')))})) throw Error('FIXTURE_MISSING_RECEIPT');
+  if(process.env.ARTICLE_WATCHER_TEAMS_READ_TOKEN || credentials.ARTICLE_WATCHER_TEAMS_READ_TOKEN !== 'synthetic-delegation' ||
+    process.env.MS_CLIENT_SECRET || credentials.MS_CLIENT_SECRET !== 'synthetic-ms') throw Error('FIXTURE_CREDENTIAL_SCOPE');
+  try {{
+    const probe = await fetch({json.dumps(tls_url)});
+    if (!probe.ok || await probe.text() !== 'trusted') throw Error('TLS');
+  }} catch {{ throw Error('FIXTURE_TLS_REJECTED'); }}
   writeFileSync({json.dumps(str(marker))}, 'synthetic D1 and provider boundary');
   throw Error('FIXTURE_SYNTHETIC_BOUNDARY');
 }}
@@ -89,6 +100,8 @@ export async function openSupervisedBinding({{assertCurrent}}) {{
     accepted = dict(subject)
     # Only the pins are synthesized. The real bootstrap, loader and human gate are unchanged.
     launcher = (BUNDLE / NAME).read_text()
+    launcher = re.sub(r"const acceptedOriginalBinding = '[0-9a-f]+';", f"const acceptedOriginalBinding = '{binding_hash}';", launcher)
+
     launcher, count = re.subn(r'const accepted = \{.*?\n\};', 'const accepted = ' + compact(accepted).decode() + ';', launcher, count=1, flags=re.S)
     assert count == 1
     launcher, count = re.subn(r'const bindingFiles = \{.*?\n\};', 'const bindingFiles = ' +
@@ -96,7 +109,7 @@ export async function openSupervisedBinding({{assertCurrent}}) {{
     assert count == 1
     for name in FILES:
         save(directory / name, launcher if name == NAME else (BUNDLE / name).read_bytes())
-    private_digest = sha(compact([[name, sha((directory / name).read_bytes())] for name in FILES]))
+    private_digest = sha(compact(source_collection(directory)))
     subject.update(privateSourceDigest=private_digest, effects=['promotion', 'teams', 'archive'],
                    observed=dict(postId=116552, attachmentId=116553, status='draft', categoryIds=[646],
                                  contentVerified=True, mediaVerified=True, notificationCount=0, notificationId=None,
@@ -106,10 +119,13 @@ export async function openSupervisedBinding({{assertCurrent}}) {{
                  osOperator=dict(uid=os.getuid(), username=pwd.getpwuid(os.getuid()).pw_name),
                  owner=dict(actor='fixture-owner', reference=REF, approvedAt='2026-01-01T00:00:00Z'),
                  subject=subject, attemptId='separate-attempt', startsAt=now-100, expiresAt=now-100+1200000)
+    ca = directory / 'ca.pem'
+    save(ca, cert_path.read_bytes())
+    env = directory / 'fixture.env'
+    save(env, 'MS_CLIENT_SECRET=synthetic-ms\n')
+    grant['startup'] = dict(envDigest=sha(env.read_bytes()), caPath=str(ca), caDigest=sha(ca.read_bytes()))
     grant_path = directory / 'grant.json'
     save(grant_path, compact(grant))
-    env = directory / 'fixture.env'
-    save(env, '# intentionally empty\n')
     args = ['/bin/sh', str(BUNDLE / 'verified-recovery-invocation.sh'), NODE,
             sha((directory / NAME).read_bytes()), str(env), str(directory / NAME), ROOT, str(original_path),
             str(fake), str(grant_path), sha(grant_path.read_bytes()), private_digest, REF]
@@ -151,12 +167,76 @@ def terminal(args, input_line=None, on_prompt=None):
     return os.waitstatus_to_exitcode(status), out.decode(errors='replace')
 
 
-def test(case):
+def source_collection(directory):
+    return [[name, sha((directory / name).read_bytes())] for name in FILES] + [
+        ['src/supervised-approval.ts', sha((Path(ROOT) / 'src/supervised-approval.ts').read_bytes())]]
+
+
+def test(case, tls_url, cert_path, wrong_cert):
+    if case in ['missing loader', 'tampered loader', 'ignored source']:
+        assert subprocess.run(['git', '-C', ROOT, 'symbolic-ref', '-q', 'HEAD'], capture_output=True).returncode == 1
+        assert subprocess.check_output(['git', '-C', ROOT, 'status', '--porcelain', '--untracked-files=no']) == b''
+        with tempfile.TemporaryDirectory(prefix='offline-recovery-loader-') as path:
+            directory = Path(path)
+            args, _, marker, imported = fixture(directory, tls_url, cert_path)
+            loader = Path(ROOT) / 'src/supervised-approval.ts'
+            original = loader.read_bytes()
+            ignored = Path(ROOT) / 'src/node_modules'
+            try:
+                if case == 'missing loader':
+                    loader.unlink()
+                elif case == 'tampered loader':
+                    loader.write_bytes(original + b'\nthrow new Error("TAMPERED_LOADER_EXECUTED");')
+                else:
+                    ignored.mkdir()
+                    (ignored / 'ignored.mjs').write_text('throw new Error("IGNORED_SOURCE_EXECUTED");')
+                    assert subprocess.run(['git', '-C', ROOT, 'check-ignore', '-q', str(ignored / 'ignored.mjs')]).returncode == 0
+                rc, out = terminal(args)
+                assert rc != 0 and 'RECOVERY_APPLICATION_DRIFT' in out, (case, out)
+                assert not marker.exists() and not imported.exists()
+            finally:
+                if case == 'ignored source':
+                    (ignored / 'ignored.mjs').unlink()
+                    ignored.rmdir()
+                else:
+                    loader.write_bytes(original)
+        return
+
     with tempfile.TemporaryDirectory(prefix='offline-recovery-launcher-') as path:
         directory = Path(path)
-        args, grant, marker, imported = fixture(directory)
+        args, grant, marker, imported = fixture(directory, tls_url, cert_path)
         receipt = directory / ('confirmation-' + '2' * 64 + '.json')
         code = 'RECOVERY_PRIVATE_SOURCE_DRIFT'
+        if case in ['git environment', 'git failure']:
+            parent_env = os.environ.copy()
+            real_git = shutil.which('git')
+            tools = directory / 'tools'
+            tools.mkdir()
+            git = tools / 'git'
+            log = directory / 'git-env'
+            save(git, rf"""#!{NODE}
+const fs = require('node:fs');
+const {{spawnSync}} = require('node:child_process');
+fs.appendFileSync({json.dumps(str(log))}, JSON.stringify(process.env) + '\n');
+if ({str(case == 'git failure').lower()}) process.exit(1);
+process.exit(spawnSync({json.dumps(real_git)}, process.argv.slice(2), {{stdio:'inherit'}}).status ?? 1);
+""")
+            git.chmod(0o700)
+            try:
+                path = str(tools) + ':' + parent_env['PATH']
+                os.environ.update(PATH=path, MS_CLIENT_SECRET='synthetic-ambient-ms',
+                    TEAMS_WEBHOOK_URL='synthetic-ambient-webhook', ARTICLE_WATCHER_STAGING_WP_AUTH='synthetic-ambient-wp')
+                if case == 'git environment':
+                    save(directory / 'grant.json', b'{}')
+                rc, output = terminal(args)
+                assert rc != 0 and ('RECOVERY_GRANT_DIGEST' if case == 'git environment' else 'RECOVERY_GUARD_OR_PROVIDER_HOLD') in output
+                expected = {'PATH': path, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_OPTIONAL_LOCKS': '0'}
+                assert all(json.loads(line) == expected for line in log.read_text().splitlines())
+                assert not marker.exists() and not imported.exists() and not receipt.exists()
+            finally:
+                os.environ.clear()
+                os.environ.update(parent_env)
+            return
         if case in FILES[1:] + ['supervised-binding.mjs']:
             module = directory / case
             override = f"import {{writeFileSync as writeMarker}} from 'node:fs';\nwriteMarker({json.dumps(str(directory / 'executed'))},'bad');\n"
@@ -186,6 +266,12 @@ def test(case):
         elif case == 'owner pin':
             args[-1] = REF.replace('aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb')
             code = 'RECOVERY_GRANT_SCHEMA'
+        elif case == 'technical release':
+            args[-1] = 'https://app.plane.so/symphony-development/browse/VAW-39#comment-f36df16c-af95-4eb3-b33b-9a8d73753745'
+            grant['owner']['reference'] = args[-1]
+            save(directory / 'grant.json', compact(grant))
+            args[-3] = sha((directory / 'grant.json').read_bytes())
+            code = 'RECOVERY_OWNER_REFERENCE'
         elif case == 'old approval':
             args[-1] = 'https://app.plane.so/symphony-development/browse/VAW-39#comment-84a65bf2-cebb-4db8-acc3-59b6960b6bda'
             code = 'RECOVERY_OWNER_REFERENCE'
@@ -204,7 +290,7 @@ def test(case):
             launcher = directory / NAME
             save(launcher, launcher.read_text().replace(HEAD if case == 'HEAD' else TREE, '0' * 40, 1))
             args[3] = sha(launcher.read_bytes())
-            args[-2] = sha(compact([[name, sha((directory / name).read_bytes())] for name in FILES]))
+            args[-2] = sha(compact(source_collection(directory)))
             code = 'RECOVERY_APPLICATION_DRIFT'
         elif case == 'relative argument':
             args[6] = '.'
@@ -212,6 +298,21 @@ def test(case):
         elif case == 'argument':
             args.pop()
             code = 'RECOVERY_USAGE'
+        elif case == 'missing CA':
+            (directory / 'ca.pem').unlink()
+            code = 'RECOVERY_GUARD_OR_PROVIDER_HOLD'
+        elif case == 'substituted CA':
+            save(directory / 'ca.pem', wrong_cert.read_bytes())
+            code = 'RECOVERY_STARTUP_DRIFT'
+        elif case == 'substituted environment':
+            save(directory / 'fixture.env', 'MS_CLIENT_SECRET=replaced\n')
+            code = 'RECOVERY_STARTUP_DRIFT'
+        elif case == 'wrong trusted CA':
+            ca = directory / 'ca.pem'
+            save(ca, wrong_cert.read_bytes())
+            grant['startup']['caDigest'] = sha(ca.read_bytes())
+            save(directory / 'grant.json', compact(grant))
+            args[-3] = sha((directory / 'grant.json').read_bytes())
         elif case == 'non-TTY':
             result = subprocess.run(args, input=b'', capture_output=True, timeout=20)
             assert result.returncode == 1 and b'RECOVERY_TTY_REQUIRED' in result.stdout
@@ -220,8 +321,8 @@ def test(case):
 
         check = None
         data = None
-        if case in ['good', 'wrong answer', 'EOF', 'cancel', 'STOP at prompt', 'withdraw at prompt']:
-            code = 'FIXTURE_SYNTHETIC_BOUNDARY' if case == 'good' else 'RECOVERY_CONFIRMATION_DENIED'
+        if case in ['good', 'wrong answer', 'EOF', 'cancel', 'STOP at prompt', 'withdraw at prompt', 'wrong trusted CA']:
+            code = {'good':'FIXTURE_SYNTHETIC_BOUNDARY', 'wrong trusted CA':'FIXTURE_TLS_REJECTED'}.get(case, 'RECOVERY_CONFIRMATION_DENIED')
             confirmation = f"CONFIRM {grant['subject']['key']} {REF} {args[-3]}\n".encode()
             data = {'wrong answer': b'no\n', 'EOF': b'\x04', 'cancel': b'\x03'}.get(case, confirmation)
             def check():
@@ -242,13 +343,50 @@ def test(case):
             rc, output = terminal(args, data)
             assert rc != 0 and 'RECOVERY_GUARD_OR_PROVIDER_HOLD' in output
             assert json.loads(receipt.read_text()) == details
+        elif case == 'wrong trusted CA':
+            assert not marker.exists() and imported.exists() and receipt.exists()
         else:
             assert not marker.exists() and not imported.exists() and not receipt.exists(), case
 
 
+def certificate(directory, name):
+    cert = directory / (name + '.pem')
+    key = directory / (name + '.key')
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=offline-recovery-fixture', '-addext', 'subjectAltName=IP:127.0.0.1',
+        '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
+    return cert, key
+
+
+class TLSProbe(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'trusted')
+
+    def log_message(self, *_):
+        pass
+
+
 cases = FILES[1:] + ['supervised-binding.mjs', 'launcher hash', 'permissions', 'symlink', 'hardlink', 'STOP',
     'WITHDRAWN', 'owner pin', 'old approval', 'operator', 'grant digest', 'original approval', 'HEAD', 'tree',
-    'argument', 'relative argument', 'non-TTY', 'wrong answer', 'EOF', 'cancel', 'STOP at prompt', 'withdraw at prompt', 'good']
-for scenario in cases:
-    test(scenario)
-print(f'PASS: {len(cases)} actual launcher cases, including synthetic connection after a write-once receipt')
+    'argument', 'relative argument', 'non-TTY', 'wrong answer', 'EOF', 'cancel', 'STOP at prompt', 'withdraw at prompt', 'good',
+    'technical release', 'wrong trusted CA', 'missing CA', 'substituted CA', 'substituted environment',
+    'missing loader', 'tampered loader', 'ignored source', 'git environment', 'git failure']
+os.environ['ARTICLE_WATCHER_TEAMS_READ_TOKEN'] = 'synthetic-delegation'
+with tempfile.TemporaryDirectory(prefix='offline-recovery-tls-') as path:
+    cert, key = certificate(Path(path), 'approved')
+    wrong, _ = certificate(Path(path), 'wrong')
+    with ThreadingHTTPServer(('127.0.0.1', 0), TLSProbe) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for scenario in cases:
+                test(scenario, f'https://127.0.0.1:{server.server_port}/', cert, wrong)
+        finally:
+            server.shutdown()
+            thread.join()
+print(f'PASS: {len(cases)} actual launcher cases, including TLS and the post-receipt worker boundary')

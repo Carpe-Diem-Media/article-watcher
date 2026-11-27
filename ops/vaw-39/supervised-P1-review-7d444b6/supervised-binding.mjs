@@ -8,7 +8,7 @@ const source = new URL('../../../projects/current/article-watcher/src/', import.
 const sha = value => createHash('sha256').update(value).digest('hex');
 const requireBinding = (condition, code) => { if (!condition) throw new Error(code); };
 
-export async function openSupervisedBinding({ approval, record, assertCurrent }) {
+export async function openSupervisedBinding({ approval, record, assertCurrent, credentials, toolEnvironment }) {
   const targetModule = new URL('./supervised-targets.mjs', import.meta.url);
   requireBinding(sha(await readFile(targetModule)) === '712c8775d41644334b1629ba720923cd789d3a101eb431683661d8f0c1bb5cfd',
     'VAW39_SUPERVISED_TARGET_SOURCE_DRIFT');
@@ -31,7 +31,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent })
       'VAW39_SUPERVISED_JOB_DRIFT');
   }
 
-  const env = process.env;
+  const env = credentials ?? process.env;
   requireBinding(env.MS_TENANT_ID === connection.tenant && env.MS_CLIENT_ID === connection.appId &&
     env.MS_CLIENT_SECRET && env.ARTICLE_WATCHER_STAGING_WP_AUTH && env.TEAMS_WEBHOOK_URL &&
     env.NODE_EXTRA_CA_CERTS && env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'VAW39_SUPERVISED_CONNECTION_MISSING');
@@ -39,7 +39,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent })
   // This local module supplies the already-established staging isolation and scanner
   // checks independently of the operator invoking the mutation stages.
   const observerModule = new URL('./supervised-staging-observer.mjs', import.meta.url);
-  requireBinding(sha(await readFile(observerModule)) === 'f19dda475b0f9f6208455f5b82f0fc3d964473bd81c94d2ba7ae0835c0a1ff9a',
+  requireBinding(sha(await readFile(observerModule)) === '5f153d307686b2095acf3f130410c3c8b4a3bc04128aed14d20f0da5a0067cd3',
     'VAW39_SUPERVISED_OBSERVER_SOURCE_DRIFT');
   const { observeStaging } = await import(observerModule);
   const providerModule = new URL('./routed-providers.mjs', import.meta.url);
@@ -87,7 +87,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent })
     requireBinding(addressed.length > 0 && addressed.every(({ address }) => ['127.0.0.1', '::1'].includes(address)),
       'VAW39_SUPERVISED_LOOPBACK_DRIFT');
     const observedPrincipal = await observeStaging({ phase, setups: structuredClone(setups), site: structuredClone(site),
-      wordpress: providers.wordpress, assertCurrent });
+      wordpress: providers.wordpress, assertCurrent, toolEnvironment });
     requireBinding(!wordpressPrincipal || wordpressPrincipal === observedPrincipal, 'VAW39_SUPERVISED_WORDPRESS_PRINCIPAL_DRIFT');
     wordpressPrincipal = observedPrincipal;
     if (phase === 'preparation-mutation') return;

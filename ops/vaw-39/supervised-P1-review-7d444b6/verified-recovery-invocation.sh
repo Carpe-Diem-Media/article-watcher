@@ -16,5 +16,5 @@ case "$launcher_sha" in *[!0-9a-f]*|'') exit 64 ;; esac
 [ "$(realpath -- "$launcher")" = "$launcher" ] || exit 65
 sum=$(sha256sum -- "$launcher")
 [ "${sum%% *}" = "$launcher_sha" ] || { echo RECOVERY_LAUNCHER_DIGEST >&2; exit 65; }
-unset NODE_OPTIONS NODE_PATH
+unset NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED LD_PRELOAD DYLD_INSERT_LIBRARIES
 exec "$node24" "$launcher" "$@" "$env_file"
