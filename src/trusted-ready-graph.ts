@@ -1,6 +1,7 @@
-/** Narrow Graph storage adapter for the two synthetic VAW-45 jobs. */
+/** Create-only Graph storage for supervised READY preparation. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { isKey } from './routing/policy';
 import { DefinitiveReadyCreateError, type PreparationStorage, type ReadySetup } from './trusted-ready';
 
 const origin = 'https://graph.microsoft.com';
@@ -70,45 +71,68 @@ async function boundedBody(response: Response, limit: number) {
   return output;
 }
 
-/** Creates no folders and exposes no RAW write or archive operation. */
+/** Preserves the historical VAW-45 allowlist. */
 export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: TrustedReadyGraphTransport): PreparationStorage {
+  requireThat(setup.admissionMode !== 'route-aware-v2' && expectedJob[setup.company] === setup.job,
+    'Company and job are outside the VAW-45 allowlist');
+  const first = setup.company === 'company-1';
+  const names = first ? ['article-1.txt', 'image-1.jpg'] : ['article-2.txt', 'image-2.jpg'];
+  const hashes = first
+    ? ['1bfab2def464fba21d36ac3e55cfef25b4b41b079f9a4cc031ce8bbe29f097e6',
+      'e01ffd3abf4019c75631774458b2e96436ff3a63631ee75aab8766baafafd86d']
+    : ['86656514bd2bde2b5c7e3fdd496fddb9c5d7599d6f852ec03572b5cbe6ab3dbf',
+      '4dc1d81130c6cf3812a777f544350489bc8a6385355c7f021ede6133754d2c61'];
+  requireThat(setup.originals.every((file, index) => file.name === names[index] &&
+    file.sha256 === hashes[index] && file.size === [555, 584][index]), 'RAW fixture binding changed');
+  return bindStorage(setup, transport, 'jpg');
+}
+
+/** The host authenticates the exact routed setup, namespace and grant before each request. */
+export function createRoutedTrustedReadyGraphStorage(
+  setup: ReadySetup,
+  transport: TrustedReadyGraphTransport,
+  authorizeRouted: (setup: ReadySetup) => Promise<void>,
+): PreparationStorage {
+  const [article, image] = setup.originals;
+  const extension = image?.name.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase();
+  requireThat(setup.admissionMode === 'route-aware-v2' && isKey(setup.company) && isKey(setup.job) &&
+    typeof authorizeRouted === 'function', 'Routed preparation authority is required');
+  requireThat(article && /\.(txt|md|rtf|docx)$/i.test(article.name) && extension &&
+    'sourceId' in setup.featured && setup.featured.sourceId === image.id, 'Routed article or selected image is invalid');
+  return bindStorage(setup, transport, extension, authorizeRouted);
+}
+
+function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, extension: string,
+  authorizeRouted?: (setup: ReadySetup) => Promise<void>): PreparationStorage {
   setup = structuredClone(setup);
-  const supplied = transport;
-  transport = {
+  const transport: TrustedReadyGraphTransport = {
     transferOrigins: [...supplied.transferOrigins],
     async graph(url, init) {
+      if (authorizeRouted) await authorizeRouted(structuredClone(setup));
       try { return await supplied.graph(url, { ...init, signal: AbortSignal.timeout(30_000) }); }
       catch { throw new Error('Graph request outcome is uncertain'); }
     },
     async transfer(url, init) {
+      if (authorizeRouted) await authorizeRouted(structuredClone(setup));
       try { return await supplied.transfer(url, { ...init, signal: AbortSignal.timeout(30_000) }); }
       catch { throw new Error('Graph transfer outcome is uncertain'); }
     },
   };
-  requireThat(expectedJob[setup.company] === setup.job, 'Company and job are outside the VAW-45 allowlist');
-  requireThat(setup.raw.id !== setup.ready.id && setup.raw.parent !== setup.ready.parent &&
-    setup.destination.drive && setup.originals.length === 2 && setup.originals.length <= maxItems &&
+  const ids = [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, setup.destination.archiveParent,
+    ...setup.originals.map(file => file.id)];
+  requireThat(setup.destination.drive && setup.originals.length === 2 && ids.every(id => id?.trim()) &&
+    new Set(ids).size === ids.length &&
+    setup.originals.every(file => file.parent === setup.raw.id && file.etag && file.name &&
+      !/[\/\\\x00-\x1f]/.test(file.name) && /^[a-f0-9]{64}$/.test(file.sha256) &&
+      Number.isSafeInteger(file.size) && file.size > 0 && file.size <= maxBytes) &&
+    new Set(setup.originals.map(file => file.name.toLowerCase())).size === 2 &&
     transport.transferOrigins.length > 0 && transport.transferOrigins.every(value => {
       const url = new URL(value);
       return url.protocol === 'https:' && url.origin === value &&
         !url.username && !url.password && !url.port &&
         (/^([a-z0-9-]+\.)+sharepoint\.com$/i.test(url.hostname) || /^[a-z0-9-]+\.up\.1drv\.com$/i.test(url.hostname));
-    }),
-  'Invalid VAW-45 Graph binding');
-
-  const names = setup.company === 'company-1' ? ['article-1.txt', 'image-1.jpg'] : ['article-2.txt', 'image-2.jpg'];
-  requireThat(setup.originals.map(file => file.name).sort().join('\0') === [...names].sort().join('\0'),
-    'RAW names do not match the VAW-45 fixture');
-  const hashes = setup.company === 'company-1'
-    ? ['1bfab2def464fba21d36ac3e55cfef25b4b41b079f9a4cc031ce8bbe29f097e6',
-      'e01ffd3abf4019c75631774458b2e96436ff3a63631ee75aab8766baafafd86d']
-    : ['86656514bd2bde2b5c7e3fdd496fddb9c5d7599d6f852ec03572b5cbe6ab3dbf',
-      '4dc1d81130c6cf3812a777f544350489bc8a6385355c7f021ede6133754d2c61'];
-  requireThat(setup.originals.every((file, index) => file.name === names[index] && file.sha256 === hashes[index] &&
-    file.size === [555, 584][index] && file.parent === setup.raw.id && file.etag && file.id) &&
-    new Set([setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, setup.destination.archiveParent,
-      ...setup.originals.map(file => file.id)]).size === 7, 'RAW fixture or folder binding changed');
-  const readyNames = new Set([`${setup.job}.txt`, `${setup.job}.featured.jpg`, 'preparation.json', 'manifest.json', 'READY']);
+    }), 'Invalid Graph preparation binding');
+  const readyNames = new Set([`${setup.job}.txt`, `${setup.job}.featured.${extension}`, 'preparation.json', 'manifest.json', 'READY']);
 
   const metadata = async (id: string): Promise<GraphItem> => {
     requireThat(id === setup.raw.id || id === setup.ready.id || setup.originals.some(file => file.id === id),

@@ -428,6 +428,19 @@ function createRoutedVerification(host: RoutedPreflightHost) {
     return { digest: accepted.digest, acceptedAt: accepted.acceptedAt, input: accepted.payload.input, refs: accepted.refs };
   }
 
+  async function verifyPreparationAdmission(scope: string, input: RoutedAdmission) {
+    const job = structuredClone(input);
+    const accepted = await readInitial(scope);
+    const selected = accepted.input.jobs.find(prior =>
+      prior.setup.company === job.setup.company && prior.setup.job === job.setup.job);
+    requireRouted(selected && isDeepStrictEqual(selected.setup, job.setup) &&
+      isDeepStrictEqual(selected.route, job.route) && isDeepStrictEqual(selected.namespace, job.namespace),
+    'ROUTED_SELECTED_SUBJECT_CHANGED');
+    await authority.admit(job);
+    await finalWithdrawalCheck(accepted.refs);
+    return { digest: accepted.digest, acceptedAt: accepted.acceptedAt };
+  }
+
   function assertRenewedPair(input: RoutedReadyPreflight, initial: Awaited<ReturnType<typeof readInitial>>) {
     requireRouted(input.qualification.jobs.length === 2 &&
       input.qualification.jobs.every((job, i) => {
@@ -823,6 +836,7 @@ function createRoutedVerification(host: RoutedPreflightHost) {
   }
 
   const diagnostics = {
+    verifyPreparationAdmission,
     qualify(input: RoutedQualification) { return result(async () => ({ evidenceDigest: (await inspect(structuredClone(input))).approvalDigest })); },
     preflight(input: RoutedReadyPreflight) { return result(async () => ({ evidenceDigest: (await final(structuredClone(input))).approvalDigest })); },
     recheckSingleton(input: RoutedReadyPreflight, key: string) { return result(async () => ({ evidenceDigest: (await final(structuredClone(input), key)).approvalDigest })); },

@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database;
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean;
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -61,11 +61,15 @@ export async function createPinnedRouteFixture(options?: {
 
   }
   const second = options?.slot === 'second';
-  const company = second ? 'fictional-sponsor-02' : 'fictional-sponsor-01';
-  const job = second ? 'fixture-sponsored-002' : 'fixture-sponsored-001';
+  const company = options?.testPair
+    ? (second ? 'vakansie-test-2' : 'onderwys-test-1')
+    : (second ? 'fictional-sponsor-02' : 'fictional-sponsor-01');
+  const job = options?.testPair
+    ? (second ? 'vaw-39-vakansie-test-002' : 'vaw-39-onderwys-test-001')
+    : (second ? 'fixture-sponsored-002' : 'fixture-sponsored-001');
   const category = second ? 82003 : 82002;
   const suffix = second ? '-second' : '';
-  const yamlSource = options ? yaml.replace('  - key: group', `  - key: second-feature
+  const pairPolicy = options ? yaml.replace('  - key: group', `  - key: second-feature
     termId: 82003
     slug: second-feature
     taxonomy: category
@@ -76,6 +80,8 @@ export async function createPinnedRouteFixture(options?: {
     company: fictional-sponsor-02
     categoryKey: second-feature
 ` : yaml;
+  const yamlSource = options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
+    .replace('company: fictional-sponsor-02', 'company: vakansie-test-2') : pairPolicy;
   const tenant = 'fixture-tenant', spSite = 'fixture-sharepoint', drive = 'fixture-drive';
   const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + suffix };
   const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + suffix };
@@ -183,7 +189,7 @@ export async function createPinnedRouteFixture(options?: {
   const policyGrant = (action: 'draft' | 'validate' | 'approve' | 'activate', operationId = 'fixture-op-' + action) => ({
     action, operationId, actor: 'fixture-operator', reference: reference(action), scope, revision: 'revision-1', digest,
   });
-  if (!options?.db) {
+  if (!options?.db || options.initializePolicy) {
     await policies.createDraft(yamlSource, review, policyGrant('draft'));
     await policies.validate(policyGrant('validate'));
     await policies.approve(policyGrant('approve'));

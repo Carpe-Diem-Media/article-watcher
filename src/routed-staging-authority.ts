@@ -17,7 +17,7 @@ const roles = {
   observation: 'observer', qualification: 'reviewer', editor: 'editor', producer: 'producer',
   ready: 'reviewer', historical: 'reviewer',
   providerObservation: 'observer', initialPass: 'reviewer', finalPass: 'reviewer', peerDisposition: 'reviewer',
-  handoffExecution: 'owner', handoffEffect: 'reviewer', handoffContinuation: 'reviewer',
+  preparationExecution: 'owner', handoffExecution: 'owner', handoffEffect: 'reviewer', handoffContinuation: 'reviewer',
   preparedEditor: 'editor', preparedProducer: 'producer',
 } as const;
 type Purpose = keyof typeof roles | 'passAcceptance';
