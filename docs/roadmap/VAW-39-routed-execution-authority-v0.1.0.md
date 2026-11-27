@@ -57,3 +57,7 @@ Archive the existing prepared folder ID only after verified WP, media, ACF and u
 ## Release boundary
 
 No routed mutation consumer, operational ownership acquisition, staging read or write, provider change, CLI, deployment, activation, publication, schedule, migration or copy is released. No D1 schema or clients dependency. Future isolated work uses fresh synthetic state. Existing-state migration remains subject to all twelve exact-target requirements in VAW-36. VAW-31 and VAW-48 remain outstanding, and VAW-40–43 remain Backlog. Provisioning, actual mapping/taxonomy, deployment provenance, remote settlement and concurrent writer proof need separately approved staging qualification. A2.2 requires a separate Master Gate decision.
+
+## Supervised release amendment
+
+The owner approved a narrower initial WordPress implementation after A2.1 certification. See [v0.2.0 supervised WordPress authority](VAW-39-supervised-wordpress-authority-v0.2.0.md) for the requirements that replace provider-side reservation and automated settlement for the supervised release.

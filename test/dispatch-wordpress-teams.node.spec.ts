@@ -1,3 +1,6 @@
+import type { RoutingSite } from '../src/routing/policy';
+import { createPinnedRouteFixture } from './support/pinned-route-fixture';
+import { expectedImageMime } from '../src/pipeline-utils';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -50,6 +53,8 @@ function harness(entry: Entry, inputs: DispatchInputs, options: {
   existingDraft?: boolean; existingMedia?: boolean; existingPromo?: boolean; cards?: unknown[][]; failEffect?: string;
   invalidStaging?: boolean; wrongTeamsTarget?: boolean;
   racePromotion?: boolean;
+  delayedDraftReads?: number; existingThumbnail?: number; routeSite?: RoutingSite;
+  beforeWrite?: (operation: 'draft' | 'upload' | 'attach') => Promise<void>;
   guardFailsAt?: number; pages?: Array<{ value: unknown[]; next?: string }>;
 } = {}) {
   let postId = 101;
@@ -59,8 +64,10 @@ function harness(entry: Entry, inputs: DispatchInputs, options: {
   let promotionPresent = Boolean(options.existingPromo);
   let graphPageIndex = 0;
   const calls: Array<{ url: string; init: RequestInit }> = [];
+  let draftReads = 0;
   let draftPresent = Boolean(options.existingDraft);
   let mediaPresent = Boolean(options.existingMedia);
+  let thumbnail = options.existingThumbnail ?? (mediaPresent ? attachmentId : 0);
   let cardPages = options.pages ?? (options.cards ?? []).map(value => ({ value }));
   const transport: DispatchTransport = {
     resolveWorkflowWebhook: async (_reference, target) => ({
@@ -77,25 +84,38 @@ function harness(entry: Entry, inputs: DispatchInputs, options: {
         const code = call.params.arguments.parameters.code as string;
         let data: Record<string, unknown>;
         if (code.includes("'environment' => wp_get_environment_type()")) {
-          data = { state: !options.invalidStaging, environment: 'staging',
+          data = { state: !options.invalidStaging, environment: options.routeSite?.environment ?? 'staging',
             database: options.invalidStaging ? '0'.repeat(64) : entry.setup.destination.databaseFingerprint,
             uploads: entry.setup.destination.uploadsFingerprint };
         } else if (code.includes("'matches' => array_map")) {
           const parsed = parseAdvertorial(inputs.canonical);
-          data = { matches: draftPresent ? [{ id: postId, status: 'draft', sourceETag: entry.manifestDigest,
+          data = { matches: draftPresent && ++draftReads > (options.delayedDraftReads ?? 0) ? [{ id: postId, status: 'draft', sourceETag: entry.manifestDigest,
             title: parsed.headline, excerpt: parsed.summary, content: buildArticleHtml(parsed),
             focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
-            category: [entry.setup.destination.category], thumbnail: mediaPresent ? attachmentId : 0 }] : [] };
+            editorial: 'approved_canonical', rawThumbnail: thumbnail ? [String(thumbnail)] : [],
+            category: [entry.setup.destination.category], thumbnail }] : [] };
         } else if (code.includes("'matches' => $items")) {
-          data = { matches: mediaPresent ? [{ id: attachmentId, etag: inputs.image?.sourceETag, status: 'inherit', mime: 'image/jpeg', parent: postId,
-            thumbnail: attachmentId, source: inputs.image?.sourceId, hash: inputs.image?.sha256, name: inputs.image?.name }] : [] };
+          data = { matches: mediaPresent ? [{ id: attachmentId, etag: inputs.image?.sourceETag, status: 'inherit', mime: expectedImageMime(inputs.image?.name ?? ''), parent: postId,
+            thumbnail, source: inputs.image?.sourceId, hash: inputs.image?.sha256, name: inputs.image?.name,
+            size: inputs.image?.bytes.length, package: providerKey(entry), manifest: entry.manifestDigest }] : [] };
         } else if (code.includes("'verified' =>")) {
           data = { present: promotionPresent, verified: promotionPresent };
         } else if (code.includes("'post_id' => (int) $post")) {
+          await options.beforeWrite?.('draft');
           writes++; draftPresent = true; data = { post_id: postId };
           if (options.failEffect === 'draft') throw new Error('lost provider response');
         } else if (code.includes("'attachment_id' => (int) $id")) {
+          await options.beforeWrite?.('upload');
           writes++; mediaPresent = true; data = { attachment_id: attachmentId };
+          if (code.includes('set_post_thumbnail')) thumbnail = attachmentId;
+          if (options.failEffect === 'upload') throw new Error('lost upload response');
+        } else if (code.includes("'attachment_id' => $asset")) {
+          await options.beforeWrite?.('attach');
+          if (thumbnail) data = { error: 'Featured image is already set' };
+          else {
+            writes++; thumbnail = attachmentId; data = { attachment_id: attachmentId };
+            if (options.failEffect === 'attach') throw new Error('lost attach response');
+          }
         } else if (code.includes("'promo_status' => 'written'")) {
           writes++; promotionPresent = true; data = { promo_status: 'written', post_id: postId,
             reconciled: options.racePromotion ? true : false };
@@ -122,10 +142,14 @@ function harness(entry: Entry, inputs: DispatchInputs, options: {
       throw new Error('Unexpected transport URL');
     },
   };
-  const factory = () => createDispatchWordPressTeams(entry, inputs, transport, async () => {
+  const factory = (guard?: Parameters<typeof createDispatchWordPressTeams>[3]) =>
+    createDispatchWordPressTeams(entry, inputs, transport, guard ?? (async () => {
     guards++;
     if (options.guardFailsAt === guards) throw new Error('expired authorization');
-  });
+  }), options.routeSite ?? (entry.setup.admissionMode === 'route-aware-v2' ? {
+    siteKey: 'fixture', environment: 'staging', origin, endpoint: entry.setup.destination.wpEndpoint,
+    databaseFingerprint: entry.setup.destination.databaseFingerprint, uploadsFingerprint: entry.setup.destination.uploadsFingerprint,
+  } : undefined));
   const client = {} as ClientConfig;
   const env = {} as Env;
   const formatted: FormattedArticle = { title: 'Company title', excerpt: 'Approved summary', content_html: 'Approved body',
@@ -366,6 +390,124 @@ describe('WordPress and Teams dispatch adapter', () => {
       expect(h.writes()).toBe(0);
     }
   });
+
+  it.each([0, 1, 4])('reads back an uncertain routed draft without resending (%i delayed reads)', async (delay) => {
+    const entry = structuredClone(company1);
+    entry.setup.admissionMode = 'route-aware-v2';
+    const h = harness(entry, data1, { failEffect: 'draft', delayedDraftReads: delay });
+    const result = h.factory().writes.createDraft(h.client, formattedFor(article1), h.job.file_id, entry.manifestDigest);
+    if (delay < 4) await expect(result).resolves.toBe(101);
+    else await expect(result).rejects.toThrow(/manual review/);
+    expect(h.writes()).toBe(1);
+  });
+
+  it.each([undefined, 'upload', 'attach'])('verifies a separate upload and association (%s response lost)', async failEffect => {
+    const entry = structuredClone(company1);
+    entry.setup.admissionMode = 'route-aware-v2';
+    const h = harness(entry, data1, { failEffect });
+    const adapter = h.factory();
+    const post = await adapter.writes.createDraft(h.client, formattedFor(article1), h.job.file_id, entry.manifestDigest);
+    const observation = await adapter.inspectRoute!();
+    expect(observation.matches[0]).toMatchObject({ categoryIds: [7], contentVerified: true, attachmentId: null });
+    const image = data1.image!;
+    const binding = { site: observation.site, postId: post, packageKey: h.job.file_id, manifestDigest: entry.manifestDigest,
+      sourceId: image.sourceId, sourceETag: image.sourceETag, sha256: image.sha256 };
+    const asset = await adapter.uploadRouteMedia!(binding, image.name, image.bytes, async () => {});
+    expect((await adapter.inspectRoute!()).matches[0].attachmentId).toBeNull();
+    await adapter.attachExistingMedia!(binding, asset, async () => {});
+    expect((await adapter.inspectRoute!()).matches[0]).toMatchObject({ attachmentId: asset, mediaVerified: true });
+    await expect(adapter.uploadRouteMedia!(binding, image.name, image.bytes, async () => {})).rejects.toThrow();
+    await expect(adapter.writes.createDraft(h.client, formattedFor(article1), h.job.file_id, entry.manifestDigest))
+      .rejects.toThrow(/Existing draft/);
+    expect(h.writes()).toBe(3);
+    for (const call of h.calls) {
+      const php = JSON.parse(String(call.init.body)).params?.arguments?.parameters?.code;
+      if (!php) continue;
+      const lint = spawnSync('php', ['-l'], { input: '<?php\n' + php, encoding: 'utf8' });
+      expect(lint.status, lint.stderr).toBe(0);
+    }
+  });
+
+  it('preserves a different featured image', async () => {
+    const entry = structuredClone(company1);
+    entry.setup.admissionMode = 'route-aware-v2';
+    const h = harness(entry, data1, { existingDraft: true, existingMedia: true, existingThumbnail: 999 });
+    const adapter = h.factory();
+    const observation = await adapter.inspectRoute!();
+    const image = data1.image!;
+    const binding = { site: observation.site, postId: 101, packageKey: h.job.file_id, manifestDigest: entry.manifestDigest,
+      sourceId: image.sourceId, sourceETag: image.sourceETag, sha256: image.sha256 };
+    await expect(adapter.attachExistingMedia!(binding, 201, async () => {})).rejects.toThrow(/manual review/);
+    expect((await adapter.inspectRoute!()).matches[0].attachmentId).toBe(999);
+    expect(h.writes()).toBe(0);
+  });
+
+  it.each(['lost upload', 'uncertain draft', 'expired upload intent'] as const)(
+    'runs the pinned singleton with %s', async scenario => {
+    const unresolved = scenario === 'uncertain draft';
+    const expireDuringIntent = scenario === 'expired upload intent';
+    const fixture = await createPinnedRouteFixture();
+    try {
+      const prepared = await fixture.prepare();
+      const manifest = JSON.parse(prepared.manifest);
+      const canonical = new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name));
+      const image = fixture.readyBytes.get(manifest.featured.name)!;
+      let active: ReturnType<typeof harness> | undefined;
+      const dispatch = () => fixture.dispatch({
+        db: {
+          ...fixture.db,
+          prepare(sql) {
+            const statement = fixture.db.prepare(sql);
+            if (!expireDuringIntent || !sql.includes('INSERT INTO local_article_events')) return statement;
+            return { bind(...values: unknown[]) {
+              const bound = statement.bind(...values);
+              if (values[1] !== 'dispatch:wordpress:upload') return bound;
+              return { async run() {
+                const result = await bound.run();
+                fixture.expireAttempt();
+                return result;
+              } } as D1PreparedStatement;
+            } } as D1PreparedStatement;
+          },
+        },
+        bind: async (entry, guard, site) => {
+          active ??= harness(entry, inputsFor(entry, image, manifest.featured.name, manifest.featured.sourceId,
+            manifest.featured.sourceETag, canonical), {
+            routeSite: site, failEffect: unresolved ? 'draft' : 'upload', delayedDraftReads: unresolved ? 4 : 0,
+            beforeWrite: async operation => {
+              const intent = await fixture.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
+                .bind(prepared.key, 'dispatch:wordpress:' + operation).first<string>('evidence');
+              if (!intent) throw new Error('Operation intent missing');
+              expect(JSON.parse(intent)).toMatchObject({ manifestDigest: prepared.manifestDigest });
+            },
+          });
+          return { ...fixture.provider, ...active.factory(guard) };
+        },
+      });
+      if (unresolved) {
+        const [result] = await dispatch();
+        expect(result).toMatchObject({ status: 'rejected', reason: expect.any(Error) });
+        expect(await fixture.db.prepare('SELECT status, wp_post_id, last_error FROM article_jobs WHERE file_id = ?')
+          .bind(prepared.key).first()).toMatchObject({
+          status: 'needs_attention', wp_post_id: null, last_error: expect.stringContaining('manual review'),
+        });
+      } else if (expireDuringIntent) {
+        expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held',
+          job: { wp_post_id: 101, wp_attachment_id: null, media_status: 'needs_attention' } } }]);
+        expect(await fixture.db.prepare('SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = ?')
+          .bind(prepared.key, 'dispatch:wordpress:upload').first()).toBeTruthy();
+      } else {
+        expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'wordpress_ready',
+          job: { wp_post_id: 101, wp_attachment_id: 201, media_status: 'attached' } } }]);
+      }
+      if (!expireDuringIntent) expect(await dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+      expect(active!.writes()).toBe(unresolved || expireDuringIntent ? 1 : 3);
+      expect(active!.calls.every(call => call.url === fixture.setup.destination.wpEndpoint)).toBe(true);
+      expect(fixture.effects()).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0, archive: 0 });
+    } finally {
+      await fixture.close();
+    }
+  }, 30_000);
 
   it('does not retry a lost create or webhook response', async () => {
     const h = harness(company1, data1, { failEffect: 'draft' });

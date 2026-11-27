@@ -99,6 +99,8 @@ export interface BoundProviders {
   verifyNotification(key: string, postId: number): Promise<string>;
   /** Independent bounded read-back used only by the explicit recovery path. */
   inspect?(): Promise<DispatchInspection>;
+  /** Stop at the verified WordPress checkpoints under the supervised release. */
+  supervisedWordPress?: true;
   /** Complete exact-key draft listing at the independently verified WordPress installation. */
   inspectRoute?(): Promise<RouteDraftReadback>;
   inspectRouteMedia?(binding: RouteMediaBinding): Promise<RouteMediaReadback>;
@@ -123,7 +125,7 @@ export interface Dependencies {
   /** Read the independent immutable producer journal. */
   producer(key: string): Promise<ProducerCheckpoint | null>;
   /** Bind every capability to the verified entry. Binding itself is read-only. */
-  bind(entry: Entry, guard: (effect: Effect) => Promise<void>): Promise<BoundProviders>;
+  bind(entry: Entry, guard: (effect: Effect) => Promise<void>, site?: RoutingSite): Promise<BoundProviders>;
   /** Authenticate one explicit recovery decision and return only its permitted outcomes. */
   recover?(context: { approval: string; attempt: Attempt; entry: Entry; key: string; claim: string;
     snapshot: DispatchRecoverySnapshot; snapshotDigest: string; manifest: Readonly<Record<string, unknown>>;
@@ -205,8 +207,6 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     await deps.verifyAuthority(approval, structuredClone(attempt), key, effect);
     if (effect) requireMatch(attempt.effects.includes(effect), 'Operation is outside execution approval');
     if (!readOnly && (singleton || effect || !key)) checkAttemptWindow();
-    if (!key) requireMatch(effects.every(operation => attempt.effects.includes(operation)),
-      'Execution approval does not include every dispatch effect');
   };
   // At entry the authority checker also validates read-only terminal replay.
   await deps.verifyAuthority(approval, structuredClone(attempt));
@@ -243,7 +243,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       if (route && recoveryPlan) await deps.assertRecoveryOwner!(key);
     };
     let guard: (effect: Effect, verifyEvidence?: () => Promise<void>) => Promise<void> = unavailable;
-    const provider = await deps.bind(structuredClone(entry), effect => guard(effect));
+    const provider = await deps.bind(structuredClone(entry), effect => guard(effect), route?.decision.site);
+    const wordpressOnly = provider.supervisedWordPress === true;
+    requireMatch(!wordpressOnly || route && singleton, 'Supervised WordPress requires a pinned singleton');
     const d = setup.destination;
     const category = route?.decision.child.termId ?? d.category;
     const client: ClientConfig = {
@@ -363,6 +365,16 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       return bytes;
     };
 
+    const recordWordPressIntent = async (operation: 'draft' | 'upload' | 'attach', postId?: number, assetId?: number) => {
+      if (!provider.supervisedWordPress) return;
+      const stage = 'dispatch:wordpress:' + operation;
+      const evidence = JSON.stringify({ manifestDigest, attempt: attempt.id, postId, assetId });
+      const result = await deps.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
+        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM local_article_events WHERE job_key = ? AND stage = ?)`)
+        .bind(key, stage, evidence, key, stage).run();
+      requireMatch(result.meta.changes === 1, 'WordPress operation already admitted; manual review required');
+    };
+
     const guarded = <Args extends unknown[], Result>(effect: Effect, write: (...args: Args) => Promise<Result>) =>
       async (...args: Args) => {
         await guard(effect);
@@ -395,8 +407,13 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       }, {
         graphToken: unavailable, extract: unavailable, format: unavailable,
         createDraft: guarded('draft', async (...args) => {
+          await recordWordPressIntent('draft');
           const postId = await provider.writes.createDraft(...args);
           if (route) await observeDraft(postId);
+          if (wordpressOnly) {
+            await assertOperationalOwner();
+            await authorize(key, 'draft');
+          }
           return postId;
         }),
         attachImage: async (...args): Promise<number> => {
@@ -419,20 +436,30 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
             assetId = approvedAsset;
           } else {
             requireMatch(provider.uploadRouteMedia, 'Routed media requires a conditional upload');
-            assetId = await provider.uploadRouteMedia(structuredClone(binding), name, bytes.slice(), () => guard('media', async () => {
-              requireMatch((await observe())?.kind === 'absent', 'Definitive routed media absence required before upload');
-            }));
+            assetId = await provider.uploadRouteMedia(structuredClone(binding), name, bytes.slice(), async () => {
+              await recordWordPressIntent('upload', postId);
+              await guard('media', async () => {
+                requireMatch((await observe())?.kind === 'absent', 'Definitive routed media absence required before upload');
+              });
+            });
             requireMatch(Number.isSafeInteger(assetId) && assetId > 0, 'Invalid routed upload identity');
           }
-          await attach(structuredClone(binding), assetId, () => guard('media', async () => {
-            const media = await observe();
-            requireMatch(media?.kind === 'unattached' && media.assetId === assetId,
-              approvedAsset === undefined ? 'Newly uploaded media identity changed before attachment' :
-                'Approved existing media identity changed before attachment');
-          }));
+          await attach(structuredClone(binding), assetId, async () => {
+            await recordWordPressIntent('attach', postId, assetId);
+            await guard('media', async () => {
+              const media = await observe();
+              requireMatch(media?.kind === 'unattached' && media.assetId === assetId,
+                approvedAsset === undefined ? 'Newly uploaded media identity changed before attachment' :
+                  'Approved existing media identity changed before attachment');
+            });
+          });
           const attached = await observe();
           requireMatch(attached?.kind === 'attached' && attached.assetId === assetId,
             'Routed media attachment could not be verified');
+          if (wordpressOnly) {
+            await assertOperationalOwner();
+            await authorize(key, 'media');
+          }
           return attached.assetId;
         },
         writePromotion: async (...args) => {
@@ -865,6 +892,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     };
     if (terminal) await verifyTerminal();
     if (!claim) {
+      requireMatch((wordpressOnly ? attempt.effects.includes('draft') && attempt.effects.includes('media') :
+        effects.every(operation => attempt.effects.includes(operation))),
+        'Execution approval does not include required dispatch effects');
       await authorize();
       requireMatch(await provider.wordpress.findDraft(key, manifestDigest) === null,
         'An existing draft requires separately approved reconciliation');
@@ -929,7 +959,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
         await preflight(false, Boolean(recoveryPlan?.archived));
         if (!claim) await authorize();
         else await authorize(key);
-        const job = await journey.ingest({ now: deps.now });
+        const job = await journey.ingest({ now: deps.now, wordpressOnly });
+        if (wordpressOnly && job.wp_post_id && (job.media_status === 'attached' || job.media_status === 'missing'))
+          return { key, outcome: 'wordpress_ready' as const, job };
         if (job.status !== 'archived') return { key, outcome: 'held' as const, job };
         return { key, outcome: 'archived' as const, ...await verifyTerminal() };
       } finally {

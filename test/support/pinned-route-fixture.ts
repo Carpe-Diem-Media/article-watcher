@@ -128,11 +128,16 @@ export async function createPinnedRouteFixture(options?: {
   const review = { commit: '4'.repeat(40), path: 'test/fixtures/vaw-37/policy.yaml' };
   const reference = (action: string) => `fixture-${action}-revision-1`;
   const alternate = yamlSource.replace('revision: revision-1', 'revision: revision-2');
+  const remapped = options ? yamlSource.replace('revision: revision-1', 'revision: revision-3')
+    .replace('categoryKey: feature', 'categoryKey: second-feature') : undefined;
   const digest = (await policyIdentity(policy)).digest;
   const approvedPolicies = new Map([
     ['revision-1', { digest, source: hash(yamlSource) }],
     ['revision-2', { digest: (await policyIdentity(parsePolicy(alternate, site))).digest, source: hash(alternate) }],
   ]);
+  if (remapped) approvedPolicies.set('revision-3', {
+    digest: (await policyIdentity(parsePolicy(remapped, site))).digest, source: hash(remapped),
+  });
   function permits(request: { grant: PolicyGrant; review: typeof review & { sourceDigest: string } }) {
     const { grant, review: source } = request;
     const expected = approvedPolicies.get(grant.revision);
@@ -263,8 +268,8 @@ export async function createPinnedRouteFixture(options?: {
   const cards: { id: string; postId: number }[] = [];
   let editorialGrant: readonly number[] | undefined;
   const articleKey = `package:${company}:${job}`;
-  const expectedPost = 88201;
-  const expectedAttachment = 88202;
+  const expectedPost = second ? 88301 : 88201;
+  const expectedAttachment = second ? 88302 : 88202;
   const assets: FixtureAsset[] = [];
   let mediaInventoryComplete = true;
   const assetFor = (id: number): FixtureAsset => ({ id, sourceId: image.id, sourceETag: originals[1].etag,
@@ -328,7 +333,7 @@ export async function createPinnedRouteFixture(options?: {
       notify: async (_env, _client, name, postId) => {
         effects.teams++;
         if (name !== job + '.txt' || postId !== expectedPost || cards.length) throw new Error('Fixture Teams identity conflict');
-        cards.push({ id: 'fixture-card-001', postId });
+        cards.push({ id: second ? 'fixture-card-002' : 'fixture-card-001', postId });
       },
     },
     verifyNotification: async (key, postId) => {
@@ -366,7 +371,7 @@ export async function createPinnedRouteFixture(options?: {
       mediaVerified: draftState[0].mediaVerified, promotionVerified: draftState[0].promotionVerified,
     } : null, notification: cards.length ? { count: cards.length, postId: cards[0].postId, messageId: cards[0].id } : { count: 0 } }),
     confirmEditorialCategories: async evidence => evidence.postId === expectedPost && evidence.packageKey === articleKey &&
-      evidence.manifestDigest === draftState[0]?.manifestDigest && JSON.stringify(evidence.accepted) === '[82002]' &&
+      evidence.manifestDigest === draftState[0]?.manifestDigest && isDeepStrictEqual(evidence.accepted, [category]) &&
       isDeepStrictEqual(evidence.current, editorialGrant) && isDeepStrictEqual(evidence.current, draftState[0]?.categoryIds),
     move: async (folder, parent) => {
       effects.archive++;
@@ -377,7 +382,7 @@ export async function createPinnedRouteFixture(options?: {
   };
 
   const execution: Omit<Attempt, 'approvalDigest' | 'keys'> = {
-    id: 'fixture-attempt', operator: setup.operator, sourceSha: 'b'.repeat(40), validFrom: 0,
+    id: 'fixture-attempt' + suffix, operator: setup.operator, sourceSha: 'b'.repeat(40), validFrom: 0,
     expiresAt: Date.parse('2026-11-27T00:00:00Z'), effects: ['draft', 'media', 'promotion', 'teams', 'archive'],
   };
   let approval = '';
@@ -455,9 +460,10 @@ export async function createPinnedRouteFixture(options?: {
       await policies.revoke({ action: 'revoke', operationId: 'fixture-op-revoke', actor: 'fixture-operator',
         reference: reference('revoke'), scope, revision: 'revision-1', digest }, 'Fixture authorization withdrawn');
     },
-    supersede: async () => {
-      const revision = 'revision-2';
-      const source = yamlSource.replace('revision: revision-1', 'revision: revision-2');
+    supersede: async (remapFirstSponsor = false) => {
+      const revision = remapFirstSponsor ? 'revision-3' : 'revision-2';
+      const source = remapFirstSponsor ? remapped : alternate;
+      if (!source) throw new Error('Remapping requires the two-sponsor fixture');
       const nextPolicy = parsePolicy(source, site);
       const nextDigest = (await policyIdentity(nextPolicy)).digest;
       const nextGrant = (action: 'draft' | 'validate' | 'approve' | 'activate') => ({

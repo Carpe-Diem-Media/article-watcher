@@ -225,6 +225,7 @@ export interface PreparedImport {
   article: { name: string; text: string };
   image?: { name: string; bytes: Uint8Array };
   featuredImageWaived?: boolean;
+  wordpressOnly?: boolean;
   readyFolder: string;
   archiveFolder: string;
   requestedDate: string | null;
@@ -253,7 +254,12 @@ export async function importPreparedArticle(env: Env, client: ClientConfig, prep
   try {
     await processClaimedJob(env, client, '', job, deps, prepared);
   } catch (error) {
-    await recordFailure(env, (await sqlJob(env, source.id)) ?? job, error);
+    if (prepared.wordpressOnly) {
+      await updateJob(env, source.id, { status: 'needs_attention', retry_after: null,
+        last_error: String(error).slice(0, 450) });
+    } else {
+      await recordFailure(env, (await sqlJob(env, source.id)) ?? job, error);
+    }
     throw error;
   } finally {
     await updateJob(env, source.id, { lease_until: null });
@@ -339,6 +345,10 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
           last_error: `Featured image requires manual attention: ${String(error).slice(0, 280)}` });
       }
     }
+  }
+  if (prepared?.wordpressOnly) {
+    if (job.media_status === 'needs_attention') await checkpoint({ status: 'needs_attention' });
+    return { postId: job.wp_post_id!, status: job.status };
   }
   // CTA fields are a separate checkpoint after featured media (for CTA beeld: featured).
   // Re-read only on retry; never call Workers AI a second time. No new file is required.
