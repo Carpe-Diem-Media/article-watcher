@@ -246,9 +246,6 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     const provider = await deps.bind(structuredClone(entry), effect => guard(effect), route?.decision.site);
     const wordpressOnly = provider.supervisedWordPress === true;
     requireMatch(!wordpressOnly || route && singleton, 'Supervised WordPress requires a pinned singleton');
-    requireMatch((wordpressOnly ? attempt.effects.includes('draft') && attempt.effects.includes('media') :
-      effects.every(operation => attempt.effects.includes(operation))),
-      'Execution approval does not include required dispatch effects');
     const d = setup.destination;
     const category = route?.decision.child.termId ?? d.category;
     const client: ClientConfig = {
@@ -889,6 +886,9 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     };
     if (terminal) await verifyTerminal();
     if (!claim) {
+      requireMatch((wordpressOnly ? attempt.effects.includes('draft') && attempt.effects.includes('media') :
+        effects.every(operation => attempt.effects.includes(operation))),
+        'Execution approval does not include required dispatch effects');
       await authorize();
       requireMatch(await provider.wordpress.findDraft(key, manifestDigest) === null,
         'An existing draft requires separately approved reconciliation');
