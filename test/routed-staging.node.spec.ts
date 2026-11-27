@@ -9,8 +9,14 @@ import type { Manifest } from '../src/local-article-journey';
 import { dispatchReadyPair, dispatchRecoverySnapshotDigest, readDispatchRecoverySnapshot,
   type Attempt, type Entry } from '../src/ready-dispatch';
 import { createDispatchWordPressTeams } from '../src/dispatch-wordpress-teams';
-import { canonicalJson } from '../src/routing/canonical';
+import { canonicalJson, policyIdentity } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
+import { createSupervisedOperator, type SupervisedOperatorBinding } from '../src/supervised-operator';
+import { supervisedMode, type SupervisedApproval } from '../src/supervised-approval';
+import { RoutingPolicies } from '../src/routing/lifecycle';
+import { PolicyStore } from '../src/routing/store';
+import { parsePolicy } from '../src/routing/policy';
+import { parseAdvertorial } from '../src/article-content';
 import type { ReadySetup } from '../src/trusted-ready';
 import type { TrustedReadyGraphTransport } from '../src/trusted-ready-graph';
 import { readFileProducerRecord } from '../src/trusted-ready-provider';
@@ -1449,3 +1455,174 @@ it('cannot turn an A1 observation without provider time into durable qualificati
     expect(await readdir(directory)).toEqual([]);
   });
 });
+
+it.each(['terminal replay', 'wrong category', 'uncertain Teams', 'lost scanner exclusion', 'lost staging containment'])(
+  'composes supervised owner approval across two TEST jobs with %s', async scenario => {
+  const previous = fixtures;
+  await withPassStore(async directory => {
+    const dbDirectory = await mkdtemp(join(directory, 'd1-'));
+    const allocation = await openFreshRoutedDatabase(dbDirectory);
+    try {
+      const first = await createPinnedRouteFixture({ slot: 'first', testPair: true, db: allocation.db });
+      const second = await createPinnedRouteFixture({ slot: 'second', testPair: true, db: allocation.db });
+      fixtures = [first, second];
+      const jobs = await Promise.all(fixtures.map(async ({ setup, intake }) => {
+        const result = await intake.lookup(setup.company, setup.job);
+        if (result.kind !== 'approved') throw new Error('Fixture intake missing');
+        return { setup, namespace: graphNamespace(setup), intake: result.binding };
+      }));
+      const yaml = first.yamlSource;
+      const site = jobs[0].intake.destination;
+      const policy = parsePolicy(yaml, site);
+      const record: SupervisedApproval = {
+        mode: supervisedMode, sourceSha: first.setup.sourceSha, bindingDigest: 'f'.repeat(64), databaseId: first.setup.databaseId,
+        operator: first.setup.operator, owner: { kind: 'direct', actor: 'fixture-owner', reference: 'fixture-direct-decision',
+          approvedAt: new Date(time).toISOString() },
+        policy: { commit: '4'.repeat(40), path: 'test-policy.yaml', sourceDigest: hash(yaml),
+          digest: (await policyIdentity(policy)).digest, revision: policy.revision, site },
+        jobs, teams: { credentialReference: 'fixture-teams-ref', webhookSha256: hash(fixtureWebhook) },
+      };
+      const bytes = JSON.stringify(record);
+      const file = join(directory, 'approval.json');
+      const approval = { mode: supervisedMode, path: file, digest: hash(bytes), sourceSha: record.sourceSha, databaseId: record.databaseId };
+      const find = (company: string) => fixtures.find(fixture => fixture.setup.company === company)!;
+      const channel: NonNullable<Parameters<typeof harness>[2]>['channel'] = [];
+      const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
+      const providers = new Map<string, ReturnType<typeof harness>>();
+      const created: string[] = [];
+      let clock = time;
+      const losesStaging = scenario === 'lost scanner exclusion' || scenario === 'lost staging containment';
+      let uploadSessions = 0;
+      let stagingLost = false;
+      const host: SupervisedOperatorBinding = {
+        approval, db: allocation.db, passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory,
+        readPolicySource: async () => yaml,
+        readSource: request => find(request.company).intake.readSource(),
+        readTaxonomy: { read: async request => ({ site, readId: request.readId, observedAt: request.startedAt,
+          readAuthority: 'fixture-taxonomy', terms: structuredClone(first.observedTaxonomy) }) },
+        authorizeTaxonomyRead: async request => request.readAuthority === 'fixture-taxonomy',
+        graph: job => graphTransport(find(job.setup.company)),
+        preparationGraph: job => preparationTransport(find(job.setup.company), created, () => {
+          uploadSessions++;
+          stagingLost = losesStaging;
+        }),
+        async verifyStaging() {
+          if (stagingLost) throw new Error(scenario);
+        },
+        wordpress: job => ({ inspectDraft: async () => ({ site: job.route.decision.site, complete: true,
+          observedAt: new Date(time).toISOString(), readId: 'fixture-read', readAuthority: 'fixture-reader', matches: [] }) }),
+        dispatchWordPressTeams: job => providers.get(job.setup.company)!.transport,
+        dispatchGraph: job => {
+          const fixture = find(job.setup.company);
+          const read = graphTransport(fixture).request;
+          return { transferOrigins: job.namespace.downloadOrigins,
+            async graph(url, opts) {
+              if (opts.method === 'PATCH') {
+                const folder = await fixture.provider.folder(fixture.setup.ready.id);
+                expect(new Headers(opts.headers).get('If-Match')).toBe(folder.etag);
+                await fixture.provider.move(folder, JSON.parse(String(opts.body)).parentReference.id);
+              }
+              if (url.endsWith('/content')) return new Response(null, { status: 302,
+                headers: { location: job.namespace.downloadOrigins[0] + new URL(url).pathname } });
+              return read(url, { method: 'GET' });
+            },
+            async transfer(url) { return read('https://graph.microsoft.com' + new URL(url).pathname, { method: 'GET' }); },
+          };
+        },
+        now: () => clock,
+      };
+      await expect(createSupervisedOperator(host)).rejects.toThrow('SUPERVISED_OWNER_APPROVAL_DENIED');
+      const drifted = structuredClone(record);
+      drifted.jobs[1].setup.destination.channel = 'different-channel';
+      const driftedBytes = JSON.stringify(drifted);
+      await writeFile(file, driftedBytes, { mode: 0o600 });
+      await expect(createSupervisedOperator({ ...host, approval: { ...approval, digest: hash(driftedBytes) } }))
+        .rejects.toThrow('SUPERVISED_OWNER_APPROVAL_DENIED');
+      await writeFile(file, bytes);
+      const operator = await createSupervisedOperator(host);
+      await writeFile(file, bytes + ' ');
+      await expect(operator.installPolicy()).rejects.toThrow('SUPERVISED_OWNER_APPROVAL_DENIED');
+      await writeFile(file, bytes);
+      const stop = join(directory, 'STOP');
+      await writeFile(stop, '');
+      await expect(operator.installPolicy()).rejects.toThrow('SUPERVISED_OWNER_APPROVAL_DENIED');
+      await rm(stop);
+      await operator.installPolicy();
+      await operator.qualifyInitial();
+      await expect(operator.prepare(jobs[0].setup.company, jobs[1].setup.job)).rejects.toThrow('SUPERVISED_OPERATOR_SCOPE_INVALID');
+      if (losesStaging) {
+        await expect(operator.prepare(first.setup.company, first.setup.job))
+          .rejects.toThrow('Active producer session rejected content upload');
+        expect(uploadSessions).toBe(1);
+        expect(created).toEqual([]);
+        expect(first.readyBytes.size).toBe(0);
+        return;
+      }
+      for (const [index, fixture] of fixtures.entries()) {
+        created.length = 0;
+        const result = await operator.prepare(fixture.setup.company, fixture.setup.job);
+        expect(created.at(-1)).toBe('READY');
+        expect(result.decision).toMatchObject({ actor: 'fixture-owner', provenance: {
+          kind: 'owner-authorized-machine-release', approvalDigest: approval.digest } });
+        const manifest = JSON.parse(result.manifest) as Manifest;
+        const promo = parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)!)).promotion;
+        if (promo.kind !== 'structured') throw new Error('Fixture has no CTA');
+        const { heading, body, url, buttonLabel, image, closingText } = promo.value;
+        const entry: Entry = { setup: fixture.setup, manifestDigest: result.manifestDigest, rowDigest: result.rowDigest,
+          ctaDigest: hash(JSON.stringify([heading, body, url, buttonLabel, image, closingText])),
+          teamsCredentialReference: record.teams.credentialReference };
+        if (!('name' in manifest.featured)) throw new Error('Fixture has no featured image');
+        providers.set(fixture.setup.company, harness(entry, { canonical: new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)!),
+          image: { ...manifest.featured, bytes: fixture.readyBytes.get(manifest.featured.name)! },
+          webhookSha256: record.teams.webhookSha256 }, { routeSite: site, channel, drafts,
+          wrongDraftCategory: index === 1 && scenario === 'wrong category',
+          loseTeamsResponse: index === 1 && scenario === 'uncertain Teams',
+          identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'supervised-fixture-' + index } }));
+      }
+      await operator.qualifyReady();
+      clock += 120_000;
+      const handoff = async (fixture: Fixture, suffix: string) => operator.handoff(fixture.setup.company, fixture.setup.job,
+        { id: 'supervised-fixture-' + suffix, validFrom: clock - 10, expiresAt: clock + 30_000 });
+      await expect(handoff(second, 'wrong-order')).rejects.toThrow();
+      for (const [index, fixture] of fixtures.entries()) {
+        const result = await handoff(fixture, String(index));
+        if (index === 1 && scenario !== 'terminal replay') {
+          if (scenario === 'wrong category') {
+            expect(result).toMatchObject([{ status: 'rejected', reason: expect.objectContaining({
+              message: 'WordPress draft differs from the approved package; manual review required',
+            }) }]);
+          } else expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+          expect((await fixture.provider.folder(fixture.setup.ready.id)).parent).toBe(fixture.setup.ready.parent);
+          const heldWrites = providers.get(fixture.setup.company)!.writes();
+          expect(heldWrites).toBe(scenario === 'wrong category' ? 1 : 5);
+          await expect(handoff(fixture, 'held-replay')).rejects.toThrow();
+          expect(providers.get(fixture.setup.company)!.writes()).toBe(heldWrites);
+          return;
+        }
+        if (result[0].status === 'rejected') throw result[0].reason;
+        expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        expect(await readStagingReadyRow(allocation.db, preparedArticleKey(fixture.setup.company, fixture.setup.job)))
+          .toMatchObject({ state: 'awaiting_editor' });
+        expect((await fixture.provider.folder(fixture.setup.ready.id)).parent).toBe(fixture.setup.destination.archiveParent);
+      }
+      const writes = [...providers.values()].map(provider => provider.writes());
+      expect(await handoff(second, 'replay')).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+      expect(channel).toHaveLength(2);
+      const scope = { siteKey: site.siteKey, environment: site.environment };
+      const revokeGrant = { action: 'revoke' as const, operationId: 'fixture-supervised-revoke', actor: 'fixture-owner',
+        reference: 'fixture-owner-revocation', scope, revision: record.policy.revision, digest: record.policy.digest };
+      const revocation = new RoutingPolicies(new PolicyStore(allocation.db, scope), site, {
+        readTaxonomy: host.readTaxonomy, authorizeTaxonomyRead: host.authorizeTaxonomyRead,
+        authorizeActivation: async () => false,
+        authorize: async ({ grant }) => canonicalJson(grant) === canonicalJson(revokeGrant),
+      });
+      await revocation.revoke(revokeGrant, 'Fixture owner revoked TEST policy');
+      await expect(handoff(second, 'revoked')).rejects.toThrow();
+      expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+    } finally {
+      fixtures = previous;
+      await allocation.close();
+    }
+  });
+}, 120_000);

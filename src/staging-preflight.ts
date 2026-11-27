@@ -5,7 +5,7 @@ import { parseAdvertorial } from './article-content';
 import { evaluatePublication } from './editorial-preparation';
 import { sha256, sharePoint, stagingEndpoint, stagingOrigin } from './external-e2e-adapters';
 import { findStagingDraft, preflightWordPress } from './external-e2e-wordpress';
-import { LocalArticleJourney } from './local-article-journey';
+import { LocalArticleJourney, matchesReleaseActor, type MachineReleaseProvenance } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ClientConfig, Env } from './index';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
@@ -256,7 +256,8 @@ export type RoutedReadyInventory = {
 
 /** Read and validate one signed routed package using injected GET transports only. */
 export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
-  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }, mode: 'full' | 'metadata' | 'hierarchy' = 'full') {
+  inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }, mode: 'full' | 'metadata' | 'hierarchy' = 'full',
+  preparedDigests?: ReadonlyMap<string, string>) {
   const { destination, raw, ready, originals, company, job } = structuredClone(setup);
   const d = destination;
   const origins = [...namespace.downloadOrigins];
@@ -347,11 +348,28 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
     return payload;
   }
 
+  if (preparedDigests) {
+    check(!inventory && mode === 'full', 'GRAPH_READY_INVENTORY_BINDING_INVALID');
+    const files = await children(ready.id);
+    check(files.length === preparedDigests.size, 'GRAPH_INVENTORY_MISMATCH');
+    const artifacts = files.map(file => {
+      const digest = preparedDigests.get(file.name);
+      check(digest && typeof file.eTag === 'string' && file.eTag && typeof file.size === 'number' &&
+        Number.isSafeInteger(file.size) && file.size > 0 && file.file && !file.folder, 'GRAPH_INVENTORY_MISMATCH');
+      return { id: file.id, name: file.name, etag: file.eTag, size: file.size, sha256: digest, parent: ready.id };
+    });
+    check(new Set(artifacts.map(file => file.name)).size === artifacts.length, 'GRAPH_INVENTORY_MISMATCH');
+    inventory = {
+      rawFolder: { ...raw, name: job, etag: rawFolder.eTag! },
+      folder: { ...ready, name: job, etag: readyFolder.eTag! },
+      artifacts,
+    };
+  }
   const originalBytes = await load(raw.id, originals);
   const preparedBytes = await load(ready.id, inventory?.artifacts ?? []);
   const [rawAfter, readyAfter] = await checkHierarchy();
   check(rawFolder.eTag === rawAfter.eTag && readyFolder.eTag === readyAfter.eTag, 'GRAPH_FOLDER_REVISION_CHANGED');
-  return { originals: originalBytes, prepared: preparedBytes };
+  return { originals: originalBytes, prepared: preparedBytes, ...(preparedDigests && { inventory }) };
 }
 
 function approvedEntries(bytes: string, authority: Authority, databaseId: string): Target[] {
@@ -474,7 +492,7 @@ async function verifyGraph(target: Target, deps: Dependencies, download: typeof 
     ({ id: item.id, parent: item.parentReference!.id, revision: /^[a-z0-9{},"._-]{1,160}$/i.test(item.eTag) ? item.eTag : sha256(item.eTag) })) };
 }
 
-async function approvedReady(target: Pick<Target, 'setup' | 'manifestDigest' | 'rowDigest'>, key: string, deps: Pick<Dependencies, 'readyRow' | 'producer'>) {
+async function approvedReady(target: Pick<Target, 'setup' | 'manifestDigest' | 'rowDigest'>, key: string, deps: Pick<Dependencies, 'readyRow' | 'producer'>, provenance?: MachineReleaseProvenance) {
   const { setup, manifestDigest, rowDigest } = target;
   const [row, journal] = await Promise.all([deps.readyRow(key), deps.producer(key)]);
   check(row && journal && row.state === 'ready', 'NOT_PREPARED');
@@ -483,7 +501,7 @@ async function approvedReady(target: Pick<Target, 'setup' | 'manifestDigest' | '
       manifest: row.manifest, manifest_digest: row.manifest_digest, evidence: row.evidence })) === rowDigest && journal.key === key &&
     journal.setupDigest === sha256(JSON.stringify(setup)) && journal.manifest === row.manifest &&
     journal.intakeDigest === row.intake_digest && journal.decision.action === 'approve' &&
-    journal.decision.actor === setup.editor && journal.decision.reason.trim() &&
+    matchesReleaseActor(journal.decision, setup.editor, provenance) && journal.decision.reason.trim() &&
     row.evidence === JSON.stringify({ decision: journal.decision, manifestDigest }), 'READY_PROVENANCE_MISMATCH');
   return { row, journal };
 }
@@ -538,10 +556,11 @@ async function verifyReady(target: Pick<Target, 'setup' | 'ctaDigest'>, approved
 export async function verifyRoutedReadyPackage(setup: ReadySetup,
   evidence: Pick<Target, 'manifestDigest' | 'rowDigest' | 'ctaDigest'>,
   row: ReadyRow, journal: ProducerCheckpoint, route: PackageRoute,
-  snapshot: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>) {
+  snapshot: Pick<Awaited<ReturnType<typeof verifyGraph>>, 'originals' | 'prepared'>,
+  provenance?: MachineReleaseProvenance) {
   const target = { setup, ...evidence };
   const approved = await approvedReady(target, preparedArticleKey(setup.company, setup.job),
-    { readyRow: async () => row, producer: async () => journal });
+    { readyRow: async () => row, producer: async () => journal }, provenance);
   return verifyReady(target, approved, snapshot, route);
 }
 

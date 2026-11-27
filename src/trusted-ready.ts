@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
 import { canonicalEditorialRevision, type Submission } from './editorial-preparation';
 import type { Binding, TransformInputs } from './editorial-transform';
-import { LocalArticleJourney, type LocalPackageStore, type ReviewDecision } from './local-article-journey';
+import { LocalArticleJourney, matchesReleaseActor, type LocalPackageStore, type MachineReleaseProvenance, type ReviewDecision } from './local-article-journey';
 import { selectPackageMode, type PackageRoute, type RoutePackages, type RoutePreparation } from './routing/route-package';
 import type { Env } from './index';
 
@@ -79,6 +79,7 @@ export interface ProducerDependencies {
   /** A durable scoped lock and journal. No expiry takeover while an earlier owner can still write. */
   exclusive<T>(key: string, work: (session: ProducerSession) => Promise<T>): Promise<T>;
   routing?: RoutePackages;
+  machineReleaseProvenance?: MachineReleaseProvenance;
 }
 
 class BoundPreparationStore implements LocalPackageStore {
@@ -289,14 +290,16 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       const approvedNames = [manifest.article.name, manifest.report.name];
       if (manifest.featured.name) approvedNames.push(manifest.featured.name);
       const setupOriginals = setup.originals.map(({ id, name, etag, sha256 }) => ({ id, name, etag, sha256 }));
-      const validDecision = decision.action === 'approve' && decision.actor === setup.editor && !!decision.reason.trim() &&
+      const validActor = matchesReleaseActor(decision, setup.editor, deps.machineReleaseProvenance) &&
+        (!deps.machineReleaseProvenance || packageMode === 'route-aware-v2' && setup.admissionMode === 'route-aware-v2');
+      const validDecision = decision.action === 'approve' && validActor && !!decision.reason.trim() &&
         isDeepStrictEqual(decision.binding, manifest.approval.binding) &&
         decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
         decision.binding.revision === setup.editorialRevision &&
         decision.binding.candidateHash === manifest.article.sha256 &&
         decision.binding.reportHash === manifest.report.sha256;
       if (manifest.company !== setup.company || manifest.job !== setup.job ||
-          manifest.revision !== setup.editorialRevision || manifest.approval.actor !== setup.editor ||
+          manifest.revision !== setup.editorialRevision || manifest.approval.actor !== decision.actor ||
           !isDeepStrictEqual(manifest.originals, setupOriginals) || !validDecision ||
           new Set(approvedNames).size !== approvedNames.length || approvedNames.some(name => !name || /[/\\]/.test(name)))
         throw new Error('Producer checkpoint does not match the approved setup');
@@ -336,8 +339,12 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
     }, async (binding, article, report) => {
       const decision = structuredClone(await deps.review({ binding: structuredClone(binding), article, report,
         featured: structuredClone(setup.featured) }));
+      if (decision.provenance && (packageMode !== 'route-aware-v2' || setup.admissionMode !== 'route-aware-v2'))
+        throw new Error('OWNER_PROVENANCE_REQUIRES_ROUTED_MODE');
+      const validActor = matchesReleaseActor(decision, setup.editor, deps.machineReleaseProvenance) &&
+        (!deps.machineReleaseProvenance || packageMode === 'route-aware-v2' && setup.admissionMode === 'route-aware-v2');
       if ((decision.action !== 'approve' && decision.action !== 'reject') ||
-          decision.actor !== setup.editor || !decision.reason.trim() ||
+          !validActor || !decision.reason.trim() ||
           !isDeepStrictEqual(decision.binding, binding) || binding.revision !== setup.editorialRevision)
         throw new Error('Editor decision conflicts with the reviewed package');
       await store.snapshot();

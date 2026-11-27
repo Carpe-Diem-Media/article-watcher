@@ -91,7 +91,7 @@ export function createTrustedReadyGraphStorage(setup: ReadySetup, transport: Tru
 export function createRoutedTrustedReadyGraphStorage(
   setup: ReadySetup,
   transport: TrustedReadyGraphTransport,
-  authorizeRouted: (setup: ReadySetup) => Promise<void>,
+  authorizeRouted: (setup: ReadySetup, phase?: 'mutation') => Promise<void>,
   verifyHierarchy: () => Promise<unknown>,
 ): PreparationStorage {
   const [article, image] = setup.originals;
@@ -104,7 +104,7 @@ export function createRoutedTrustedReadyGraphStorage(
 }
 
 function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, extension: string,
-  authorizeRouted?: (setup: ReadySetup) => Promise<void>, verifyHierarchy?: () => Promise<unknown>): PreparationStorage {
+  authorizeRouted?: (setup: ReadySetup, phase?: 'mutation') => Promise<void>, verifyHierarchy?: () => Promise<unknown>): PreparationStorage {
   setup = structuredClone(setup);
   const transport: TrustedReadyGraphTransport = {
     transferOrigins: [...supplied.transferOrigins],
@@ -121,7 +121,7 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
   };
   const authorizeMutation = async (assertOwner: () => Promise<void>) => {
     if (authorizeRouted) {
-      await authorizeRouted(structuredClone(setup));
+      await authorizeRouted(structuredClone(setup), 'mutation');
       await verifyHierarchy!();
     }
     await assertOwner();

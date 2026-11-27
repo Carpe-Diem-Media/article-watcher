@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from '../article-pipeline';
-import type { ReviewDecision } from '../local-article-journey';
+import { matchesReleaseActor, type MachineReleaseProvenance, type ReviewDecision } from '../local-article-journey';
 import type { ReadySetup } from '../trusted-ready';
 import { canonicalJson, sha256 } from './canonical';
 import { categoryRegistry } from './category-registry';
@@ -31,6 +31,7 @@ interface Disposition {
 }
 
 export interface RoutePackageAuthority {
+  machineReleaseProvenance?: MachineReleaseProvenance;
   /** Authenticate mode from separately authorized setup, before inspecting manifest data. */
   mode(setup: ReadySetup): Promise<PackageMode | null>;
   /** Verify the exact current grants, scope, approval and permitted phase. */
@@ -309,7 +310,9 @@ export class RoutePackages {
     const key = keyFor(setup);
     const { decision: { site, policy }, activeFence } = route;
     const evidence = JSON.stringify(decision);
-    requireRoute(decision.actor === setup.editor && decision.reason.trim() &&
+    const validActor = matchesReleaseActor(decision, setup.editor, this.authority.machineReleaseProvenance) &&
+      (!this.authority.machineReleaseProvenance || isDigest(this.authority.machineReleaseProvenance.approvalDigest));
+    requireRoute(validActor && decision.reason.trim() &&
       decision.binding.routeDecisionDigest === route.decisionDigest && byteLength(evidence) <= 8192,
     'Candidate approval does not match the route');
     const result = await this.db.prepare(`INSERT INTO local_article_events (job_key, stage, evidence)
