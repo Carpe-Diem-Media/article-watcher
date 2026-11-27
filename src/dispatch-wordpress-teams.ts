@@ -230,7 +230,7 @@ function matchesWorkflowCard(card: JsonRecord, expected: {
 }
 
 export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInputs,
-  transports: DispatchTransport, guard: (effect: Effect) => Promise<void>, routeSite?: RoutingSite): DispatchProviders {
+  transports: DispatchTransport, guard: (effect: Effect) => Promise<void>, routeSite?: RoutingSite, authorizeHandoff?: (effect: Effect) => Promise<void>): DispatchProviders {
   const { setup } = entry;
   const destination = setup.destination;
   const supervised = setup.admissionMode === 'route-aware-v2';
@@ -327,7 +327,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
           in_array(wp_get_environment_type(), ['staging','local'], true) && $db_local &&
           defined('DISABLE_WP_CRON') && DISABLE_WP_CRON && current_user_can('edit_posts') &&
           current_user_can('upload_files') && term_exists(${category}, 'category') &&
-          (${supervised ? 'true || ' : ''}(($mode['name'] ?? '') === 'vg_promo_mode' && ($items['name'] ?? '') === 'vg_promo_ctas' &&
+          (${supervised && !authorizeHandoff ? 'true || ' : ''}(($mode['name'] ?? '') === 'vg_promo_mode' && ($items['name'] ?? '') === 'vg_promo_ctas' &&
           ($items['type'] ?? '') === 'repeater' && count($keys) === count($expected) &&
           count(array_unique($keys)) === count($expected) && !array_diff($expected, $keys))) &&
           is_dir($uploads['basedir']) && is_writable($uploads['basedir'])];
@@ -502,7 +502,14 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
     let matches = await listMatchingCards(postId);
     // A successful workflow request can precede the card becoming visible in Graph.
     // Retry only the exact read and only after this transport submitted the card once.
-    if (submittedPostId === postId) {
+    if (submittedPostId === postId && supervised) {
+      for (const pause of [250, 1000]) {
+        if (matches.length) break;
+        await delay(pause);
+        matches = await listMatchingCards(postId);
+      }
+      submittedPostId = undefined;
+    } else if (submittedPostId === postId) {
       const deadline = Date.now() + 30_000;
       while (!matches.length && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 1000));
@@ -529,7 +536,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       'Existing WordPress draft content or provenance conflicts');
       const media = await findMediaDetails(postId);
       if (inputs.image && media) assert(Number.isSafeInteger(Number(media.id)) && Number(media.id) > 0 &&
-        media.etag === inputs.image.sourceETag && media.source === inputs.image.sourceId && media.status === 'inherit' && media.mime === 'image/jpeg' &&
+        media.etag === inputs.image.sourceETag && media.source === inputs.image.sourceId && media.status === 'inherit' && media.mime === imageMime &&
         media.name === inputs.image.name && Number(media.parent) === postId &&
         Number(media.thumbnail) === Number(media.id) && media.hash === inputs.image.sha256 &&
         Number(draftRecord.thumbnail) === Number(media.id), 'Existing WordPress attachment provenance conflicts');
@@ -720,7 +727,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       return upload(postId, sourceId, sourceETag, filename, bytes);
     },
     writePromotion: async (_client, postId, sourceId, sourceETag, suppliedPromotion, attachmentId) => {
-      assert(!supervised, 'Promotion requires a separate release');
+      if (supervised) assert(authorizeHandoff, 'Promotion requires a separate release');
       assert(sourceId === key && sourceETag === entry.manifestDigest &&
         JSON.stringify(suppliedPromotion) === JSON.stringify(promotion), 'Promotion differs from the approved CTA');
       await stagingCheck();
@@ -731,6 +738,16 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         'Promotion attachment does not match the approved media');
       const priorPromotion = await ability(acfVerificationPhp(postId, promotion, attachmentId, key, entry.manifestDigest));
       assert(priorPromotion.present === false, 'Existing ACF promotional state requires explicit recovery');
+      if (supervised) {
+        await verifySaved('promotion', () => ability(promotionWritePhp(postId, key, entry.manifestDigest,
+          promotion, attachmentId), 'promotion', () => authorizeHandoff!('promotion')), 'post_id', async () => {
+          const observed = await findDraftDetails(key, entry.manifestDigest);
+          if (observed?.id !== postId || !exactDraft(observed)) return undefined;
+          const fields = await ability(acfVerificationPhp(postId, promotion, attachmentId, key, entry.manifestDigest));
+          return fields.verified === true ? postId : undefined;
+        });
+        return;
+      }
       const result = await ability(promotionWritePhp(postId, key, entry.manifestDigest, promotion, attachmentId), 'promotion');
       assert(result.promo_status === 'written' && Number(result.post_id) === postId && result.reconciled === false,
         'WordPress did not confirm the single automatic CTA row');
@@ -738,7 +755,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       assert(readback.verified === true, 'WordPress CTA read-back failed');
     },
     notify: async (_env, _client, _fileName, postId, _article, _mediaMessage, _promoMessage) => {
-      assert(!supervised, 'Teams requires a separate release');
+      if (supervised) assert(authorizeHandoff, 'Teams requires a separate release');
       await stagingCheck();
       const wp = await findDraftDetails(key, entry.manifestDigest);
       assert(wp && Number(wp.id) === postId && wp.status === 'draft', 'Teams card requires exact staging draft');
@@ -749,10 +766,16 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       if (existing.length) throw new Error('Existing Teams card requires explicit recovery');
       const url = await webhookTarget();
       const payload = makeCard(postId);
-      await guard('teams');
+      await (supervised ? authorizeHandoff! : guard)('teams');
       // An error or lost response is uncertain. The caller must hold this attempt and inspect read-back.
-      await send(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-      submittedPostId = postId;
+      try {
+        await send(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        submittedPostId = postId;
+      } catch (error) {
+        if (!supervised) throw error;
+        submittedPostId = postId;
+        await verifyNotification(key, postId);
+      }
     },
   };
 
@@ -779,8 +802,10 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         const media = thumbnail ? await findMediaDetails(postId) : null;
         return { site: routeSite, matches: [{ postId, packageKey: key, manifestDigest: String(saved.sourceETag),
           status: String(saved.status), categoryIds: saved.category as number[], contentVerified: exactDraft(saved),
-          attachmentId: thumbnail || null, mediaVerified: Boolean(media && media.id === thumbnail && exactMedia(media, postId)),
-          promotionVerified: false }] };
+          attachmentId: thumbnail || null,
+          mediaVerified: inputs.image ? Boolean(media && media.id === thumbnail && exactMedia(media, postId)) : !thumbnail,
+          promotionVerified: authorizeHandoff ? (await ability(acfVerificationPhp(postId, promotion,
+            thumbnail || null, key, entry.manifestDigest))).verified === true : false }] };
       },
       inspectRouteMedia: async binding => {
         const postId = boundPost(binding);

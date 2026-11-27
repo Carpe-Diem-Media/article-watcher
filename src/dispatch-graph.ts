@@ -84,19 +84,21 @@ function transferUrl(value: string | null, allowed: readonly string[]) {
 
 /** Exposes only the read and single conditional archive move needed by dispatch. */
 export function createDispatchGraph(entry: Entry, injected: DispatchGraphTransport,
-  guard: (effect: Effect) => Promise<void>): Pick<BoundProviders, 'folder' | 'folders' | 'files' | 'read' | 'move'> {
+  guard: (effect: Effect) => Promise<void>, routed?: { transferOrigins: readonly string[]; articleName: string; imageName?: string }): Pick<BoundProviders, 'folder' | 'folders' | 'files' | 'read' | 'move'> {
   entry = structuredClone(entry);
   const setup = entry.setup;
   const fixture = fixtures[setup.company as keyof typeof fixtures];
-  assert(fixture && setup.job === fixture.job, 'Company and job are outside the dispatch fixture allowlist');
+  assert(routed ? setup.admissionMode === 'route-aware-v2' &&
+    isDeepStrictEqual(injected.transferOrigins, routed.transferOrigins) : fixture && setup.job === fixture.job, 'Company and job are outside the dispatch fixture allowlist');
   assert(setup.raw.id && setup.raw.parent && setup.ready.id && setup.ready.parent && setup.destination.drive &&
     setup.destination.archiveParent && setup.raw.id !== setup.ready.id &&
-    setup.originals.length === 2 && setup.originals.every((file, index) => {
+    (routed ? setup.originals.length > 0 && setup.originals.every(file => file.parent === setup.raw.id &&
+      !!file.id && checkedETag(file.etag)) : setup.originals.length === 2 && setup.originals.every((file, index) => {
       const [name, sha, size] = fixture.originals[index]!;
       return file.name === name && file.sha256 === sha && file.size === size && file.parent === setup.raw.id &&
         !!file.id && checkedETag(file.etag);
-    }) && new Set([setup.raw.id, setup.ready.id, setup.raw.parent, setup.ready.parent, setup.destination.archiveParent,
-      ...setup.originals.map(file => file.id)]).size === 7,
+    })) && new Set([setup.raw.id, setup.ready.id, setup.raw.parent, setup.ready.parent, setup.destination.archiveParent,
+      ...setup.originals.map(file => file.id)]).size === 5 + setup.originals.length,
   'Graph binding does not match the approved fixture');
   assert(injected.transferOrigins.length > 0 && injected.transferOrigins.every(value => {
     const url = new URL(value);
@@ -180,13 +182,14 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
         item.file && !item.folder)), 'RAW originals changed');
       return items.map(item => remember(item, folder));
     }
-    const expectedNames = new Set([`${setup.job}.txt`, `${setup.job}.featured.jpg`, 'preparation.json', 'manifest.json', 'READY']);
+    const required = [routed?.articleName ?? `${setup.job}.txt`, 'preparation.json', 'manifest.json', 'READY'];
+    const imageName = routed ? routed.imageName : `${setup.job}.featured.jpg`;
+    const expectedNames = new Set([...required, ...(imageName ? [imageName] : [])]);
+    const imageCount = items.filter(item => item.name === imageName).length;
     assert(items.every(item => item.file && !item.folder && expectedNames.has(item.name) && Number.isSafeInteger(item.size) &&
       item.size! > 0 && item.size! <= packageLimit), 'Unexpected READY artifact');
-    const required = [`${setup.job}.txt`, 'preparation.json', 'manifest.json', 'READY'];
     assert(required.every(name => items.filter(item => item.name === name).length === 1) &&
-      items.filter(item => item.name.endsWith('.featured.jpg')).length <= 1 &&
-      items.length === required.length + items.filter(item => item.name.endsWith('.featured.jpg')).length,
+      imageCount <= 1 && (!routed || !imageName || imageCount === 1) && items.length === required.length + imageCount,
     'Incomplete or ambiguous READY inventory');
     assert(folderItem.id === setup.ready.id, 'READY folder identity changed');
     return items.map(item => remember(item, folder));
@@ -275,6 +278,12 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
         sameListedFolder(currentReady, currentFolder) && match(currentArchive).length === 0,
       'Prepared folder or archive destination changed before move');
       await guard('archive');
+      const holdUncertainMove = async (): Promise<never> => {
+        const observed = routed ? await checkedFolder(setup.ready.id).catch(() => null) : null;
+        const location = observed?.parentReference?.id === archiveParent ? ' (archive observed)' :
+          observed?.parentReference?.id === setup.ready.parent ? ' (READY observed)' : '';
+        throw new Error('Graph move outcome is uncertain; dispatch must hold for read-back' + location);
+      };
       let response: Response;
       try {
         response = await transport.graph(path(entry, setup.ready.id), {
@@ -282,14 +291,14 @@ export function createDispatchGraph(entry: Entry, injected: DispatchGraphTranspo
           body: JSON.stringify({ parentReference: { id: archiveParent } }),
         });
       } catch {
-        throw new Error('Graph move outcome is uncertain; dispatch must hold for read-back');
+        return holdUncertainMove();
       }
       if (response.status === 408 || response.status >= 500)
-        throw new Error('Graph move outcome is uncertain; dispatch must hold for read-back');
+        return holdUncertainMove();
       if (!response.ok) throw new Error(`Graph move failed with HTTP ${response.status}`);
       let moved: Item;
       try { moved = json<Item>(await body(response, bodyLimit)); }
-      catch { throw new Error('Graph move outcome is uncertain; dispatch must hold for read-back'); }
+      catch { return holdUncertainMove(); }
       assert(moved.id === setup.ready.id && moved.parentReference?.id === archiveParent &&
         moved.parentReference.driveId === setup.destination.drive && moved.name === setup.job && checkedETag(moved.eTag),
       'Graph move did not preserve the prepared folder identity');

@@ -1,0 +1,15 @@
+# VAW-39 routed editorial handoff authority v0.3.0
+
+The implementation release extends the [supervised WordPress authority](VAW-39-supervised-wordpress-authority-v0.2.0.md) at certified main `4eb4b83323912209b29f7121f32a598c9ffa2aaf`, tree `ef871487606558d5f257cc3fc5b7c416b2a030ba`. It covers source and isolated fixture execution. VAW-39 remains In Progress and Gate B remains closed. [Master Gate certification](https://github.com/Carpe-Diem-Media/article-watcher/pull/45#issuecomment-7211807371) · [Plane release](https://app.plane.so/symphony-development/browse/VAW-39#comment-374a82ec-2885-4ee9-bd67-e62d4e053c05)
+
+## Execution
+
+The reviewed Node host opens the existing private PASS store and isolated D1 allocation. The routed composition independently verifies the common initial and final PASS, renews the selected job against its ready package and current peer disposition, and acquires the lock in the same private dispatch directory used by WordPress-only execution for that D1 allocation. Its owner signs `handoffExecution` for the exact attempt, common final acceptance, fresh observation, peer disposition, route, company namespace, and Teams workflow fingerprint. The attempt binds the exact manifest, READY row, CTA and credential reference through its approval digest. The independent reviewer signs `handoffEffect` for that execution and each permitted effect. The host checks freshness and withdrawal under the lock before effects.
+
+The dispatcher claims the READY job once, records WordPress operation intents, and uses the pinned child category through draft creation, media attachment, ACF, Teams and archive. The approved manifest names and hashes the article and image. The scoped Graph adapter conditionally moves the same prepared folder into the company archive lane after the unique Teams card is confirmed. The existing route-aware handoff records awaiting-editor after verifying the draft, card, prepared folder, and RAW originals. An unsettled outcome holds the claim for manual review. Replaying an archived package through the write entry point fails READY renewal before any mutation.
+
+## WordPress-only continuation
+
+The reviewer signs `handoffContinuation` for the original claim and checkpoint snapshot, selected draft and attachment, current attempt, and the remaining promotion, Teams and archive effects. The receipt attests that the previous owner stopped and WordPress operations settled. Under exclusive ownership the dispatcher rechecks the prior draft-and-media-only claim, checkpoints and exact provider read-back before it uses its existing recovery path. Pending promotion and notification checkpoints and an empty channel read are required. A previous Teams send in an unknown state is outside this continuation.
+
+The diagnostic factory still denies execute. The historical pair and supervised WordPress-only entry points keep their contracts. Any staging invocation, provisioning, deployment, migration, scheduling or publication needs separate authority.

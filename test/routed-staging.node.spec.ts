@@ -4,13 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { preparedArticleKey } from '../src/article-pipeline';
-import type { Effect } from '../src/ready-dispatch';
+import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
+import type { Manifest } from '../src/local-article-journey';
+import { dispatchReadyPair, dispatchRecoverySnapshotDigest, readDispatchRecoverySnapshot,
+  type Attempt, type Entry } from '../src/ready-dispatch';
+import { createDispatchWordPressTeams } from '../src/dispatch-wordpress-teams';
 import { canonicalJson } from '../src/routing/canonical';
 import { previewRoute } from '../src/routing/preview';
 import type { ReadySetup } from '../src/trusted-ready';
 import { readStagingReadyRow, type RoutedGraphNamespace } from '../src/staging-preflight';
 import { createRoutedStagingAuthority, routedStagingReceiptDigest as digest, type RoutedTrust } from '../src/routed-staging-authority';
-import { createRoutedStagingPreflight, routedPassScope, type RoutedSingletonRenewal, type RoutedQualificationJob, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
+import { createRoutedEditorialHandoff, createRoutedStagingPreflight, routedPassScope, type RoutedSingletonRenewal, type RoutedQualificationJob, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
 import { createPinnedRouteFixture } from './support/pinned-route-fixture';
 
 vi.setConfig({ hookTimeout: 30_000, testTimeout: 30_000 });
@@ -71,7 +75,7 @@ function signNamespace(job: RoutedQualificationJob) {
 function graphNamespace(setup: ReadySetup): RoutedGraphNamespace {
   return { layout: 'company-first-v1', rootId: 'fixture-routed-root', companyId: 'fixture-company-folder-' + setup.company,
     lanes: { '00-raw-unedited': setup.raw.parent, '01-ready-for-wp': setup.ready.parent, '02-drafts-created': setup.destination.archiveParent },
-    downloadOrigins: ['https://approved-transfer.test'] };
+    downloadOrigins: ['https://fixture.sharepoint.com'] };
 }
 
 type GraphFault = { path: string; change(value: unknown): unknown };
@@ -142,7 +146,7 @@ function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (p
   } as D1Database : first.db;
   const signPass = vi.fn(async (payload: string) =>
     sign(null, Buffer.from(payload), pairs.get('reviewer')!.privateKey).toString('base64'));
-  const preflight = createRoutedStagingPreflight({ authority, db, graph,
+  const host: Parameters<typeof createRoutedStagingPreflight>[0] = { authority, db, graph,
     durablePass: directory ? { directory, sign: signPass, acceptanceKey: acceptanceKeys.privateKey,
       areCurrent: async refs => refs.every(ref => ref.digest !== withdrawn) } : undefined,
     wordpress: job => ({ inspectDraft: async () => ({ site: job.route.decision.site, complete: true,
@@ -153,8 +157,8 @@ function compose(hidePin = false, directory?: string, beforeWithdrawalCheck?: (p
       await beforeJournal?.(key);
       return fixtures.find(fixture => preparedArticleKey(fixture.setup.company, fixture.setup.job) === key)?.getCheckpoint() ?? null;
     },
-  });
-  return { authority, preflight, graph, signPass };
+  };
+  return { authority, host, preflight: createRoutedStagingPreflight(host), graph, signPass };
 }
 
 async function setUpPair() {
@@ -688,7 +692,25 @@ it('rechecks setup withdrawal after the last initial journal callback', async ()
   });
 });
 
-it('checks both exact durable packages, then rechecks only the selected singleton after the other moves', async () => withPassStore(async directory => withPassStore(async lateDirectory => {
+const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant'] as const;
+it.each(handoffScenarios)('checks both exact durable packages and the selected singleton (%s)', async scenario => {
+  const originalFixtures = fixtures;
+  const originalQualification = qualification;
+  const originalReady = ready;
+  if (scenario !== 'fresh') await setUpPair();
+  try {
+    await withPassStore(directory => withPassStore(lateDirectory => verifyDurableHandoff(scenario, directory, lateDirectory)));
+  } finally {
+    if (scenario !== 'fresh') {
+      await fixtures[0].close();
+      fixtures = originalFixtures;
+      qualification = originalQualification;
+      ready = originalReady;
+    }
+  }
+});
+
+async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], directory: string, lateDirectory: string) {
   const { preflight, graph, signPass } = compose(false, directory);
   const initial = timedQualification();
   const scope = routedPassScope(initial.jobs);
@@ -965,30 +987,136 @@ it('checks both exact durable packages, then rechecks only the selected singleto
   now = time;
 
   const first = fixtures[0];
-  const preparedFolder = await first.provider.folder(first.setup.ready.id);
-  const move = vi.spyOn(first.provider, 'move');
-  const effects: Effect[] = [];
-  first.hooks.afterProviderMutation = effect => { effects.push(effect); };
-  try {
-    // Exercise the certified singleton dispatcher with separate fixture authority.
-    // The read-only composition above never grants these injected writes.
-    expect(await first.dispatch()).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
-    expect(effects).toEqual(['draft', 'media', 'promotion', 'teams', 'archive']);
-    expect(move).toHaveBeenCalledExactlyOnceWith(preparedFolder, first.setup.destination.archiveParent);
-  } finally {
-    move.mockRestore();
-    delete first.hooks.afterProviderMutation;
+  async function handoffFixture(index: number, renewal: RoutedSingletonRenewal) {
+    const fixture = fixtures[index];
+    const evidence = durableReady.packages[index];
+    const manifest = JSON.parse(evidence.checkpoint.manifest) as Manifest;
+    const teamsCredentialReference = 'fixture-teams-credential-ref';
+    const entry: Entry = { setup: renewal.job.setup, manifestDigest: evidence.manifestDigest,
+      rowDigest: evidence.rowDigest, ctaDigest: evidence.ctaDigest, teamsCredentialReference };
+    const canonical = new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)!);
+    const image = 'name' in manifest.featured ? { ...manifest.featured, bytes: fixture.readyBytes.get(manifest.featured.name)! } : undefined;
+    const webhookSha256 = hash(fixtureWebhook);
+    const inputs = { canonical, image, webhookSha256 };
+    const routeSite = renewal.job.route.decision.site;
+    const branch = index === 1 ? scenario : 'fresh';
+    const wp = harness(entry, inputs, { routeSite, wrongDraftCategory: branch === 'wrong category',
+      loseTeamsResponse: branch === 'uncertain Teams' });
+    const readOnlyWp = createDispatchWordPressTeams(entry, inputs, wp.transport, async () => {
+      throw new Error('Diagnostic may not mutate');
+    }, routeSite);
+    const read = graphTransport(fixture).request;
+    const move = vi.spyOn(fixture.provider, 'move');
+    const host = compose(false, directory).host;
+    const execute = createRoutedEditorialHandoff({ ...host, directory,
+      wordpress: job => ({ async inspectDraft(expected) {
+        const observed = await readOnlyWp.inspectRoute!();
+        const empty = await host.wordpress(job).inspectDraft(expected);
+        return { ...empty, matches: observed.matches.map(match => ({ ...match,
+          title: expected.title, excerpt: expected.excerpt, content: expected.content, focusKeyword: expected.focusKeyword,
+          description: expected.description, categoryVerified: match.categoryIds[0] === expected.categoryIds[0],
+        })) };
+      } }),
+      dispatchWordPressTeams: () => wp.transport,
+      dispatchGraph: () => ({
+        transferOrigins: [...renewal.job.namespace.downloadOrigins],
+        async graph(url, opts) {
+          if (opts.method === 'PATCH') {
+            const folder = await fixture.provider.folder(fixture.setup.ready.id);
+            expect(new Headers(opts.headers).get('If-Match')).toBe(folder.etag);
+            const parent = JSON.parse(String(opts.body)).parentReference.id;
+            await fixture.provider.move(folder, parent);
+          }
+          if (url.endsWith('/content')) return new Response(null, { status: 302,
+            headers: { location: renewal.job.namespace.downloadOrigins[0] + new URL(url).pathname } });
+          return read(url, { method: 'GET' });
+        },
+        async transfer(url) { return read('https://graph.microsoft.com' + new URL(url).pathname, { method: 'GET' }); },
+      }),
+    });
+    const attempt: Attempt = { id: 'routed-attempt-' + index, operator: 'operator', sourceSha: fixture.setup.sourceSha,
+      approvalDigest: hash(JSON.stringify([entry])), keys: [binding(renewal.job).key], validFrom: now, expiresAt: now + 10_000,
+      effects: ['draft', 'media', 'promotion', 'teams', 'archive'] };
+    const issue = (kind: string, subject: unknown, role: keyof RoutedTrust) => receipt(kind, subject, role, now + 10_000, 2, now);
+    let continuation: Parameters<typeof execute>[0]['continuation'];
+    if (branch === 'continuation') {
+      const approval = JSON.stringify([entry]);
+      const original = { ...attempt, id: 'wordpress-only-attempt', effects: ['draft', 'media'] as Attempt['effects'] };
+      const completed = await dispatchReadyPair(approval, original, {
+        db: fixture.db, databaseId: fixture.setup.databaseId, sourceSha: fixture.setup.sourceSha, now: () => now,
+        routing: fixture.routing, assertRouteOwner: async () => {},
+        verifyAuthority: async () => {},
+        producer: async () => fixture.getCheckpoint(),
+        bind: async (_entry, guard) => ({ ...fixture.provider, ...createDispatchWordPressTeams(entry, inputs, wp.transport, guard, routeSite) }),
+      });
+      expect(completed).toMatchObject([{ status: 'fulfilled', value: { outcome: 'wordpress_ready' } }]);
+      expect(wp.writes()).toBe(3);
+      const snapshot = await readDispatchRecoverySnapshot(fixture.db, attempt.keys[0]);
+      const snapshotDigest = dispatchRecoverySnapshotDigest(snapshot);
+      const postId = snapshot.job!.wp_post_id!;
+      const attachmentId = snapshot.job!.wp_attachment_id;
+      attempt.effects = ['promotion', 'teams', 'archive'];
+      continuation = { snapshotDigest, postId, attachmentId, receipt: issue('handoffContinuation', {
+        scope, key: attempt.keys[0], manifestDigest: entry.manifestDigest, attemptId: attempt.id,
+        checkpointDigest: snapshotDigest, postId, attachmentId, remainingEffects: attempt.effects,
+        previousOwnerStopped: true, wordpressOperationsSettled: true,
+      }, 'reviewer') };
+    }
+    const execution = issue('handoffExecution', { scope, finalAcceptedIdentity: finalPassDigest,
+      observationDigest: hash(renewal.job.observationReceipt.payload), peerDigest: hash(renewal.peerReceipt.payload),
+      route: renewal.job.route.decisionDigest, namespace: digest(renewal.job.namespace), attempt, webhookSha256, continuation: continuation ? hash(continuation.receipt.payload) : null }, 'owner');
+    const request = { renewal, attempt, execution, teamsCredentialReference, webhookSha256, continuation };
+    const effect = async (subject: { executionDigest: string; effect: Attempt['effects'][number] }) => issue('handoffEffect', subject, 'reviewer');
+    const folder = await fixture.provider.folder(fixture.setup.ready.id);
+    try {
+      await expect(execute({ ...request, execution: renewal.peerReceipt }, effect)).rejects.toThrow(/ROUTED_/);
+      if (branch === 'wrong effect grant') {
+        const result = await execute(request, subject => effect({ ...subject, effect: 'archive' }));
+        expect(result).toMatchObject([{ status: 'rejected', reason: expect.objectContaining({
+          message: expect.stringMatching(/ROUTED_RECEIPT_BINDING_INVALID|admission failed/),
+        }) }]);
+        expect(wp.writes()).toBe(0);
+        expect(move).not.toHaveBeenCalled();
+        return;
+      }
+      const result = await execute(request, effect);
+      if (branch === 'wrong category' || branch === 'uncertain Teams') {
+        if (branch === 'wrong category') expect(result).toMatchObject([{ status: 'rejected', reason: expect.objectContaining({
+          message: 'WordPress draft differs from the approved package; manual review required',
+        }) }]);
+        else expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+        const expectedWrites = branch === 'wrong category' ? 1 : 5;
+        expect(wp.writes()).toBe(expectedWrites);
+        expect(move).not.toHaveBeenCalled();
+        await expect(execute(request, effect)).rejects.toThrow(/ROUTED_EXISTING_OR_UNCERTAIN_DRAFT/);
+        expect(wp.writes()).toBe(expectedWrites);
+        return;
+      }
+      if (result[0]?.status === 'rejected') throw result[0].reason;
+      expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect(wp.writes()).toBe(5);
+      expect(move).toHaveBeenCalledExactlyOnceWith(folder, fixture.setup.destination.archiveParent);
+      expect(await fixture.provider.folder(folder.id)).toMatchObject({ id: folder.id, parent: fixture.setup.destination.archiveParent });
+      expect(await readStagingReadyRow(fixture.db, binding(renewal.job).key)).toMatchObject({ state: 'awaiting_editor' });
+      const key = attempt.keys[0];
+      const checkpoint = await readDispatchRecoverySnapshot(fixture.db, key);
+      await expect(execute(request, effect)).rejects.toThrow(/ROUTED_/);
+      expect(await readDispatchRecoverySnapshot(fixture.db, key)).toEqual(checkpoint);
+      expect(wp.writes()).toBe(5);
+      expect(move).toHaveBeenCalledTimes(1);
+    } finally { move.mockRestore(); }
   }
-  expect(await first.provider.folder(first.setup.ready.id)).toMatchObject({
-    id: preparedFolder.id, parent: first.setup.destination.archiveParent,
-  });
-  expect(first.providerState()).toMatchObject({
-    draft: { status: 'draft', mediaVerified: true, promotionVerified: true }, cards: 1, archived: true,
-  });
-  expect(await first.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?')
-    .bind(binding(peer).key).first('state')).toBe('awaiting_editor');
+
+  now = accepted.acceptedAt + 1;
+  const firstSelected = timedJob(peer);
+  const firstPeer = await readStagingReadyRow(first.db, binding(selected).key);
+  const peerReady = { state: 'ready' } as const;
+  await handoffFixture(0, { scope, job: firstSelected, peer: peerReady,
+    peerReceipt: receipt('peerDisposition', { scope, finalPassDigest, key: binding(selected).key,
+      manifestDigest: ready.packages[1].manifestDigest, folderId: selected.setup.ready.id,
+      parent: selected.setup.ready.parent, rowDigest: digest(firstPeer), disposition: peerReady },
+    'reviewer', now + 30_000, 1, now) });
   expect(await Promise.all(fixtures.map(rawSnapshot))).toEqual(rawBefore);
-  expect(fixtures[1].effects()).toEqual({ draft: 0, media: 0, promotion: 0, teams: 0, archive: 0 });
   expect(await preflight.preflight(ready)).toMatchObject({ status: 'BLOCKED' });
   graph.mockClear();
   expect(await preflight.recheckSingleton(ready, binding(qualification.jobs[1]).key)).toMatchObject({ status: 'PASS' });
@@ -1068,9 +1196,12 @@ it('checks both exact durable packages, then rechecks only the selected singleto
     expect(await restarted.preflight.renewSingleton(renewal)).toMatchObject({ status: 'BLOCKED', code: 'ROUTED_AUTHORITY_WITHDRAWN' });
     expect(fixtures.map(fixture => fixture.effects())).toEqual(initialEffects);
     expect(() => restarted.preflight.execute()).toThrow('ROUTED_PROVIDER_WRITES_DISABLED');
+    fault = undefined;
+    withdrawn = '';
+    await handoffFixture(1, renewal);
+    expect(await Promise.all(fixtures.map(rawSnapshot))).toEqual(rawBefore);
   } finally { now = time; fault = undefined; withdrawn = ''; }
-
-})));
+}
 
 it('rejects campaign routes without the separate source authority key', async () => {
   const job = structuredClone(qualification.jobs[0]);
