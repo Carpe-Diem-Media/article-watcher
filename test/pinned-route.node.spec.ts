@@ -48,3 +48,54 @@ it('prepares, imports, verifies, archives and replays one pinned sponsored route
   expect(await f.db.prepare('SELECT evidence FROM local_article_journeys WHERE job_key = ?')
     .bind(prepared.key).first('evidence')).toBe(retained);
 });
+
+it('hands off two independently approved sponsors using their exact pinned child categories', async () => {
+  const first = await createPinnedRouteFixture({ slot: 'first' });
+  open.push(first);
+  const second = await createPinnedRouteFixture({ slot: 'second', db: first.db });
+  open.push(second);
+
+  const firstReady = await first.prepare();
+  const secondReady = await second.prepare();
+  // Both jobs already have immutable pins when the active policy changes the first sponsor's category.
+  await first.supersede(true);
+
+  const posts = [];
+  for (const [fixture, prepared, category] of [[first, firstReady, 82002], [second, secondReady, 82003]] as const) {
+    const originals = async () => Promise.all((await fixture.provider.files(fixture.setup.raw.id)).map(async file => ({
+      file, bytes: await fixture.provider.read(file.id, file.size),
+    })));
+    const before = await originals();
+    expect(JSON.parse(prepared.manifest).route.decision.child.termId).toBe(category);
+    const result = await fixture.dispatch();
+    expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+    const { draft, cards } = fixture.providerState();
+    expect(draft).toMatchObject({ packageKey: prepared.key, manifestDigest: prepared.manifestDigest,
+      status: 'draft', categoryIds: [category], contentVerified: true, mediaVerified: true, promotionVerified: true });
+    posts.push(draft!.postId);
+    expect(cards).toBe(1);
+    expect(await fixture.provider.folder(fixture.setup.ready.id)).toMatchObject({
+      id: fixture.setup.ready.id, parent: fixture.setup.destination.archiveParent,
+    });
+    expect(await originals()).toEqual(before);
+    expect(await first.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?')
+      .bind(prepared.key).first('state')).toBe('awaiting_editor');
+    expect(await fixture.dispatch()).toEqual(result);
+    expect(fixture.effects()).toEqual({ draft: 1, media: 1, promotion: 1, teams: 1, archive: 1 });
+  }
+  expect(new Set(posts).size).toBe(2);
+});
+
+it('stops before editorial handoff when WordPress returns an extra parent category', async () => {
+  const fixture = await createPinnedRouteFixture();
+  open.push(fixture);
+  await fixture.prepare();
+  fixture.hooks.afterProviderMutation = effect => {
+    if (effect === 'draft') fixture.editorChangesCategories([82002, 82001], false);
+  };
+  const [result] = await fixture.dispatch();
+  expect(result.status).toBe('rejected');
+  if (result.status === 'rejected') expect(result.reason.message).toMatch(/category differs from the pinned singleton/);
+  expect(fixture.effects()).toEqual({ draft: 1, media: 0, promotion: 0, teams: 0, archive: 0 });
+  expect(fixture.providerState()).toMatchObject({ cards: 0, archived: false });
+});
