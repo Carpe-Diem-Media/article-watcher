@@ -43,7 +43,7 @@ export async function openSupervisedBinding({ approval, record, assertCurrent })
     'VAW39_SUPERVISED_OBSERVER_SOURCE_DRIFT');
   const { observeStaging } = await import(observerModule);
   const providerModule = new URL('./routed-providers.mjs', import.meta.url);
-  requireBinding(sha(await readFile(providerModule)) === 'f5e60f8937e8e814530187a92ca73c026417f1e26079acdb52b5e3d3e1595195',
+  requireBinding(sha(await readFile(providerModule)) === '1a5e9d132f16640f43f89a5f2234be7099308e8858c19dd516077c4e3f059333',
     'VAW39_SUPERVISED_PROVIDER_SOURCE_DRIFT');
   const { routedProviders } = await import(providerModule);
   requireBinding(typeof observeStaging === 'function', 'VAW39_SUPERVISED_CURRENT_OBSERVERS_MISSING');

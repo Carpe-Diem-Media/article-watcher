@@ -66,17 +66,17 @@ export function routedProviders({ appAccessToken, connection, env, request = fet
       const parsed = new URL(url);
       const method = init.method ?? 'GET';
       if (parsed.username || parsed.password || parsed.hash || !allowedOrigins.includes(parsed.origin) ||
-          offers.get(url) !== method || !['GET', 'PUT'].includes(method)) deny();
-      offers.delete(url);
+          offers.get(parsed.href) !== method || !['GET', 'PUT'].includes(method)) deny();
+      offers.delete(parsed.href);
       if (method === 'GET') await assertCurrent();
       const headers = new Headers(init.headers);
       if (headers.has('Authorization') || headers.has('Cookie')) deny();
-      return request(url, { ...init, headers, redirect:'error' });
+      return request(parsed.href, { ...init, headers, redirect:'error' });
     }
     function remember(url, method) {
       const u = new URL(url);
       if (u.username || u.password || u.hash || !allowedOrigins.includes(u.origin) || offers.size >= 128) deny();
-      offers.set(url, method);
+      offers.set(u.href, method);
     }
     async function graphRequest(url, init = {}) {
       const u = new URL(url);
