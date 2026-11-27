@@ -1,0 +1,72 @@
+{
+  "candidate": "7d444b6ad7ff1943698dbb43ef62e7f4bb261d0d",
+  "sourceDigests": {
+    "supervised-binding.mjs": "c913e574d296eda601bef82feb4c58f3453f52d7c484461d0f2712a9a814cac9",
+    "supervised-staging-observer.mjs": "f19dda475b0f9f6208455f5b82f0fc3d964473bd81c94d2ba7ae0835c0a1ff9a",
+    "supervised-targets.mjs": "68a5cd5c70ffcfbb4b5006b548e64a226b07921023e90acf7b8f162f23b0acff",
+    "routed-providers.mjs": "f5e60f8937e8e814530187a92ca73c026417f1e26079acdb52b5e3d3e1595195"
+  },
+  "approvalDigest": "f40a0f9da3aa9b00cbe993d5e1ebb89525953e367aa76245aed4975666d75a8b",
+  "stopDenialObserved": true,
+  "policy": {
+    "commit": "d4c3e2fbc7ace6d3b7be6c7af5644b30132eb9ca",
+    "path": "ops/vaw-39/test-routing-policy.yaml",
+    "sourceDigest": "9f0030ad30f41ceeb708057a2461a857eae54bb3f1c96eb5ae2a99c03f92191e",
+    "digest": "0f3b4755de6c308ab9c12e0da2693988c44ac9adf4b718e7965aa8fc7c395808",
+    "revision": "vaw-39-test-1",
+    "siteKey": "voelgoed-staging",
+    "environment": "staging"
+  },
+  "owner": {
+    "kind": "plane",
+    "actor": "2d75ac08-a11c-4fe1-9545-c1d885f83955",
+    "reference": "https://app.plane.so/symphony-development/browse/VAW-39#comment-a05f1da0-fba1-4be5-bd9a-2e0da1fa83d8",
+    "approvedAt": "2026-11-27T11:51:45.342352Z"
+  },
+  "trialScope": "https://app.plane.so/symphony-development/browse/VAW-39#comment-9406c8a9-951d-4ff5-8d35-8adfad3c81f8",
+  "jobs": [
+    {
+      "company": "onderwys-test-1",
+      "job": "vaw-39-onderwys-test-001",
+      "child": {
+        "key": "aanlyn-onderwys",
+        "termId": 646,
+        "slug": "aanlyn-onderwys",
+        "taxonomy": "category",
+        "parentId": 633,
+        "eligibility": "assignment",
+        "parentKey": "leefstyl"
+      },
+      "parent": {
+        "key": "leefstyl",
+        "termId": 633,
+        "slug": "leefstyl",
+        "taxonomy": "category",
+        "parentId": 0,
+        "eligibility": "hierarchy"
+      }
+    },
+    {
+      "company": "vakansie-test-2",
+      "job": "vaw-39-vakansie-test-002",
+      "child": {
+        "key": "vakansie-vennoot",
+        "termId": 581,
+        "slug": "vakansie-vennoot",
+        "taxonomy": "category",
+        "parentId": 630,
+        "eligibility": "assignment",
+        "parentKey": "vennote"
+      },
+      "parent": {
+        "key": "vennote",
+        "termId": 630,
+        "slug": "vennote",
+        "taxonomy": "category",
+        "parentId": 0,
+        "eligibility": "hierarchy"
+      }
+    }
+  ],
+  "providerMode": "offline source review only"
+}
