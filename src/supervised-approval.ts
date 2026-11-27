@@ -1,0 +1,104 @@
+/** Owner authorization read from the trusted operator's reviewed private boundary. */
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { type IntakeBinding } from './routing/intake';
+import { type RoutingSite, isDigest } from './routing/policy';
+import type { RoutedGraphNamespace } from './staging-preflight';
+import type { ReadySetup } from './trusted-ready';
+
+export const supervisedMode = 'supervised-v0.4.0' as const;
+export const ownerDigest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
+
+export interface SupervisedApproval {
+  mode: typeof supervisedMode;
+  sourceSha: string;
+  bindingDigest: string;
+  databaseId: string;
+  operator: string;
+  owner: { kind: 'plane' | 'direct'; actor: string; reference: string; approvedAt: string };
+  policy: { commit: string; path: string; sourceDigest: string; digest: string; revision: string; site: RoutingSite };
+  jobs: { setup: ReadySetup; namespace: RoutedGraphNamespace; intake: IntakeBinding }[];
+  teams: { credentialReference: string; webhookSha256: string };
+}
+
+export interface SupervisedApprovalPin {
+  mode: typeof supervisedMode;
+  path: string;
+  digest: string;
+  sourceSha: string;
+  databaseId: string;
+}
+
+const denied = () => new Error('SUPERVISED_OWNER_APPROVAL_DENIED');
+const nonempty = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+
+export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promise<SupervisedApproval> {
+  try {
+    const directory = dirname(pin.path);
+    if (pin.mode !== supervisedMode || !isAbsolute(pin.path) || !isDigest(pin.digest) ||
+        !/^[a-f0-9]{40}$/.test(pin.sourceSha) || !nonempty(pin.databaseId) ||
+        await realpath(directory) !== directory) throw denied();
+    const dir = await lstat(directory);
+    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o777) !== 0o700) throw denied();
+    const stopped = async () => lstat(join(directory, 'STOP')).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    if (await stopped()) throw denied();
+    const handle = await open(pin.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let record: SupervisedApproval;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() ||
+          (info.mode & 0o777) !== 0o600 || info.size > 256_000) throw denied();
+      const buffer = Buffer.alloc(info.size + 1);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== info.size || ownerDigest(buffer.subarray(0, bytesRead)) !== pin.digest) throw denied();
+      record = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+    } finally { await handle.close(); }
+    if (await stopped()) throw denied();
+    const { owner, operator, policy, jobs, teams } = record;
+    if (record.mode !== pin.mode || record.sourceSha !== pin.sourceSha || record.databaseId !== pin.databaseId ||
+        !isDigest(record.bindingDigest) || !nonempty(operator) || !nonempty(owner.actor) || !nonempty(owner.reference) ||
+        !Number.isFinite(Date.parse(owner.approvedAt)) || !['plane', 'direct'].includes(owner.kind) ||
+        !/^[a-f0-9]{40}$/.test(policy.commit) || !isDigest(policy.sourceDigest) || !isDigest(policy.digest) ||
+        !['staging', 'isolated-test'].includes(policy.site.environment) ||
+        !nonempty(teams.credentialReference) || !isDigest(teams.webhookSha256) ||
+        jobs.length !== 2 || new Set(jobs.map(job => job.setup.company)).size !== jobs.length ||
+        new Set(jobs.map(job => job.setup.job)).size !== jobs.length ||
+        new Set(jobs.map(job => job.setup.destination.category)).size !== jobs.length) throw denied();
+    const ids = jobs.flatMap(({ setup, namespace }) => [
+      namespace.companyId, ...Object.values(namespace.lanes), setup.raw.id, setup.ready.id,
+      ...setup.originals.map(file => file.id),
+    ]);
+    if (ids.some(id => !nonempty(id)) || new Set(ids).size !== ids.length ||
+        jobs.some(({ namespace }) => ids.includes(namespace.rootId))) throw denied();
+    const pairDestination = jobs[0].setup.destination;
+    for (const { setup, namespace, intake } of jobs) {
+      const { destination } = setup;
+      const location = intake.location;
+      if (setup.admissionMode !== 'route-aware-v2' || setup.databaseId !== pin.databaseId ||
+          setup.sourceSha !== pin.sourceSha || setup.operator !== operator ||
+          intake.company !== setup.company || intake.job !== setup.job || !isDeepStrictEqual(intake.destination, policy.site) ||
+          setup.editorialRevision !== intake.sourceRevision ||
+          !isDeepStrictEqual(setup.originals.map(({ id, parent, etag, sha256 }) => ({ id, parent, etag, sha256 })), intake.originals) ||
+          namespace.rootId !== jobs[0].namespace.rootId ||
+          (['tenant', 'site', 'drive', 'team', 'channel', 'mode'] as const)
+            .some(key => !nonempty(destination[key]) || destination[key] !== pairDestination[key]) ||
+          setup.raw.parent !== namespace.lanes['00-raw-unedited'] ||
+          setup.ready.parent !== namespace.lanes['01-ready-for-wp'] ||
+          destination.archiveParent !== namespace.lanes['02-drafts-created'] ||
+          location.tenant !== destination.tenant || location.site !== destination.site || location.drive !== destination.drive ||
+          location.companyLane.id !== namespace.companyId || location.companyLane.parent !== namespace.rootId ||
+          !isDeepStrictEqual(location.raw, setup.raw) || !isDeepStrictEqual(location.ready, setup.ready) ||
+          location.archive.id !== destination.archiveParent || location.archive.parent !== namespace.companyId ||
+          destination.wpOrigin !== policy.site.origin || destination.wpEndpoint !== policy.site.endpoint ||
+          destination.databaseFingerprint !== policy.site.databaseFingerprint ||
+          destination.uploadsFingerprint !== policy.site.uploadsFingerprint) throw denied();
+    }
+    return record;
+  } catch { throw denied(); }
+}

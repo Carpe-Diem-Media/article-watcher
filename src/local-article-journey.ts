@@ -82,6 +82,23 @@ export interface ReviewDecision {
   actor: string;
   reason: string;
   action: 'approve' | 'reject';
+  provenance?: {
+    kind: 'owner-authorized-machine-release';
+    approvalReference: string;
+    approvalDigest: string;
+    ownerActor: string;
+  };
+}
+
+export type MachineReleaseProvenance = NonNullable<ReviewDecision['provenance']>;
+
+export function matchesReleaseActor(decision: ReviewDecision, editor: string, expected?: MachineReleaseProvenance) {
+  return expected
+    ? decision.actor === expected.ownerActor && decision.provenance?.kind === expected.kind &&
+      decision.provenance.ownerActor === expected.ownerActor &&
+      decision.provenance.approvalDigest === expected.approvalDigest &&
+      decision.provenance.approvalReference === expected.approvalReference
+    : decision.provenance === undefined && decision.actor === editor;
 }
 
 export class LocalArticleJourney {

@@ -5,7 +5,7 @@ import { parseAdvertorial } from './article-content';
 import { preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
 import { evaluatePublication } from './editorial-preparation';
 import type { ClientConfig, Env } from './index';
-import { LocalArticleJourney, type LocalWordPress, type Manifest } from './local-article-journey';
+import { LocalArticleJourney, matchesReleaseActor, type MachineReleaseProvenance, type LocalWordPress, type Manifest } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 import { selectPackageMode, type PinnedPhase, type RoutePackages } from './routing/route-package';
@@ -135,6 +135,7 @@ export interface Dependencies {
   routing?: RoutePackages;
   /** Internal to the authenticated routed handoff composition. */
   routedHandoff?: true;
+  supervisedRelease?: MachineReleaseProvenance;
   /** Check the externally fenced dispatch owner of this approved v2 job. */
   assertRouteOwner?(key: string): Promise<void>;
 }
@@ -544,7 +545,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       'RAW inventory changed');
       const { manifest, article, image } = await journey.verifyReleasedPackage(archived ? 'archived' : 'ready', row);
       requireMatch(JSON.stringify(manifest) === row.manifest && decision.action === 'approve' &&
-        decision.actor === setup.editor && decision.reason.trim() &&
+        matchesReleaseActor(decision, setup.editor, deps.supervisedRelease) && decision.reason.trim() &&
         isDeepStrictEqual(manifest.approval, { actor: decision.actor, binding: decision.binding }) &&
         decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
         decision.binding.revision === setup.editorialRevision &&

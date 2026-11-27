@@ -433,7 +433,7 @@ export async function createPinnedRouteFixture(options?: {
   };
 
   return {
-    db, setup, intake, policies, routing, sqlLimits,
+    db, setup, intake, policies, routing, sqlLimits, yamlSource, observedTaxonomy,
     prepare: async () => {
       const result = await prepareTrustedReady(setup, producer);
       prepared = result;

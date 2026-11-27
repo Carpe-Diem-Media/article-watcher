@@ -12,6 +12,7 @@ import type { ReviewDecision } from './local-article-journey';
 export interface ProducerRecord {
   kind: 'article-watcher-producer-v1'; scope: string; checkpoint: ProducerCheckpoint; proof?: SignedReceipt;
   databaseId: string; sourceSha: string; rowDigest: string;
+  provenance?: { kind: 'owner-authorized-machine-release'; approvalReference: string; approvalDigest: string; ownerActor: string };
 }
 export interface SignedReceipt { payload: string; signature: string }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -71,7 +72,7 @@ export function createReadyAuthority(options: {
     }
     const decision = value.decision;
     if (value.kind !== 'ready-editor-v1' || value.setupDigest !== digest(setup) || value.human !== true ||
-        !decision || !['approve', 'reject'].includes(decision.action) || decision.actor !== setup.editor ||
+        !decision || decision.provenance !== undefined || !['approve', 'reject'].includes(decision.action) || decision.actor !== setup.editor ||
         typeof decision.reason !== 'string' || !decision.reason.trim() ||
         decision.binding.companyId !== setup.company || decision.binding.jobId !== setup.job ||
         decision.binding.revision !== setup.editorialRevision ||
@@ -138,15 +139,26 @@ async function createPrivate(path: string, bytes: string, directory: string) {
   await syncDirectory(directory);
 }
 
-async function readProducerRecord(path: string, scope: string, setup: ReadySetup, producerKey: KeyObject) {
+async function readProducerRecord(path: string, scope: string, setup: ReadySetup, producerKey?: KeyObject,
+  supervised?: ProducerRecord['provenance']) {
   let text: string;
   try { text = await readPrivate(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
-  const record = checked<ProducerRecord>(JSON.parse(text), producerKey);
+  const parsed = JSON.parse(text);
+  const record = supervised ? parsed as ProducerRecord : checked<ProducerRecord>(parsed, producerKey!);
   if (record.kind !== 'article-watcher-producer-v1' || record.scope !== scope ||
       record.checkpoint.key !== preparedArticleKey(setup.company, setup.job) ||
       record.checkpoint.setupDigest !== digest(setup) || record.databaseId !== setup.databaseId ||
-      record.sourceSha !== setup.sourceSha || record.rowDigest !== checkpointRowDigest(record.checkpoint))
+      record.sourceSha !== setup.sourceSha || record.rowDigest !== checkpointRowDigest(record.checkpoint) ||
+      (supervised && !isDeepStrictEqual(record.provenance, supervised)) ||
+      (supervised && (!isDeepStrictEqual(Object.keys(record).sort(),
+        ['checkpoint', 'databaseId', 'kind', 'provenance', 'rowDigest', 'scope', 'sourceSha']) ||
+        record.checkpoint.decision.action !== 'approve' || record.checkpoint.decision.actor !== supervised.ownerActor ||
+        !isDeepStrictEqual(record.checkpoint.decision.provenance, {
+          kind: supervised.kind, approvalReference: supervised.approvalReference,
+          approvalDigest: supervised.approvalDigest, ownerActor: supervised.ownerActor,
+        }))) ||
+      (!supervised && record.provenance !== undefined))
     fail('JOURNAL_BINDING_INVALID');
   return record;
 }
@@ -159,15 +171,29 @@ export async function readFileProducerRecord(directory: string, setup: ReadySetu
   return readProducerRecord(join(directory, scope + '.journal'), scope, setup, producerKey);
 }
 
+/** Reads the owner-authorized machine-release journal without treating it as a signature. */
+export async function readSupervisedProducerRecord(directory: string, setup: ReadySetup,
+  provenance: NonNullable<ProducerRecord['provenance']>) {
+  await privateDirectory(directory);
+  const scope = digest({ databaseId: setup.databaseId, company: setup.company, job: setup.job });
+  return readProducerRecord(join(directory, scope + '.journal'), scope, setup, undefined, provenance);
+}
+
 /** Local pilot only: all writers share one private filesystem directory. Failed runs retain the lock. */
 export function createFileProducerSession(options: {
-  directory: string; setup: ReadySetup; producerKey: KeyObject;
-  signCheckpoint(payload: ProducerRecord): Promise<SignedReceipt>;
+  directory: string; setup: ReadySetup; producerKey?: KeyObject;
+  signCheckpoint?(payload: ProducerRecord): Promise<SignedReceipt>;
+  supervisedProvenance?: ProducerRecord['provenance'];
   assertAuthorization?(): Promise<void>;
   checkpointProof?(): SignedReceipt | undefined;
   validateCheckpoint(checkpoint: ProducerCheckpoint, proof: SignedReceipt | undefined, purpose: 'record' | 'read'): void | Promise<void>;
 }): ProducerDependencies['exclusive'] {
   options = { ...options };
+  if (!options.supervisedProvenance && (!options.producerKey || !options.signCheckpoint))
+    fail('PRODUCER_SIGNER_REQUIRED');
+  if (options.supervisedProvenance && (!options.supervisedProvenance.approvalReference.trim() ||
+      !/^[a-f0-9]{64}$/.test(options.supervisedProvenance.approvalDigest) ||
+      !options.supervisedProvenance.ownerActor.trim())) fail('SUPERVISED_PROVENANCE_INVALID');
   const setup = structuredClone(options.setup);
   const scope = digest({ databaseId: setup.databaseId, company: setup.company, job: setup.job });
   const lockPath = join(options.directory, scope + '.lock');
@@ -188,7 +214,7 @@ export function createFileProducerSession(options: {
     };
     const read = async () => {
       await assertOwner();
-      const payload = await readProducerRecord(journalPath, scope, setup, options.producerKey);
+      const payload = await readProducerRecord(journalPath, scope, setup, options.producerKey, options.supervisedProvenance);
       if (!payload) return null;
       await options.validateCheckpoint(payload.checkpoint, payload.proof, 'read');
       return structuredClone(payload.checkpoint);
@@ -206,11 +232,17 @@ export function createFileProducerSession(options: {
       const proof = options.checkpointProof?.();
       const payload: ProducerRecord = { kind: 'article-watcher-producer-v1', scope, checkpoint: structuredClone(checkpoint),
         databaseId: setup.databaseId, sourceSha: setup.sourceSha, rowDigest: checkpointRowDigest(checkpoint),
-        ...(proof ? { proof } : {}) };
-      const signed = await options.signCheckpoint(payload);
-      if (!isDeepStrictEqual(checked(signed, options.producerKey), payload)) fail('JOURNAL_SIGNER_CONFLICT');
+        ...(proof ? { proof } : {}), ...(options.supervisedProvenance ? { provenance: options.supervisedProvenance } : {}) };
+      const bytes = options.supervisedProvenance ? JSON.stringify(payload) : await (async () => {
+        const producerKey = options.producerKey;
+        const signCheckpoint = options.signCheckpoint;
+        if (!producerKey || !signCheckpoint) throw new Error('PRODUCER_SIGNER_REQUIRED');
+        const signed = await signCheckpoint(payload);
+        if (!isDeepStrictEqual(checked(signed, producerKey), payload)) fail('JOURNAL_SIGNER_CONFLICT');
+        return JSON.stringify(signed);
+      })();
       await assertOwner();
-      await createPrivate(journalPath, JSON.stringify(signed), options.directory);
+      await createPrivate(journalPath, bytes, options.directory);
       if (!isDeepStrictEqual(await read(), checkpoint)) fail('JOURNAL_READBACK_CONFLICT');
     } });
     await assertOwner();
