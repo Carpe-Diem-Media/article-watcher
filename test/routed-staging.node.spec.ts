@@ -1456,7 +1456,7 @@ it('cannot turn an A1 observation without provider time into durable qualificati
   });
 });
 
-it.each(['terminal replay', 'wrong category', 'uncertain Teams'])(
+it.each(['terminal replay', 'wrong category', 'uncertain Teams', 'lost scanner exclusion', 'lost staging containment'])(
   'composes supervised owner approval across two TEST jobs with %s', async scenario => {
   const previous = fixtures;
   await withPassStore(async directory => {
@@ -1491,6 +1491,9 @@ it.each(['terminal replay', 'wrong category', 'uncertain Teams'])(
       const providers = new Map<string, ReturnType<typeof harness>>();
       const created: string[] = [];
       let clock = time;
+      const losesStaging = scenario === 'lost scanner exclusion' || scenario === 'lost staging containment';
+      let uploadSessions = 0;
+      let stagingLost = false;
       const host: SupervisedOperatorBinding = {
         approval, db: allocation.db, passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory,
         readPolicySource: async () => yaml,
@@ -1499,8 +1502,13 @@ it.each(['terminal replay', 'wrong category', 'uncertain Teams'])(
           readAuthority: 'fixture-taxonomy', terms: structuredClone(first.observedTaxonomy) }) },
         authorizeTaxonomyRead: async request => request.readAuthority === 'fixture-taxonomy',
         graph: job => graphTransport(find(job.setup.company)),
-        preparationGraph: job => preparationTransport(find(job.setup.company), created),
-        async verifyStaging() {},
+        preparationGraph: job => preparationTransport(find(job.setup.company), created, () => {
+          uploadSessions++;
+          stagingLost = losesStaging;
+        }),
+        async verifyStaging() {
+          if (stagingLost) throw new Error(scenario);
+        },
         wordpress: job => ({ inspectDraft: async () => ({ site: job.route.decision.site, complete: true,
           observedAt: new Date(time).toISOString(), readId: 'fixture-read', readAuthority: 'fixture-reader', matches: [] }) }),
         dispatchWordPressTeams: job => providers.get(job.setup.company)!.transport,
@@ -1542,6 +1550,14 @@ it.each(['terminal replay', 'wrong category', 'uncertain Teams'])(
       await operator.installPolicy();
       await operator.qualifyInitial();
       await expect(operator.prepare(jobs[0].setup.company, jobs[1].setup.job)).rejects.toThrow('SUPERVISED_OPERATOR_SCOPE_INVALID');
+      if (losesStaging) {
+        await expect(operator.prepare(first.setup.company, first.setup.job))
+          .rejects.toThrow('Active producer session rejected content upload');
+        expect(uploadSessions).toBe(1);
+        expect(created).toEqual([]);
+        expect(first.readyBytes.size).toBe(0);
+        return;
+      }
       for (const [index, fixture] of fixtures.entries()) {
         created.length = 0;
         const result = await operator.prepare(fixture.setup.company, fixture.setup.job);

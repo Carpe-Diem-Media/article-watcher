@@ -19,7 +19,7 @@ import { createSupervisedPreparation } from './supervised-preparation';
 import type { TrustedReadyGraphTransport } from './trusted-ready-graph';
 import type { ReadySetup } from './trusted-ready';
 
-type ObservationPhase = 'policy' | 'initial' | 'preparation' | 'ready' | 'handoff' | 'draft' |
+type ObservationPhase = 'policy' | 'initial' | 'preparation' | 'preparation-mutation' | 'ready' | 'handoff' | 'draft' |
   'media' | 'promotion' | 'teams' | 'archive';
 type PolicyDependencies = ConstructorParameters<typeof RoutingPolicies>[2];
 type PolicyAction = 'draft' | 'validate' | 'approve' | 'activate';
@@ -150,6 +150,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     return createSupervisedPreparation({ job, db, policies, intake, producerDirectory: binding.producerDirectory,
       graph: binding.graph(structuredClone(job)), transport: binding.preparationGraph(structuredClone(job)),
       approvalReference: owner.reference, approvalDigest: approval.digest, ownerActor: owner.actor,
+      verifyMutationStaging: () => observe('preparation-mutation', job.setup),
       async assertCurrent() {
         await currentApproval();
         await assertActive();

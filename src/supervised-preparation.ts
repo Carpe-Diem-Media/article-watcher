@@ -30,6 +30,7 @@ export function createSupervisedPreparation(options: {
   graph: Parameters<typeof verifyRoutedGraph>[3];
   transport: TrustedReadyGraphTransport;
   assertCurrent(): Promise<void>;
+  verifyMutationStaging(): Promise<void>;
   approvalReference: string;
   approvalDigest: string;
   ownerActor: string;
@@ -64,8 +65,9 @@ export function createSupervisedPreparation(options: {
     },
   };
   const routing = new RoutePackages(options.db, options.policies, options.intake, authority);
-  const storage = createRoutedTrustedReadyGraphStorage(setup, options.transport, async bound => {
+  const storage = createRoutedTrustedReadyGraphStorage(setup, options.transport, async (bound, phase) => {
     if (!isDeepStrictEqual(bound, setup)) throw new Error('SUPERVISED_PREPARATION_BINDING_INVALID');
+    if (phase === 'mutation') await options.verifyMutationStaging();
     await options.assertCurrent();
   }, () => verifyRoutedGraph(setup, namespace, null, options.graph, 'hierarchy'));
   const exclusive = createFileProducerSession({
