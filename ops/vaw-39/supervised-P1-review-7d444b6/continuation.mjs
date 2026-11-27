@@ -44,6 +44,7 @@ export async function continueHeldDispatch(core, dependencies, options) {
       !peer.claim && !peer.job, 'CONTINUATION_CHECKPOINT_CHANGED');
     const recorded = JSON.parse(held.claim);
     requireMatch(recorded.attempt.id === decision.priorAttemptId &&
+      sha(held.claim) === decision.claimDigest &&
       recorded.attempt.approvalDigest === sha(recorded.approval) && recorded.attempt.expiresAt <= now() &&
       recorded.attempt.sourceSha === sourceSha && isDeepStrictEqual(recorded.attempt.keys, [key]),
     'CONTINUATION_PRIOR_ATTEMPT_CHANGED');
@@ -53,8 +54,8 @@ export async function continueHeldDispatch(core, dependencies, options) {
       `package:${entry.setup.company}:${entry.setup.job}` === key, 'CONTINUATION_ENTRY_CHANGED');
     return { recorded, entry };
   };
-  const readEffects = async entry => {
-    const facts = await observe();
+  const readEffects = async (entry, beforeRelease) => {
+    const facts = await observe({ beforeRelease });
     requireMatch(isDeepStrictEqual(facts, decision.observed) &&
       facts.postId === decision.postId && facts.attachmentId === decision.attachmentId &&
       facts.status === 'draft' && facts.contentVerified === true && facts.mediaVerified === true &&
@@ -68,7 +69,7 @@ export async function continueHeldDispatch(core, dependencies, options) {
     return facts;
   };
   const { recorded, entry } = await before();
-  const facts = await readEffects(entry);
+  const facts = await readEffects(entry, true);
   const remainingEffects = [
     ...(facts.promotion === 'VERIFIED_ABSENT' ? ['promotion'] : []),
     ...(facts.notificationId === null ? ['teams'] : []),
@@ -78,13 +79,15 @@ export async function continueHeldDispatch(core, dependencies, options) {
   await releaseStoppedDispatchOwner({ directory, databaseId, key, authorize: authorizeOwner,
     async reconcile() {
       await before();
-      await readEffects(entry);
-      await current();
+      await readEffects(entry, true);
+      await before();
       return true;
     },
   });
+  await current();
   return withDispatchOwnership({ directory, databaseId, keys: [key], assertAuthority: current }, async owner => {
     await before();
+    await readEffects(entry, false);
     const attempt = { id: decision.attemptId, operator: recorded.attempt.operator,
       sourceSha, approvalDigest: recorded.attempt.approvalDigest, keys: [key],
       validFrom: decision.startsAt, expiresAt: decision.expiresAt, effects: remainingEffects };
@@ -109,7 +112,7 @@ export async function continueHeldDispatch(core, dependencies, options) {
         requireMatch(isDeepStrictEqual(context.entry, entry) && context.snapshotDigest === decision.snapshotDigest,
           'CONTINUATION_RECOVERY_SNAPSHOT_CHANGED');
         await before();
-        await readEffects(entry);
+        await readEffects(entry, false);
         return { recoveryAttemptId: attempt.id, observedPostId: decision.postId,
           observedAttachmentId: decision.attachmentId, remainingEffects,
           ...(facts.promotion === 'VERIFIED_PRESENT' ? { promotionVerified: true } : {}),
