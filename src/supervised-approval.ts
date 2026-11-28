@@ -9,6 +9,7 @@ import { type RoutingSite, isDigest } from './routing/policy';
 import type { RoutedGraphNamespace } from './staging-preflight';
 import type { ReadySetup } from './trusted-ready';
 
+export const maxSupervisedJobs = 12;
 export const supervisedMode = 'supervised-v0.4.0' as const;
 export const ownerDigest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
@@ -67,16 +68,29 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
         !/^[a-f0-9]{40}$/.test(policy.commit) || !isDigest(policy.sourceDigest) || !isDigest(policy.digest) ||
         !['staging', 'isolated-test'].includes(policy.site.environment) ||
         !nonempty(teams.credentialReference) || !isDigest(teams.webhookSha256) ||
-        jobs.length !== 2 || new Set(jobs.map(job => job.setup.company)).size !== jobs.length ||
-        new Set(jobs.map(job => job.setup.job)).size !== jobs.length ||
-        new Set(jobs.map(job => job.setup.destination.category)).size !== jobs.length) throw denied();
-    const ids = jobs.flatMap(({ setup, namespace }) => [
-      namespace.companyId, ...Object.values(namespace.lanes), setup.raw.id, setup.ready.id,
-      ...setup.originals.map(file => file.id),
-    ]);
+        !Array.isArray(jobs) || jobs.length === 0 || jobs.length > maxSupervisedJobs ||
+        new Set(jobs.map(({ setup }) => JSON.stringify([setup.company, setup.job]))).size !== jobs.length) throw denied();
+    const companies = new Map<string, { namespace: RoutedGraphNamespace; category: number }>();
+    const categories = new Set<number>();
+    const ids: string[] = [];
+    for (const { setup, namespace } of jobs) {
+      if (!nonempty(setup.company) || !nonempty(setup.job) || !Number.isSafeInteger(setup.destination.category) ||
+          setup.destination.category <= 1) throw denied();
+      const registered = companies.get(setup.company);
+      if (registered) {
+        if (!isDeepStrictEqual(registered.namespace, namespace) ||
+            registered.category !== setup.destination.category) throw denied();
+      } else {
+        if (categories.has(setup.destination.category)) throw denied();
+        categories.add(setup.destination.category);
+        companies.set(setup.company, { namespace, category: setup.destination.category });
+        ids.push(namespace.companyId, ...Object.values(namespace.lanes));
+      }
+      ids.push(setup.raw.id, setup.ready.id, ...setup.originals.map(file => file.id));
+    }
     if (ids.some(id => !nonempty(id)) || new Set(ids).size !== ids.length ||
         jobs.some(({ namespace }) => ids.includes(namespace.rootId))) throw denied();
-    const pairDestination = jobs[0].setup.destination;
+    const batchDestination = jobs[0].setup.destination;
     for (const { setup, namespace, intake } of jobs) {
       const { destination } = setup;
       const location = intake.location;
@@ -87,7 +101,7 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
           !isDeepStrictEqual(setup.originals.map(({ id, parent, etag, sha256 }) => ({ id, parent, etag, sha256 })), intake.originals) ||
           namespace.rootId !== jobs[0].namespace.rootId ||
           (['tenant', 'site', 'drive', 'team', 'channel', 'mode'] as const)
-            .some(key => !nonempty(destination[key]) || destination[key] !== pairDestination[key]) ||
+            .some(key => !nonempty(destination[key]) || destination[key] !== batchDestination[key]) ||
           setup.raw.parent !== namespace.lanes['00-raw-unedited'] ||
           setup.ready.parent !== namespace.lanes['01-ready-for-wp'] ||
           destination.archiveParent !== namespace.lanes['02-drafts-created'] ||

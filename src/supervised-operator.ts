@@ -1,5 +1,6 @@
 /** Explicit, draft-only composition for a reviewed private operator binding. */
 import { isDeepStrictEqual } from 'node:util';
+import { preparedArticleKey } from './article-pipeline';
 import { buildArticleHtml, parseAdvertorial } from './article-content';
 import { parsePromotionCtaLines } from './promo-cta';
 import { createRoutedPassStore } from './routed-pass-store';
@@ -48,7 +49,9 @@ function requireScope(value: unknown): asserts value {
   if (!value) throw new Error('SUPERVISED_OPERATOR_SCOPE_INVALID');
 }
 
-const jobKey = ({ company, job }: ReadySetup) => `package:${company}:${job}`;
+const jobKey = ({ company, job }: ReadySetup) => preparedArticleKey(company, job);
+type QualificationPhase = 'initialPass' | 'finalPass';
+type Qualification<T> = { key: string; state: 'qualified'; evidence: T } | { key: string; state: 'held'; reason: string };
 
 export async function createSupervisedOperator(binding: SupervisedOperatorBinding) {
   binding = { ...binding, approval: { ...binding.approval } };
@@ -103,7 +106,10 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     async lookup(company, job) {
       await currentApproval();
       const selected = jobs.find(({ setup }) => setup.company === company && setup.job === job);
-      return selected ? { kind: 'approved', binding: structuredClone(selected.intake) } : { kind: 'unauthorized_intake' };
+      if (selected) return { kind: 'approved', binding: structuredClone(selected.intake) };
+      const active = await policies.readActive();
+      const registered = active?.policy.fixedSponsorRules.some(rule => rule.company === company);
+      return { kind: registered ? 'unauthorized_intake' : 'unknown_company' };
     },
     async readSource(value) {
       await currentApproval();
@@ -111,6 +117,15 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       return binding.readSource(value);
     },
   };
+
+  async function approvedJob(company: string, job: string) {
+    const result = await intake.lookup(company, job);
+    if (result.kind !== 'approved') throw new Error(result.kind === 'unknown_company'
+      ? 'SUPERVISED_UNKNOWN_COMPANY' : 'SUPERVISED_UNAUTHORIZED_INTAKE');
+    const selected = jobs.find(candidate => isDeepStrictEqual(candidate.intake, result.binding));
+    requireScope(selected);
+    return selected;
+  }
 
   function authorization(job: SupervisedHandoffJob): RoutePackageAuthority {
     return {
@@ -128,23 +143,51 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   }
   const packages = (job: SupervisedHandoffJob) => new RoutePackages(db, policies, intake, authorization(job));
 
-  async function save(phase: 'initialPass' | 'finalPass', value: unknown) {
-    const bytes = JSON.stringify(value);
+  const jobSlot = (key: string) => ownerDigest(JSON.stringify([slot, key]));
+  async function load<T>(phase: QualificationPhase, key: string): Promise<Qualification<T> | undefined> {
     await currentApproval();
+    const value = await passes.readStaged(jobSlot(key), phase) as { bytes?: string; digest?: string } | undefined;
+    if (!value) return;
+    requireScope(typeof value.bytes === 'string' && ownerDigest(value.bytes) === value.digest);
+    const outcome = JSON.parse(value.bytes) as Qualification<T>;
+    requireScope(outcome.key === key && (outcome.state === 'qualified' || outcome.state === 'held'));
+    return outcome;
+  }
+  async function qualify<T>(phase: QualificationPhase, setup: ReadySetup, work: () => Promise<T>) {
+    const observationPhase = phase === 'initialPass' ? 'initial' : 'ready';
+    const key = jobKey(setup);
+    await observe(observationPhase, setup);
+    await assertActive();
+    const prior = await load<T>(phase, key);
+    if (prior) return prior;
+    let outcome: Qualification<T>;
+    try {
+      outcome = { key, state: 'qualified', evidence: await work() };
+    } catch (error) {
+      // Shared credentials and isolation must still be current before recording a job hold.
+      if (error instanceof Error && ('status' in error && [401, 403, 429].includes(Number(error.status)) ||
+          /(?:AUTHORITY|APPROVAL_DENIED|CREDENTIAL|PROVIDER_SCOPE|SCANNER|STAGING_ISOLATION)/.test(error.message))) throw error;
+      const message = error instanceof Error ? error.message : '';
+      outcome = { key, state: 'held', reason: /^[A-Z][A-Z_]+$/.test(message) ? message : 'JOB_QUALIFICATION_FAILED' };
+    }
+    await observe(observationPhase, setup);
+    await assertActive();
+    const bytes = JSON.stringify(outcome);
     const envelope = { bytes, digest: ownerDigest(bytes) };
-    const created = await passes.create(slot, phase, envelope);
-    requireScope(created || isDeepStrictEqual(await passes.readStaged(slot, phase), envelope));
+    requireScope(await passes.create(jobSlot(key), phase, envelope) ||
+      isDeepStrictEqual(await passes.readStaged(jobSlot(key), phase), envelope));
+    return outcome;
   }
-  async function load<T>(phase: 'initialPass' | 'finalPass'): Promise<T> {
-    await currentApproval();
-    const value = await passes.readStaged(slot, phase) as { bytes?: string; digest?: string } | undefined;
-    requireScope(typeof value?.bytes === 'string' && ownerDigest(value.bytes) === value.digest);
-    return JSON.parse(value.bytes);
-  }
-  async function routes() {
-    const result = await load<PackageRoute[]>('initialPass');
-    requireScope(Array.isArray(result) && result.length === jobs.length);
-    return jobs.map(({ setup, namespace }, index) => ({ setup, namespace, route: result[index] }));
+  async function routeFor(setup: ReadySetup): Promise<SupervisedHandoffJob | undefined> {
+    const job = jobs.find(candidate => isDeepStrictEqual(candidate.setup, setup));
+    requireScope(job);
+    const outcome = await load<PackageRoute>('initialPass', jobKey(setup));
+    if (outcome?.state !== 'qualified') return;
+    const route = outcome.evidence;
+    requireScope(route.decision.company === setup.company && route.decision.job === setup.job &&
+      route.decision.sourceRevision === setup.editorialRevision && route.decision.policy.digest === digest &&
+      route.decision.child.termId === setup.destination.category);
+    return { setup, namespace: job.namespace, route };
   }
   function preparation(job: SupervisedHandoffJob) {
     return createSupervisedPreparation({ job, db, policies, intake, producerDirectory: binding.producerDirectory,
@@ -154,7 +197,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       async assertCurrent() {
         await currentApproval();
         await assertActive();
-        requireScope((await routes()).some(approved => isDeepStrictEqual(job, approved)));
+        requireScope(isDeepStrictEqual(job, await routeFor(job.setup)));
       },
     });
   }
@@ -162,7 +205,6 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   async function checkReady(job: SupervisedHandoffJob, accepted?: SupervisedHandoffEvidence) {
     const { setup, namespace, route } = job;
     const key = jobKey(setup);
-    await observe('ready', setup);
     const checkpoint = await preparation(job).read();
     const row = await readStagingReadyRow(db, key);
     requireScope(checkpoint && row?.state === 'ready');
@@ -203,9 +245,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       const yaml = await binding.readPolicySource(commit, path);
       const parsed = parsePolicy(yaml, site);
       requireScope(ownerDigest(yaml) === sourceDigest && parsed.revision === revision &&
-        (await policyIdentity(parsed)).digest === digest && parsed.fixedSponsorRules.length === jobs.length &&
-        jobs.every(({ setup }) => parsed.fixedSponsorRules.some(rule => rule.company === setup.company &&
-          parsed.categories.some(category => category.key === rule.categoryKey && category.termId === setup.destination.category))));
+        (await policyIdentity(parsed)).digest === digest);
       await policies.createDraft(yaml, { commit, path }, grant('draft'));
       await policies.validate(grant('validate'));
       await policies.approve(grant('approve'));
@@ -215,78 +255,76 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     async qualifyInitial() {
       await observe('initial');
       await assertActive();
-      const resolved: PackageRoute[] = [];
-      for (const job of jobs) {
-        const { setup, intake: source, namespace } = job;
-        requireScope(await readStagingReadyRow(db, jobKey(setup)) === null);
-        const preview = await previewRoute({ company: source.company, job: source.job, sourceRevision: source.sourceRevision },
-          policies, intake);
-        requireScope(preview.kind === 'resolved' && preview.decision.child.termId === setup.destination.category &&
-          preview.decision.policy.digest === digest);
-        const { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest } = preview;
-        const route = { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest };
-        await verifyRoutedGraph(setup, namespace, null, binding.graph({ setup, namespace, route }));
-        await packages({ setup, namespace, route }).qualify(setup, route, namespace);
-        resolved.push(route);
+      const outcomes: Qualification<PackageRoute>[] = [];
+      for (const { setup, intake: source, namespace } of jobs) {
+        outcomes.push(await qualify('initialPass', setup, async () => {
+          requireScope(await readStagingReadyRow(db, jobKey(setup)) === null);
+          const preview = await previewRoute({ company: source.company, job: source.job, sourceRevision: source.sourceRevision },
+            policies, intake);
+          if (preview.kind === 'hold') throw new Error(preview.code.toUpperCase());
+          if (preview.decision.child.termId !== setup.destination.category) throw new Error('JOB_CATEGORY_MISMATCH');
+          requireScope(preview.decision.policy.digest === digest);
+          const { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest } = preview;
+          const route = { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest };
+          await verifyRoutedGraph(setup, namespace, null, binding.graph({ setup, namespace, route }));
+          await packages({ setup, namespace, route }).qualify(setup, route, namespace);
+          return route;
+        }));
       }
-      await save('initialPass', resolved);
+      return outcomes;
     },
     async prepare(company: string, jobId: string) {
-      const job = (await routes()).find(({ setup }) => setup.company === company && setup.job === jobId);
+      const approved = await approvedJob(company, jobId);
+      const job = await routeFor(approved.setup);
       requireScope(job);
       await observe('preparation', job.setup);
       return preparation(job).prepare();
     },
     async qualifyReady() {
-      const evidence: SupervisedHandoffEvidence[] = [];
-      for (const job of await routes()) evidence.push(await checkReady(job));
-      await save('finalPass', evidence);
+      await observe('ready');
+      await assertActive();
+      const outcomes: Qualification<SupervisedHandoffEvidence>[] = [];
+      for (const { setup } of jobs) {
+        const job = await routeFor(setup);
+        outcomes.push(await qualify('finalPass', setup, async () => {
+          if (!job) throw new Error('INITIAL_QUALIFICATION_REQUIRED');
+          return checkReady(job);
+        }));
+      }
+      return outcomes;
     },
     async handoff(company: string, jobId: string, attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>) {
-      const pair = await routes();
-      const index = pair.findIndex(({ setup }) => setup.company === company && setup.job === jobId);
-      requireScope(index >= 0);
-      const accepted = await load<SupervisedHandoffEvidence[]>('finalPass');
-      requireScope(Array.isArray(accepted) && accepted.length === pair.length);
-      const execute = (selected: number, readOnly = false) => {
-        const job = pair[selected];
-        const key = jobKey(job.setup);
-        const evidence = accepted[selected];
-        return executeSupervisedHandoff({ job, evidence, provenance, db, databaseId: approval.databaseId, sourceSha: approval.sourceSha,
-          directory: binding.dispatchDirectory, policies, intake, authorizeRoute: authorization(job).authorize,
-          graph: binding.graph, dispatchGraph: binding.dispatchGraph, dispatchWordPressTeams: binding.dispatchWordPressTeams,
-          journal: async requested => requested === key ? preparation(job).read() : null,
-          teamsCredentialReference: teams.credentialReference, webhookSha256: teams.webhookSha256,
-          attempt: { ...attempt, operator }, now: binding.now,
-          async assertCurrent(effect) {
-            requireScope(!(readOnly && effect));
-            if (effect) await observe(effect, job.setup);
-            else await currentApproval();
-            await assertActive();
-          },
-          async verifyEffect(subject) {
-            requireScope(subject.key === key && subject.attempt.id === attempt.id &&
-              isDeepStrictEqual(subject.entry.setup, job.setup) && subject.entry.manifestDigest === evidence.manifestDigest);
-            await currentApproval();
-          },
-        });
-      };
-      const peer = 1 - index;
-      const peerRow = await readStagingReadyRow(db, jobKey(pair[peer].setup));
-      requireScope(peerRow?.state === 'ready' || peerRow?.state === 'awaiting_editor');
-      if (peerRow.state === 'ready') {
-        requireScope(index === 0);
-        await checkReady(pair[peer], accepted[peer]);
-      } else {
-        // Terminal replay runs read-back through the same guarded dispatch engine.
-        const verified = await execute(peer, true);
-        requireScope(verified.length === 1 && verified[0].status === 'fulfilled' && verified[0].value.outcome === 'archived');
-      }
-      const selected = await readStagingReadyRow(db, jobKey(pair[index].setup));
+      const approved = await approvedJob(company, jobId);
+      const job = await routeFor(approved.setup);
+      requireScope(job);
+      const key = jobKey(job.setup);
+      const accepted = await load<SupervisedHandoffEvidence>('finalPass', key);
+      requireScope(accepted?.state === 'qualified');
+      const evidence = accepted.evidence;
+      requireScope(evidence.checkpoint.key === key);
+      const selected = await readStagingReadyRow(db, key);
       requireScope(selected?.state === 'ready' || selected?.state === 'awaiting_editor');
-      if (selected.state === 'ready') await checkReady(pair[index], accepted[index]);
-      await observe('handoff', pair[index].setup);
-      return execute(index, selected.state === 'awaiting_editor');
+      await observe('handoff', job.setup);
+      await assertActive();
+      if (selected.state === 'ready') await checkReady(job, evidence);
+      return executeSupervisedHandoff({ job, evidence, provenance, db, databaseId: approval.databaseId, sourceSha: approval.sourceSha,
+        directory: binding.dispatchDirectory, policies, intake, authorizeRoute: authorization(job).authorize,
+        graph: binding.graph, dispatchGraph: binding.dispatchGraph, dispatchWordPressTeams: binding.dispatchWordPressTeams,
+        journal: async requested => requested === key ? preparation(job).read() : null,
+        teamsCredentialReference: teams.credentialReference, webhookSha256: teams.webhookSha256,
+        attempt: { ...attempt, operator }, now: binding.now,
+        async assertCurrent(effect) {
+          requireScope(!(selected.state === 'awaiting_editor' && effect));
+          if (effect) await observe(effect, job.setup);
+          else await currentApproval();
+          await assertActive();
+        },
+        async verifyEffect(subject) {
+          requireScope(subject.key === key && subject.attempt.id === attempt.id &&
+            isDeepStrictEqual(subject.entry.setup, job.setup) && subject.entry.manifestDigest === evidence.manifestDigest);
+          await currentApproval();
+        },
+      });
     },
   };
 }

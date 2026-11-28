@@ -31,9 +31,15 @@ export async function runSupervisedStage(args) {
     const operator = await createSupervisedOperator({ ...connection, approval,
       readPolicySource: async (commit, path) => git('show', commit + ':' + path) });
     if (stage === 'policy') await operator.installPolicy();
-    if (stage === 'initial') await operator.qualifyInitial();
+    if (stage === 'initial' || stage === 'ready') {
+      const outcomes = await (stage === 'initial' ? operator.qualifyInitial() : operator.qualifyReady());
+      const jobs = outcomes.map(({ key, state, ...details }) => ({
+        key, state, ...('reason' in details ? { reason: details.reason } : {}),
+      }));
+      return { status: jobs.every(job => job.state === 'qualified') ? 'PASS' :
+        jobs.some(job => job.state === 'qualified') ? 'PARTIAL' : 'BLOCKED', stage, jobs };
+    }
     if (stage === 'prepare') await operator.prepare(company, job);
-    if (stage === 'ready') await operator.qualifyReady();
     if (stage === 'handoff') {
       const disposition = await operator.handoff(company, job, {
         id, validFrom: connection.now(), expiresAt: Number(rawDeadline),

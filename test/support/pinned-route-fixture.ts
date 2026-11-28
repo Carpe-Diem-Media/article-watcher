@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean;
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string;
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -61,14 +61,17 @@ export async function createPinnedRouteFixture(options?: {
 
   }
   const second = options?.slot === 'second';
-  const company = options?.testPair
+  const batchIndex = options?.batchIndex;
+  const companyIndex = options?.repeatCompany ? 0 : batchIndex;
+  const company = companyIndex !== undefined ? 'batch-company-' + companyIndex : options?.testPair
     ? (second ? 'vakansie-test-2' : 'onderwys-test-1')
     : (second ? 'fictional-sponsor-02' : 'fictional-sponsor-01');
-  const job = options?.testPair
+  const job = options?.localJob ?? (batchIndex !== undefined ? 'batch-job-' + batchIndex : options?.testPair
     ? (second ? 'vaw-39-vakansie-test-002' : 'vaw-39-onderwys-test-001')
-    : (second ? 'fixture-sponsored-002' : 'fixture-sponsored-001');
-  const category = second ? 82003 : 82002;
-  const suffix = second ? '-second' : '';
+    : (second ? 'fixture-sponsored-002' : 'fixture-sponsored-001'));
+  const category = companyIndex !== undefined ? 82002 + companyIndex : second ? 82003 : 82002;
+  const suffix = batchIndex !== undefined ? '-batch-' + batchIndex : second ? '-second' : '';
+  const companySuffix = companyIndex !== undefined ? '-batch-' + companyIndex : suffix;
   const pairPolicy = options ? yaml.replace('  - key: group', `  - key: second-feature
     termId: 82003
     slug: second-feature
@@ -80,12 +83,26 @@ export async function createPinnedRouteFixture(options?: {
     company: fictional-sponsor-02
     categoryKey: second-feature
 ` : yaml;
-  const yamlSource = options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
+  const extraCompanies = Array.from({ length: (options?.repeatCompany ? 1 : options?.batchSize ?? 1) - 1 },
+    (_, index) => index + 1);
+  const batchPolicy = yaml.replace('company: fictional-sponsor-01', 'company: batch-company-0')
+    .replace('  - key: group', extraCompanies.map(index => `  - key: batch-feature-${index}
+    termId: ${82002 + index}
+    slug: batch-feature-${index}
+    taxonomy: category
+    parentId: 82001
+    parentKey: group
+    eligibility: assignment
+`).join('') + '  - key: group') + extraCompanies.map(index => `  - key: batch-rule-${index}
+    company: batch-company-${index}
+    categoryKey: batch-feature-${index}
+`).join('');
+  const yamlSource = batchIndex !== undefined ? batchPolicy : options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
     .replace('company: fictional-sponsor-02', 'company: vakansie-test-2') : pairPolicy;
   const tenant = 'fixture-tenant', spSite = 'fixture-sharepoint', drive = 'fixture-drive';
-  const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + suffix };
-  const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + suffix };
-  const archiveParent = 'fixture-archive-sponsored-001' + suffix;
+  const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + companySuffix };
+  const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + companySuffix };
+  const archiveParent = 'fixture-archive-sponsored-001' + companySuffix;
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
     '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...ctaLines,
@@ -134,7 +151,7 @@ export async function createPinnedRouteFixture(options?: {
   const review = { commit: '4'.repeat(40), path: 'test/fixtures/vaw-37/policy.yaml' };
   const reference = (action: string) => `fixture-${action}-revision-1`;
   const alternate = yamlSource.replace('revision: revision-1', 'revision: revision-2');
-  const remapped = options ? yamlSource.replace('revision: revision-1', 'revision: revision-3')
+  const remapped = options && batchIndex === undefined ? yamlSource.replace('revision: revision-1', 'revision: revision-3')
     .replace('categoryKey: feature', 'categoryKey: second-feature') : undefined;
   const digest = (await policyIdentity(policy)).digest;
   const approvedPolicies = new Map([
