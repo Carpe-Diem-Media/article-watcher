@@ -2,18 +2,24 @@ import { execFileSync } from 'node:child_process';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createSupervisedOperator } from '../src/supervised-operator.ts';
+import { createSupervisedOperator, validateSupervisedDiscoveryBinding } from '../src/supervised-operator.ts';
 import { ownerDigest, readSupervisedApproval, supervisedBatchMode, supervisedMode } from '../src/supervised-approval.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 
-export async function openApprovedSupervisedBinding(approval, modulePath) {
+export async function openApprovedSupervisedBinding(approval, modulePath, stage) {
   const record = await readSupervisedApproval(approval);
   if (ownerDigest(await readFile(modulePath)) !== record.bindingDigest) throw Error();
   const { openSupervisedBinding } = await import(pathToFileURL(modulePath).href);
-  return openSupervisedBinding({ approval, record,
+  /** @type {import('../src/supervised-operator.ts').SupervisedOperatorBinding & { databaseId: string, close(): Promise<void> }} */
+  const connection = await openSupervisedBinding({ approval, record,
     assertCurrent: () => readSupervisedApproval(approval) });
+  if (stage === 'discover') {
+    try { validateSupervisedDiscoveryBinding(record, connection?.discoveryGraph); }
+    catch (error) { await connection?.close?.(); throw error; }
+  }
+  return connection;
 }
 
 export function reportSupervisedResult(result, print = console.log) {
@@ -32,6 +38,23 @@ export function summarizeSupervisedQualifications(stage, outcomes) {
   return { status, stage, jobs };
 }
 
+/** @param {Pick<Awaited<ReturnType<typeof createSupervisedOperator>>, 'discoverAndQualify'>} operator */
+export async function runSupervisedDiscovery(operator) {
+  const stage = 'discover';
+  try {
+    const result = await operator.discoverAndQualify();
+    const observed = result.jobs.filter(job => !('reason' in job && job.reason === 'DISCOVERY_APPROVED_JOB_NOT_FOUND'));
+    const incomplete = result.unboundCompanies.length > 0 ||
+      result.jobs.some(job => job.state !== 'qualified' && job.state !== 'approved_match');
+    // Missing approved targets stay visible even when the scan itself found no work.
+    const status = !observed.length && !result.unboundCompanies.length ? 'NO_WORK' : incomplete ? 'PARTIAL' :
+      observed.some(job => job.state === 'qualified') ? 'PASS' : 'HISTORICAL';
+    return { status, stage, ...result };
+  } catch {
+    return { status: 'BLOCKED', stage, reason: 'SHARED_DISCOVERY_FAILURE' };
+  }
+}
+
 export async function runSupervisedStage(args, mode = supervisedMode) {
   const [stage, modulePath, approvalPath, digest, databaseId, company, job, id, rawDeadline] = args;
   const widths = { policy: 5, initial: 5, prepare: 7, ready: 5, handoff: 9, ...(mode === supervisedBatchMode ? { discover: 5 } : {}) };
@@ -46,19 +69,11 @@ export async function runSupervisedStage(args, mode = supervisedMode) {
         git('ls-files', '--others', '--', 'src', 'scripts').trim()) throw Error();
     const approval = { mode, path: approvalPath, digest, databaseId,
       sourceSha: git('rev-parse', 'HEAD').trim() };
-    connection = await openApprovedSupervisedBinding(approval, modulePath);
+    connection = await openApprovedSupervisedBinding(approval, modulePath, stage);
     if (connection.databaseId !== databaseId) throw Error();
     const operator = await createSupervisedOperator({ ...connection, approval,
       readPolicySource: async (commit, path) => git('show', commit + ':' + path) });
-    if (stage === 'discover') {
-      const result = await operator.discoverAndQualify(connection.discoveryGraph);
-      const qualified = result.jobs.some(job => job.state === 'qualified');
-      const matched = result.jobs.some(job => job.state === 'approved_match');
-      const incomplete = result.unboundCompanies.length > 0 ||
-        result.jobs.some(job => job.state !== 'qualified' && job.state !== 'approved_match');
-      return { status: qualified ? (incomplete ? 'PARTIAL' : 'PASS') :
-        matched ? 'HISTORICAL' : 'BLOCKED', stage, ...result };
-    }
+    if (stage === 'discover') return await runSupervisedDiscovery(operator);
     if (stage === 'policy') await operator.installPolicy();
     if (stage === 'initial' || stage === 'ready') {
       const outcomes = await (stage === 'initial' ? operator.qualifyInitial() : operator.qualifyReady());

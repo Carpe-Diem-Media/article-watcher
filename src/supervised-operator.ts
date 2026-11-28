@@ -3,11 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
 import { AdvertorialContentError, buildArticleHtml, parseAdvertorial } from './article-content';
 import { PreparationContentError, ReadyPackageContentError } from './local-article-journey';
-import { ImageValidationError } from './pipeline-utils';
+import { ImageValidationError, isSupportedArticleFile } from './pipeline-utils';
 import { hasProducerOwner } from './trusted-ready-provider';
 import { RawSourceValidationError } from './trusted-ready-graph';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
-import { discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource } from './routed-job-discovery';
+import { bindDiscoveryCompanies, discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource } from './routed-job-discovery';
 import { createRoutedPassStore } from './routed-pass-store';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
 import { policyIdentity } from './routing/canonical';
@@ -41,6 +41,7 @@ export interface SupervisedOperatorBinding {
   readTaxonomy: PolicyDependencies['readTaxonomy'];
   authorizeTaxonomyRead: PolicyDependencies["authorizeTaxonomyRead"];
   graph: SupervisedHandoffInput['graph'];
+  discoveryGraph?: RoutedDiscoverySource;
   preparationGraph(job: SupervisedHandoffJob): TrustedReadyGraphTransport;
   dispatchGraph: SupervisedHandoffInput['dispatchGraph'];
   dispatchWordPressTeams: SupervisedHandoffInput['dispatchWordPressTeams'];
@@ -77,6 +78,15 @@ const jobPreflightHolds = new Set(['GRAPH_FOLDER_MISSING_OR_COLLISION', 'GRAPH_F
   'GRAPH_FILE_IDENTITY_STALE', 'GRAPH_FILE_DIGEST_MISMATCH', 'GRAPH_CONTENT_SIZE_MISMATCH',
   'READY_FILE_MISSING', 'READY_INVENTORY_MISMATCH', 'READY_CTA_INVALID', 'READY_CTA_MISMATCH',
   'READY_MEDIA_MISMATCH', 'READY_PROVENANCE_MISMATCH', 'READY_EDITORIAL_APPROVAL_MISMATCH']);
+
+export function validateSupervisedDiscoveryBinding(record: SupervisedApproval, source: RoutedDiscoverySource | undefined) {
+  requireScope(record.mode === supervisedBatchMode);
+  const [first] = record.jobs;
+  return bindDiscoveryCompanies(first.setup.destination.tenant, first.namespace.rootId,
+    record.jobs.map(({ setup, namespace }) => ({
+      company: setup.company, companyId: namespace.companyId, rawParentId: setup.raw.parent,
+    })), source);
+}
 
 export async function createSupervisedOperator(binding: SupervisedOperatorBinding) {
   binding = { ...binding, approval: { ...binding.approval } };
@@ -314,20 +324,14 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   }
 
   return {
-    async discoverAndQualify(source: RoutedDiscoverySource) {
+    async discoverAndQualify() {
       requireScope(batch);
+      const source = binding.discoveryGraph;
+      const companies = validateSupervisedDiscoveryBinding(record, source);
+      requireScope(source);
       await observe('initial');
       await assertActive();
-      requireScope(source && typeof source.request === 'function');
-      const companies = new Map((source.companies ?? []).map(company => [company.company, company]));
-      requireScope(companies.size === (source.companies?.length ?? 0));
-      for (const { setup, namespace } of jobs) {
-        const approved = { company: setup.company, companyId: namespace.companyId, rawParentId: setup.raw.parent };
-        const configured = companies.get(approved.company);
-        requireScope(!configured || isDeepStrictEqual(configured, approved));
-        companies.set(approved.company, approved);
-      }
-      const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, [...companies.values()], source);
+      const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, companies, source);
       await observe('initial');
       const active = await assertActive();
       const registered = new Set(active.policy.fixedSponsorRules.map(rule => rule.company));
@@ -344,6 +348,14 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
         }
         if (!matchesDiscoveredSource(candidate, job.setup)) {
           evaluated.push({ ...candidate, state: 'held' as const, reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+          continue;
+        }
+        const { featured } = job.setup;
+        const article = candidate.originals.find(file => file.id === job.setup.originals[0]?.id);
+        if (!featured || !article || !isSupportedArticleFile(article.name) ||
+            ('sourceId' in featured ? !candidate.originals.some(file => file.id !== article.id && file.id === featured.sourceId) :
+              typeof featured.waiver !== 'string' || !featured.waiver.trim())) {
+          evaluated.push({ ...candidate, state: 'held' as const, reason: 'DISCOVERY_APPROVED_MEDIA_INVALID' });
           continue;
         }
         const matched = { ...candidate, approvedSourceRevision: job.intake.sourceRevision,
