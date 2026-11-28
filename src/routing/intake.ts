@@ -41,6 +41,8 @@ export interface SourceObservation {
 type IntakeHold = { kind: 'hold'; code: 'unknown_company' | 'unauthorized_intake' | 'invalid_campaign_evidence' };
 
 export interface IntakeDependencies {
+  /** Batch qualification must distinguish dependency failures from explicit intake denials. */
+  propagateDependencyErrors?: boolean;
   /** Return current authenticated intake authority for this exact job, independently of the source. */
   lookup(company: string, job: string): Promise<{ kind: 'approved'; binding: IntakeBinding } |
     { kind: 'unknown_company' | 'unauthorized_intake' }>;
@@ -101,7 +103,8 @@ export async function verifyIntake(
     if ((binding.campaign !== undefined && (!isKey(binding.campaign?.id) || !nonempty(binding.campaign?.reference))) ||
       binding.campaign?.id !== observed.campaignId) return { kind: 'hold', code: 'invalid_campaign_evidence' };
     return { kind: 'verified', binding: { ...binding, profile: binding.profile } };
-  } catch {
+  } catch (error) {
+    if (deps.propagateDependencyErrors) throw error;
     return denied;
   }
 }
@@ -112,11 +115,12 @@ export function bindingIdentity(binding: IntakeBinding): string {
 }
 
 /** Authenticate the entire original grant again, including the authority revision. */
-export async function isCurrentIntake(binding: IntakeBinding, deps: Pick<IntakeDependencies, 'lookup'>): Promise<boolean> {
+export async function isCurrentIntake(binding: IntakeBinding, deps: Pick<IntakeDependencies, 'lookup' | 'propagateDependencyErrors'>): Promise<boolean> {
   try {
     const current = await deps.lookup(binding.company, binding.job);
     return current.kind === 'approved' && bindingIdentity(current.binding) === bindingIdentity(binding);
-  } catch {
+  } catch (error) {
+    if (deps.propagateDependencyErrors) throw error;
     return false;
   }
 }
