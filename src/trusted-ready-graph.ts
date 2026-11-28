@@ -41,6 +41,13 @@ function itemPath(setup: ReadySetup, id: string) {
   return `${origin}/v1.0/drives/${segment(setup.destination.drive)}/items/${segment(id)}`;
 }
 
+export function isApprovedGraphTransferOrigin(value: string): boolean {
+  const url = new URL(value);
+  return url.protocol === 'https:' && url.origin === value &&
+    !url.username && !url.password && !url.port &&
+    (/^([a-z0-9-]+\.)+sharepoint\.com$/i.test(url.hostname) || /^[a-z0-9-]+\.up\.1drv\.com$/i.test(url.hostname));
+}
+
 function transferUrl(value: string | undefined, approvedOrigins: readonly string[]) {
   const url = new URL(value ?? '');
   requireThat(url.protocol === 'https:' && !url.username && !url.password && !url.port && !url.hash &&
@@ -136,12 +143,8 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
       !/[\/\\\x00-\x1f]/.test(file.name) && /^[a-f0-9]{64}$/.test(file.sha256) &&
       Number.isSafeInteger(file.size) && file.size > 0 && file.size <= maxBytes) &&
     new Set(setup.originals.map(file => file.name.toLowerCase())).size === 2 &&
-    transport.transferOrigins.length > 0 && transport.transferOrigins.every(value => {
-      const url = new URL(value);
-      return url.protocol === 'https:' && url.origin === value &&
-        !url.username && !url.password && !url.port &&
-        (/^([a-z0-9-]+\.)+sharepoint\.com$/i.test(url.hostname) || /^[a-z0-9-]+\.up\.1drv\.com$/i.test(url.hostname));
-    }), 'Invalid Graph preparation binding');
+    transport.transferOrigins.length > 0 && transport.transferOrigins.every(isApprovedGraphTransferOrigin),
+    'Invalid Graph preparation binding');
   const readyNames = new Set([`${setup.job}.txt`, `${setup.job}.featured.${extension}`, 'preparation.json', 'manifest.json', 'READY']);
 
   const metadata = async (id: string): Promise<GraphItem> => {

@@ -8,6 +8,7 @@ import { preparedArticleKey } from './article-pipeline';
 import { type IntakeBinding } from './routing/intake';
 import { type RoutingSite, isDigest } from './routing/policy';
 import type { RoutedGraphNamespace } from './staging-preflight';
+import { isApprovedGraphTransferOrigin } from './trusted-ready-graph';
 import type { ReadySetup } from './trusted-ready';
 
 export const maxSupervisedJobs = 12;
@@ -38,6 +39,23 @@ export interface SupervisedApprovalPin {
 
 const denied = () => new Error('SUPERVISED_OWNER_APPROVAL_DENIED');
 const nonempty = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+
+const namespaceLanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
+const maxDownloadOrigins = 16;
+const maxDownloadOriginLength = 'https://'.length + 253;
+
+function validBatchNamespace(namespace: RoutedGraphNamespace): boolean {
+  return !!namespace && Object.keys(namespace).length === 5 &&
+    namespace.layout === 'company-first-v1' && typeof namespace.rootId === 'string' &&
+    /^[A-Za-z0-9!_-]{1,256}$/.test(namespace.rootId) && nonempty(namespace.companyId) &&
+    !!namespace.lanes && !Array.isArray(namespace.lanes) && Object.keys(namespace.lanes).length === namespaceLanes.length &&
+    namespaceLanes.every(lane => Object.hasOwn(namespace.lanes, lane) && nonempty(namespace.lanes[lane])) &&
+    Array.isArray(namespace.downloadOrigins) && namespace.downloadOrigins.length > 0 &&
+    namespace.downloadOrigins.length <= maxDownloadOrigins &&
+    new Set(namespace.downloadOrigins).size === namespace.downloadOrigins.length &&
+    namespace.downloadOrigins.every(origin => typeof origin === 'string' && origin.length <= maxDownloadOriginLength &&
+      isApprovedGraphTransferOrigin(origin));
+}
 
 export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promise<SupervisedApproval> {
   try {
@@ -82,8 +100,7 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
     for (const { setup, namespace } of jobs) {
       if (batch) {
         preparedArticleKey(setup.company, setup.job);
-        if (typeof namespace.rootId !== 'string' ||
-            !/^[A-Za-z0-9!_-]{1,256}$/.test(namespace.rootId)) throw denied();
+        if (!validBatchNamespace(namespace)) throw denied();
       }
       if (!nonempty(setup.company) || !nonempty(setup.job) || batch &&
           (!Number.isSafeInteger(setup.destination.category) || setup.destination.category <= 1)) throw denied();
