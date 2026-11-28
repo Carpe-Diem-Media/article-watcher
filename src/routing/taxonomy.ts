@@ -44,7 +44,7 @@ export type TaxonomyVerification =
   | { kind: 'hold'; code: 'invalid_taxonomy' | 'taxonomy_drift' };
 
 export async function verifyTaxonomy(
-  policy: RoutingPolicy, reader: TaxonomyReader, authorize: AuthorizeTaxonomyRead,
+  policy: RoutingPolicy, reader: TaxonomyReader, authorize: AuthorizeTaxonomyRead, propagateDependencyErrors = false,
 ): Promise<TaxonomyVerification> {
   const invalid = { kind: 'hold', code: 'invalid_taxonomy' } as const;
   const termIds = policy.categories.map(term => term.termId);
@@ -79,7 +79,8 @@ export async function verifyTaxonomy(
       }
     }
     return { kind: 'verified', evidence: receipt };
-  } catch {
+  } catch (error) {
+    if (propagateDependencyErrors) throw error;
     return invalid;
   }
 }

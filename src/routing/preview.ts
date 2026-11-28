@@ -69,7 +69,8 @@ export async function previewRoute(
     if (await policies.matchesActivePointer(version)) {
       return { kind: 'resolved', categoryIds: [child.termId], decision, decisionId, decisionDigest, activeFence: version.fence, intakeAuthorityDigest };
     }
-  } catch {
+  } catch (error) {
+    if (intake.propagateDependencyErrors) throw error;
     // Withhold the decision when active policy evidence or readback cannot be verified.
   }
   return hold('invalid_policy_authority');

@@ -28,6 +28,7 @@ interface Request {
 type BoundRequest = Request & { review: Review };
 
 interface Dependencies {
+  propagateDependencyErrors?: boolean;
   /** Authenticate the exact claim and reviewed Git source against independent authority. */
   authorize(request: BoundRequest): Promise<boolean>;
   /** Check both exact grants against the same current authority view in one decision. */
@@ -191,7 +192,8 @@ export class RoutingPolicies {
   }
 
   checkTaxonomy(policy: RoutingPolicy) {
-    return verifyTaxonomy(policy, this.deps.readTaxonomy, this.deps.authorizeTaxonomyRead);
+    return verifyTaxonomy(policy, this.deps.readTaxonomy, this.deps.authorizeTaxonomyRead,
+      this.deps.propagateDependencyErrors);
   }
 
   async readActive(): Promise<{ version: StoredPolicy & { fence: string }; policy: RoutingPolicy } | null> {

@@ -76,13 +76,13 @@ type Dependencies = {
   producer(key: string): Promise<ProducerCheckpoint | null>;
 };
 
-class Block extends Error {
+export class StagingPreflightError extends Error {
   constructor(readonly code: string, readonly status?: number) { super(code); }
 }
 function check(value: unknown, code: string): asserts value {
-  if (!value) throw new Block(code);
+  if (!value) throw new StagingPreflightError(code);
 }
-const unavailable = async (): Promise<never> => { throw new Block('WRITES_DISABLED'); };
+const unavailable = async (): Promise<never> => { throw new StagingPreflightError('WRITES_DISABLED'); };
 const segment = encodeURIComponent;
 
 /** The existing local WordPress attestation is confined to its exact, approved loopback endpoint. */
@@ -171,13 +171,13 @@ class GraphRead {
 
   private async get(url: string, redirect: 'error' | 'manual' = 'error') {
     const response = await this.request(url, { method: 'GET', redirect, signal: AbortSignal.timeout(15000) });
-    if (response.status === 401 || response.status === 403) throw new Block('GRAPH_READ_PERMISSION_MISSING', response.status);
+    if (response.status === 401 || response.status === 403) throw new StagingPreflightError('GRAPH_READ_PERMISSION_MISSING', response.status);
     return response;
   }
 
   async object<T>(path: string): Promise<T> {
     const response = await this.get(graphOrigin + path);
-    if (!response.ok) throw new Block('GRAPH_METADATA_UNAVAILABLE', response.status);
+    if (!response.ok) throw new StagingPreflightError('GRAPH_METADATA_UNAVAILABLE', response.status);
     return response.json() as Promise<T>;
   }
 
@@ -189,7 +189,7 @@ class GraphRead {
     const items = new Map<string, T>();
     while (next) {
       let url: URL;
-      try { url = new URL(next); } catch { throw new Block('GRAPH_PAGINATION_INCOMPLETE'); }
+      try { url = new URL(next); } catch { throw new StagingPreflightError('GRAPH_PAGINATION_INCOMPLETE'); }
       // Inspect the raw path because URL parsing removes dot segments before exposing pathname.
       const queryIndex = next.indexOf('?');
       const rawPath = next.slice(graphOrigin.length, queryIndex < 0 ? undefined : queryIndex);
@@ -200,7 +200,7 @@ class GraphRead {
         visited.size < maxPages && !visited.has(pageKey), 'GRAPH_PAGINATION_INCOMPLETE');
       visited.add(pageKey);
       const response = await this.get(next);
-      if (!response.ok) throw new Block('GRAPH_PAGE_UNAVAILABLE', response.status);
+      if (!response.ok) throw new StagingPreflightError('GRAPH_PAGE_UNAVAILABLE', response.status);
       const page = await response.json() as { value: T[]; '@odata.nextLink'?: string };
       check(Array.isArray(page.value) && page.value.length <= 500, 'GRAPH_PAGINATION_INCOMPLETE');
       for (const item of page.value) {
@@ -579,7 +579,7 @@ export async function preflightStagingPair(bytes: string, input: Authority, deps
   async function inspect<T>(issues: Finding[], guard: string, run: () => Promise<T>) {
     try { return await run(); }
     catch (error) {
-      issues.push(error instanceof Block ? { guard, code: error.code, httpStatus: error.status }
+      issues.push(error instanceof StagingPreflightError ? { guard, code: error.code, httpStatus: error.status }
         : { guard, code: guard + '_EVIDENCE_UNAVAILABLE' });
       return undefined;
     }

@@ -8,7 +8,31 @@ import { ownerDigest, readSupervisedApproval, supervisedMode } from '../src/supe
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 
-export async function runSupervisedStage(args) {
+export async function openApprovedSupervisedBinding(approval, modulePath) {
+  const record = await readSupervisedApproval(approval);
+  if (ownerDigest(await readFile(modulePath)) !== record.bindingDigest) throw Error();
+  const { openSupervisedBinding } = await import(pathToFileURL(modulePath).href);
+  return openSupervisedBinding({ approval, record,
+    assertCurrent: () => readSupervisedApproval(approval) });
+}
+
+export function reportSupervisedResult(result, print = console.log) {
+  print(JSON.stringify(result));
+  return result.status === 'BLOCKED' ? 1 : 0;
+}
+
+export function summarizeSupervisedQualifications(stage, outcomes) {
+  const jobs = outcomes.map(({ key, state, ...details }) => ({
+    key, state, ...('reason' in details ? { reason: details.reason } : {}),
+    ...('qualifiedAt' in details ? { qualifiedAt: details.qualifiedAt } : {}),
+  }));
+  const status = jobs.every(job => job.state === 'qualified') ? 'PASS' :
+    jobs.some(job => job.state === 'qualified') ? 'PARTIAL' :
+    jobs.some(job => job.state === 'historical') ? 'HISTORICAL' : 'BLOCKED';
+  return { status, stage, jobs };
+}
+
+export async function runSupervisedStage(args, mode = supervisedMode) {
   const [stage, modulePath, approvalPath, digest, databaseId, company, job, id, rawDeadline] = args;
   const widths = { policy: 5, initial: 5, prepare: 7, ready: 5, handoff: 9 };
   let connection;
@@ -20,20 +44,19 @@ export async function runSupervisedStage(args) {
       throw Error();
     if (git('status', '--porcelain', '--untracked-files=no').trim() ||
         git('ls-files', '--others', '--', 'src', 'scripts').trim()) throw Error();
-    const approval = { mode: supervisedMode, path: approvalPath, digest, databaseId,
+    const approval = { mode, path: approvalPath, digest, databaseId,
       sourceSha: git('rev-parse', 'HEAD').trim() };
-    const record = await readSupervisedApproval(approval);
-    if (ownerDigest(await readFile(modulePath)) !== record.bindingDigest) throw Error();
-    const { openSupervisedBinding } = await import(pathToFileURL(modulePath).href);
-    connection = await openSupervisedBinding({ approval, record,
-      assertCurrent: () => readSupervisedApproval(approval) });
+    connection = await openApprovedSupervisedBinding(approval, modulePath);
     if (connection.databaseId !== databaseId) throw Error();
     const operator = await createSupervisedOperator({ ...connection, approval,
       readPolicySource: async (commit, path) => git('show', commit + ':' + path) });
     if (stage === 'policy') await operator.installPolicy();
-    if (stage === 'initial') await operator.qualifyInitial();
+    if (stage === 'initial' || stage === 'ready') {
+      const outcomes = await (stage === 'initial' ? operator.qualifyInitial() : operator.qualifyReady());
+      if (mode === supervisedMode) return { status: 'PASS', stage };
+      return summarizeSupervisedQualifications(stage, outcomes);
+    }
     if (stage === 'prepare') await operator.prepare(company, job);
-    if (stage === 'ready') await operator.qualifyReady();
     if (stage === 'handoff') {
       const disposition = await operator.handoff(company, job, {
         id, validFrom: connection.now(), expiresAt: Number(rawDeadline),

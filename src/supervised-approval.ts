@@ -4,16 +4,21 @@ import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { preparedArticleKey } from './article-pipeline';
 import { type IntakeBinding } from './routing/intake';
 import { type RoutingSite, isDigest } from './routing/policy';
 import type { RoutedGraphNamespace } from './staging-preflight';
+import { isApprovedGraphTransferOrigin } from './trusted-ready-graph';
 import type { ReadySetup } from './trusted-ready';
 
+export const maxSupervisedJobs = 12;
 export const supervisedMode = 'supervised-v0.4.0' as const;
+export const supervisedBatchMode = 'supervised-v0.5.0' as const;
+type SupervisedMode = typeof supervisedMode | typeof supervisedBatchMode;
 export const ownerDigest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 export interface SupervisedApproval {
-  mode: typeof supervisedMode;
+  mode: SupervisedMode;
   sourceSha: string;
   bindingDigest: string;
   databaseId: string;
@@ -25,7 +30,7 @@ export interface SupervisedApproval {
 }
 
 export interface SupervisedApprovalPin {
-  mode: typeof supervisedMode;
+  mode: SupervisedMode;
   path: string;
   digest: string;
   sourceSha: string;
@@ -35,10 +40,27 @@ export interface SupervisedApprovalPin {
 const denied = () => new Error('SUPERVISED_OWNER_APPROVAL_DENIED');
 const nonempty = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
 
+const namespaceLanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
+const maxDownloadOrigins = 16;
+const maxDownloadOriginLength = 'https://'.length + 253;
+
+function validBatchNamespace(namespace: RoutedGraphNamespace): boolean {
+  return !!namespace && Object.keys(namespace).length === 5 &&
+    namespace.layout === 'company-first-v1' && typeof namespace.rootId === 'string' &&
+    /^[A-Za-z0-9!_-]{1,256}$/.test(namespace.rootId) && nonempty(namespace.companyId) &&
+    !!namespace.lanes && !Array.isArray(namespace.lanes) && Object.keys(namespace.lanes).length === namespaceLanes.length &&
+    namespaceLanes.every(lane => Object.hasOwn(namespace.lanes, lane) && nonempty(namespace.lanes[lane])) &&
+    Array.isArray(namespace.downloadOrigins) && namespace.downloadOrigins.length > 0 &&
+    namespace.downloadOrigins.length <= maxDownloadOrigins &&
+    new Set(namespace.downloadOrigins).size === namespace.downloadOrigins.length &&
+    namespace.downloadOrigins.every(origin => typeof origin === 'string' && origin.length <= maxDownloadOriginLength &&
+      isApprovedGraphTransferOrigin(origin));
+}
+
 export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promise<SupervisedApproval> {
   try {
     const directory = dirname(pin.path);
-    if (pin.mode !== supervisedMode || !isAbsolute(pin.path) || !isDigest(pin.digest) ||
+    if ((pin.mode !== supervisedMode && pin.mode !== supervisedBatchMode) || !isAbsolute(pin.path) || !isDigest(pin.digest) ||
         !/^[a-f0-9]{40}$/.test(pin.sourceSha) || !nonempty(pin.databaseId) ||
         await realpath(directory) !== directory) throw denied();
     const dir = await lstat(directory);
@@ -67,16 +89,36 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
         !/^[a-f0-9]{40}$/.test(policy.commit) || !isDigest(policy.sourceDigest) || !isDigest(policy.digest) ||
         !['staging', 'isolated-test'].includes(policy.site.environment) ||
         !nonempty(teams.credentialReference) || !isDigest(teams.webhookSha256) ||
-        jobs.length !== 2 || new Set(jobs.map(job => job.setup.company)).size !== jobs.length ||
-        new Set(jobs.map(job => job.setup.job)).size !== jobs.length ||
-        new Set(jobs.map(job => job.setup.destination.category)).size !== jobs.length) throw denied();
-    const ids = jobs.flatMap(({ setup, namespace }) => [
-      namespace.companyId, ...Object.values(namespace.lanes), setup.raw.id, setup.ready.id,
-      ...setup.originals.map(file => file.id),
-    ]);
+        !Array.isArray(jobs) || jobs.length === 0 || jobs.length > maxSupervisedJobs ||
+        new Set(jobs.map(({ setup }) => JSON.stringify([setup.company, setup.job]))).size !== jobs.length) throw denied();
+    const batch = pin.mode === supervisedBatchMode;
+    if (!batch && (jobs.length !== 2 || new Set(jobs.map(({ setup }) => setup.job)).size !== 2 ||
+        new Set(jobs.map(({ setup }) => setup.company)).size !== 2)) throw denied();
+    const companies = new Map<string, { namespace: RoutedGraphNamespace; category: number }>();
+    const categories = new Set<number>();
+    const ids: string[] = [];
+    for (const { setup, namespace } of jobs) {
+      if (batch) {
+        preparedArticleKey(setup.company, setup.job);
+        if (!validBatchNamespace(namespace)) throw denied();
+      }
+      if (!nonempty(setup.company) || !nonempty(setup.job) || batch &&
+          (!Number.isSafeInteger(setup.destination.category) || setup.destination.category <= 1)) throw denied();
+      const registered = companies.get(setup.company);
+      if (registered) {
+        if (!isDeepStrictEqual(registered.namespace, namespace) ||
+            registered.category !== setup.destination.category) throw denied();
+      } else {
+        if (categories.has(setup.destination.category)) throw denied();
+        categories.add(setup.destination.category);
+        companies.set(setup.company, { namespace, category: setup.destination.category });
+        ids.push(namespace.companyId, ...Object.values(namespace.lanes));
+      }
+      ids.push(setup.raw.id, setup.ready.id, ...setup.originals.map(file => file.id));
+    }
     if (ids.some(id => !nonempty(id)) || new Set(ids).size !== ids.length ||
         jobs.some(({ namespace }) => ids.includes(namespace.rootId))) throw denied();
-    const pairDestination = jobs[0].setup.destination;
+    const batchDestination = jobs[0].setup.destination;
     for (const { setup, namespace, intake } of jobs) {
       const { destination } = setup;
       const location = intake.location;
@@ -87,7 +129,7 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
           !isDeepStrictEqual(setup.originals.map(({ id, parent, etag, sha256 }) => ({ id, parent, etag, sha256 })), intake.originals) ||
           namespace.rootId !== jobs[0].namespace.rootId ||
           (['tenant', 'site', 'drive', 'team', 'channel', 'mode'] as const)
-            .some(key => !nonempty(destination[key]) || destination[key] !== pairDestination[key]) ||
+            .some(key => !nonempty(destination[key]) || destination[key] !== batchDestination[key]) ||
           setup.raw.parent !== namespace.lanes['00-raw-unedited'] ||
           setup.ready.parent !== namespace.lanes['01-ready-for-wp'] ||
           destination.archiveParent !== namespace.lanes['02-drafts-created'] ||
