@@ -1822,6 +1822,39 @@ it.each([
           expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
         }
         failure = undefined;
+        for (const withdrawal of ['stop_before_metadata', 'replace_before_next_page'] as const) {
+          const requests: string[] = [];
+          let revoked = false;
+          try {
+            const result = await runDiscovery({
+              ...source,
+              async request(url, init) {
+                const parsed = new URL(String(url));
+                requests.push(parsed.pathname + parsed.search);
+                const response = await source.request(url, init);
+                if (!revoked && (withdrawal === 'stop_before_metadata'
+                  ? requests.length === 1 : parsed.pathname.endsWith(firstLaneListing) && !parsed.search)) {
+                  expect(response.ok).toBe(true);
+                  if (withdrawal === 'stop_before_metadata') await writeFile(stop, '');
+                  else await writeFile(file, bytes + ' ');
+                  revoked = true;
+                }
+                return response;
+              },
+            });
+            expect(result).toEqual({ status: 'BLOCKED', stage: 'discover', reason: 'SHARED_DISCOVERY_FAILURE' });
+            expect(revoked).toBe(true);
+            if (withdrawal === 'stop_before_metadata') {
+              expect(requests).toEqual(['/v1.0/sites/' + first.setup.destination.site + '/drive']);
+            } else {
+              expect(requests.at(-1)).toBe('/v1.0/drives/' + first.setup.destination.drive + firstLaneListing);
+            }
+            expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
+          } finally {
+            await rm(stop, { force: true });
+            await writeFile(file, bytes);
+          }
+        }
         await expect(discover({ ...source, tenant: 'wrong-tenant' }))
           .rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
         const firstScan = await discover(source);

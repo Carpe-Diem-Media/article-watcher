@@ -331,7 +331,14 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       requireScope(source);
       await observe('initial');
       await assertActive();
-      const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, companies, source);
+      const guardedSource: RoutedDiscoverySource = {
+        ...source,
+        async request(input, init) {
+          await currentApproval();
+          return source.request(input, init);
+        },
+      };
+      const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, companies, guardedSource);
       await observe('initial');
       const active = await assertActive();
       const registered = new Set(active.policy.fixedSponsorRules.map(rule => rule.company));
