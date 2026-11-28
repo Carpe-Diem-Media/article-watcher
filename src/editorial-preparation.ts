@@ -1,6 +1,6 @@
 /** Pipeline A offline entry point. The Worker does not import this module. */
 import { createHash } from 'node:crypto';
-import { parseAdvertorial } from './article-content';
+import { AdvertorialContentError, parseAdvertorial } from './article-content';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
 import { extractOfflineDocx, type DocxExtraction } from './offline-docx';
@@ -8,7 +8,7 @@ import {
   buildTransformRequest, copyTransformInputs, digest, limits, proposeWithDeadline, TransformIssue, validateProposal, validateTransformMarkers,
   type Binding, type TransformInputs, type TransformOptions, type TransformReport,
 } from './editorial-transform';
-import { validateImage } from './pipeline-utils';
+import { ImageValidationError, validateImage } from './pipeline-utils';
 
 import { canonicalEditorialRevision, type SourceFile, type Submission } from './editorial-source-revision';
 export { canonicalEditorialRevision, type Submission } from './editorial-source-revision';
@@ -116,7 +116,8 @@ function prepareMedia(source: Submission) {
   try {
     validateImage(file.bytes, name);
   } catch (error) {
-    throw new InputIssue('invalid_media', (error as Error).message);
+    if (!(error instanceof ImageValidationError)) throw error;
+    throw new InputIssue('invalid_media', error.message);
   }
   const digest = sha256(file.bytes);
   return {
@@ -216,7 +217,7 @@ function validateCanonical(text: string) {
   try {
     article = parseAdvertorial(text);
   } catch (error) {
-    if (!(error instanceof Error)) throw error;
+    if (!(error instanceof AdvertorialContentError || error instanceof SourcePromotionError)) throw error;
     throw new InputIssue(error instanceof SourcePromotionError ? 'invalid_cta' : 'malformed_article', error.message);
   }
   if (article.promotion.kind !== 'structured') {
@@ -351,7 +352,7 @@ export class EditorialPreparation {
     }
   }
 
-  async transform(jobId: string, now: number, inputs: TransformInputs = {}): Promise<Result> {
+  async transform(jobId: string, now: number, inputs: TransformInputs = {}, deterministicOnly = false): Promise<Result> {
     const options = this.#transformOptions;
     if (!options) throw new Error('Configure the opt-in offline transformation adapter.');
     let job = this.#start(jobId, now);
@@ -396,6 +397,8 @@ export class EditorialPreparation {
         attempts.push({ attempt: identity.attempt, inputHash, outcome: 'deterministic_ready' });
         return this.#save({ ...deterministic, editorial: { attempts } });
       }
+      if (deterministic.status === 'needs_attention' && deterministicOnly)
+        throw new InputIssue(deterministic.reason.code, deterministic.reason.detail);
       if (deterministic.status !== 'needs_attention' ||
           !['malformed_article', 'docx_editorial_reconstruction', 'missing_structured_cta', 'ambiguous_text'].includes(deterministic.reason.code)) {
         if (deterministic.status !== 'needs_attention' && deterministic.status !== 'failed') throw new Error('Unexpected preparation state.');

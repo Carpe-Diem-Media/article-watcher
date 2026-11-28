@@ -11,6 +11,9 @@ const encode = (value: string) => new TextEncoder().encode(value);
 const decode = (value: Uint8Array) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
+export class PreparationContentError extends Error {}
+export class ReadyPackageContentError extends Error {}
+
 export interface LocalPackageStore {
   /** The same bytes may be written again. Conflicting writes must fail. */
   put(folder: string, name: string, bytes: Uint8Array): Promise<void>;
@@ -189,11 +192,13 @@ export class LocalArticleJourney {
       for (const file of files) await this.store.put(this.raw, file.name, file.bytes);
       const preparation = new EditorialPreparation([source.companyId], options);
       preparation.receive(source);
-      const proposal = await preparation.transform(source.jobId, now, this.inputs);
+      const proposal = await preparation.transform(source.jobId, now, this.inputs, !!trustedPreparation);
       // The trusted producer also reviews lossless deterministic candidates.
       const deterministic = trustedPreparation && proposal.status === 'ready' ? proposal : undefined;
       const transformed = trustedPreparation ? undefined : proposal.editorial?.review;
       const candidate = deterministic ?? transformed;
+      if (!candidate && proposal.status === 'needs_attention')
+        throw new PreparationContentError(proposal.reason.code + ': ' + proposal.reason.detail);
       if (!candidate) throw new Error(
         'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
       );
@@ -323,10 +328,10 @@ export class LocalArticleJourney {
   private async readPackage(folder: string, row: ApprovedCheckpoint) {
     const manifest = this.approvedManifest(row);
     const serialized = decode(await this.store.read(folder, 'manifest.json'));
-    if (serialized !== row.manifest) throw new Error('Unapproved manifest');
+    if (serialized !== row.manifest) throw new ReadyPackageContentError('Unapproved manifest');
     const read = async (artifact: Artifact) => {
       const bytes = await this.store.read(folder, artifact.name);
-      if (hash(bytes) !== artifact.sha256) throw new Error('Package artifact changed: ' + artifact.name);
+      if (hash(bytes) !== artifact.sha256) throw new ReadyPackageContentError('Package artifact changed: ' + artifact.name);
       return bytes;
     };
     const article = { name: manifest.article.name, text: decode(await read(manifest.article)) };
@@ -335,20 +340,20 @@ export class LocalArticleJourney {
     if ('sourceId' in featured) {
       const original = manifest.originals.find(file => file.id === featured.sourceId);
       if (!original || original.etag !== featured.sourceETag || original.sha256 !== featured.sha256)
-        throw new Error('Featured media does not match the selected original');
+        throw new ReadyPackageContentError('Featured media does not match the selected original');
       image = { name: featured.name, bytes: await read(featured) };
     }
     await read(manifest.report);
     for (const original of manifest.originals) {
       if (hash(await this.store.read(this.raw, original.name)) !== original.sha256)
-        throw new Error('Original changed: ' + original.name);
+        throw new ReadyPackageContentError('Original changed: ' + original.name);
     }
     return { manifest, article, image };
   }
 
   private async readReleasedPackage(folder: string, row: ApprovedCheckpoint) {
     const approved = await this.readPackage(folder, row);
-    if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new Error('Missing approved Ready marker');
+    if (decode(await this.store.read(folder, 'READY')) !== row.manifest_digest) throw new ReadyPackageContentError('Missing approved Ready marker');
     return approved;
   }
 

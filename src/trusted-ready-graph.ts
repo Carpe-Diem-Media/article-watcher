@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { isKey } from './routing/policy';
 import { DefinitiveReadyCreateError, type PreparationStorage, type ReadySetup } from './trusted-ready';
 
+export class RawSourceValidationError extends Error {}
+
 const origin = 'https://graph.microsoft.com';
 const maxPages = 20;
 const maxItems = 16;
@@ -146,6 +148,9 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
     requireThat(id === setup.raw.id || id === setup.ready.id || setup.originals.some(file => file.id === id),
       'Graph item is outside the approved job');
     const response = await transport.graph(itemPath(setup, id), { redirect: 'error' });
+    if (response.status === 404 && setup.originals.some(file => file.id === id) &&
+        !(await list(setup.raw.id)).some(item => item.id === id))
+      throw new RawSourceValidationError('RAW_SOURCE_ITEM_MISSING');
     if (!response.ok) throw new Error(`Graph metadata failed with HTTP ${response.status}`);
     return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await boundedBody(response, 256 * 1024))) as GraphItem;
   };
@@ -251,11 +256,11 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
       requireThat(approved && Number.isSafeInteger(byteLimit) && byteLimit <= maxBytes, 'Unknown RAW original');
       await checkedFolder(setup.raw.id);
       const item = await metadata(id);
-      requireThat(item.name === approved.name && item.parentReference?.id === setup.raw.id &&
-        item.parentReference.driveId === setup.destination.drive && item.size === approved.size && item.eTag === approved.etag,
-      'RAW file identity or parent changed');
+      if (item.id !== approved.id || item.name !== approved.name || item.parentReference?.id !== setup.raw.id ||
+          item.parentReference.driveId !== setup.destination.drive || item.size !== approved.size || item.eTag !== approved.etag)
+        throw new RawSourceValidationError('RAW file identity or parent changed');
       const bytes = await download(item, Math.min(byteLimit, maxBytes));
-      requireThat(digest(bytes) === approved.sha256, 'RAW content hash changed');
+      if (digest(bytes) !== approved.sha256) throw new RawSourceValidationError('RAW content hash changed');
       return bytes;
     },
     async readyNames(binding) {

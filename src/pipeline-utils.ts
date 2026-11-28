@@ -48,12 +48,14 @@ export function expectedImageMime(name: string): string | null {
   return null;
 }
 
+export class ImageValidationError extends Error {}
+
 export function validateImage(bytes: Uint8Array, filename: string, reportedSize?: number): string {
-  if (!expectedImageMime(filename)) throw new Error('Unsupported featured image extension');
-  if (reportedSize !== undefined && reportedSize > MAX_IMAGE_BYTES) throw new Error('Image exceeds 3 MiB limit');
-  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) throw new Error('Image empty or exceeds 3 MiB limit');
+  if (!expectedImageMime(filename)) throw new ImageValidationError('Unsupported featured image extension');
+  if (reportedSize !== undefined && reportedSize > MAX_IMAGE_BYTES) throw new ImageValidationError('Image exceeds 3 MiB limit');
+  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) throw new ImageValidationError('Image empty or exceeds 3 MiB limit');
   const actual = detectImageMime(bytes);
-  if (!actual || actual !== expectedImageMime(filename)) throw new Error('Image magic bytes do not match filename');
+  if (!actual || actual !== expectedImageMime(filename)) throw new ImageValidationError('Image magic bytes do not match filename');
   return actual;
 }
 /** Only accept metadata links returned from the intended Graph API host. */

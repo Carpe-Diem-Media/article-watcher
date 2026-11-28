@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string;
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image';
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -109,8 +109,8 @@ export async function createPinnedRouteFixture(options?: {
   ].join('\n'));
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
-  const imageBytes = Uint8Array.from(rawImage);
-  const article = { id: 'fixture-article-001' + suffix, name: 'sponsor-article.txt', bytes: articleBytes };
+  const imageBytes = options?.invalidContent === 'image' ? Uint8Array.of(1, 2, 3) : Uint8Array.from(rawImage);
+  const article = { id: 'fixture-article-001' + suffix, name: 'sponsor-article.txt', bytes: options?.invalidContent === 'article' ? new TextEncoder().encode('Incomplete article') : articleBytes };
   const image = { id: 'fixture-image-001' + suffix, name: 'sponsor-image.png', bytes: imageBytes };
   const originals = [article, image].map(file => ({
     id: file.id, name: file.name, parent: raw.id, etag: 'fixture-source-etag-' + file.id,
@@ -235,7 +235,7 @@ export async function createPinnedRouteFixture(options?: {
     },
   };
   const routing = new RoutePackages(db, policies, intake, routeAuthority);
-  const originalBytes = new Map([[article.id, articleBytes], [image.id, imageBytes]]);
+  const originalBytes = new Map([[article.id, article.bytes], [image.id, image.bytes]]);
   const readyBytes = new Map<string, Uint8Array>();
   let checkpoint: ProducerCheckpoint | null = null;
   let producerBusy = false;

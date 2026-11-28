@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { openApprovedSupervisedBinding, reportSupervisedResult } from '../scripts/supervised-operator.mjs';
+import { openApprovedSupervisedBinding, reportSupervisedResult, summarizeSupervisedQualifications } from '../scripts/supervised-operator.mjs';
 import { preparedArticleKey } from '../src/article-pipeline';
 import { fixtureWebhook, harness, providerKey } from './support/dispatch-transport-fixture';
 import type { Manifest } from '../src/local-article-journey';
@@ -19,7 +19,7 @@ import { PolicyStore } from '../src/routing/store';
 import { parsePolicy } from '../src/routing/policy';
 import { parseAdvertorial } from '../src/article-content';
 import type { ReadySetup } from '../src/trusted-ready';
-import type { TrustedReadyGraphTransport } from '../src/trusted-ready-graph';
+import { createRoutedTrustedReadyGraphStorage, type TrustedReadyGraphTransport } from '../src/trusted-ready-graph';
 import { readFileProducerRecord } from '../src/trusted-ready-provider';
 import { openFreshRoutedDatabase } from '../src/external-e2e-database';
 import { createRoutedPreparationStage } from '../src/routed-preparation-operator';
@@ -1486,6 +1486,7 @@ it.each([
   ['lost scanner exclusion', 2], ['lost staging containment', 2],
   ['single company', 1], ['three companies', 3], ['six companies', 6], ['repeated company', 3],
   ['independent failure', 3], ['same local job', 2], ['missing mapping', 2], ['invalid READY', 2], ['shared admission failure', 2],
+  ['invalid content', 4], ['missing source', 2],
 ] as const)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
   const previous = fixtures;
   await withPassStore(async directory => {
@@ -1495,7 +1496,8 @@ it.each([
       fixtures = [];
       for (let index = 0; index < count; index++) {
         fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: count,
-          repeatCompany: scenario === 'repeated company', localJob: scenario === 'same local job' ? 'advert-001' : undefined, db: allocation.db }));
+          repeatCompany: scenario === 'repeated company', localJob: scenario === 'same local job' ? 'advert-001' : undefined, db: allocation.db,
+          invalidContent: scenario === 'invalid content' ? (['article', 'image'] as const)[index] : undefined }));
       }
       const first = fixtures[0];
       const last = fixtures.at(-1)!;
@@ -1504,6 +1506,7 @@ it.each([
         if (result.kind !== 'approved') throw new Error('Fixture intake missing');
         return { setup, namespace: graphNamespace(setup), intake: result.binding };
       }));
+      if (scenario === 'invalid content') jobs[2].setup.inputs.cta!.lines = ['Invalid CTA'];
       const yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
         /  - key: batch-rule-1\n    company: batch-company-1\n    categoryKey: batch-feature-1\n/, '') : first.yamlSource;
       const site = jobs[0].intake.destination;
@@ -1527,7 +1530,21 @@ it.each([
       const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
       const providers = new Map<string, ReturnType<typeof harness>>();
       const created = new Map(jobs.map(({ setup }) => [keyOf(setup), [] as string[]]));
+      const concurrent = scenario === 'same local job' || scenario === 'repeated company';
       let sourceFailure: Error | undefined;
+      let d1Failure: Error | undefined;
+      let confirmMissing = false;
+      const db = new Proxy(allocation.db, {
+        get(target, field) {
+          if (field === 'prepare') return (sql: string) => {
+            if (d1Failure && sql.includes('SELECT job_key, intake_digest, state, manifest, manifest_digest, evidence'))
+              throw d1Failure;
+            return target.prepare(sql);
+          };
+          const value = Reflect.get(target, field, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
       let taxonomyFailure: Error | undefined;
       let blockStaging = false;
       let gate: { phase: string; entered(): void; release: Promise<void>; triggered: boolean } | undefined;
@@ -1540,9 +1557,13 @@ it.each([
         try {
           await Promise.race([entered.promise, pending.then(() => { throw new Error('Ownership gate was not reached'); })]);
           await expect(competingCall()).rejects.toThrow();
+          if (phase === 'preparation-mutation') {
+            expect((await operator.qualifyReady()).find(outcome => outcome.key === keyOf(first.setup)))
+              .toMatchObject({ state: 'pending', reason: 'PRODUCER_NOT_RELEASED' });
+          }
           const second = await secondCall();
           released.resolve();
-          return [await pending, second];
+          return new Map([[keyOf(first.setup), await pending], [keyOf(last.setup), second]]);
         } finally {
           released.resolve();
           gate = undefined;
@@ -1554,11 +1575,30 @@ it.each([
       let uploadSessions = 0;
       let stagingLost = false;
       const host: SupervisedOperatorBinding = {
-        approval, db: allocation.db, passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory,
+        approval, db, passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory,
         readPolicySource: async () => yaml,
         async readSource(request) {
           if (sourceFailure) throw sourceFailure;
-          return find(request).intake.readSource();
+          const fixture = find(request);
+          if (scenario === 'missing source' && fixture === last) {
+            const setup = fixture.setup;
+            const missing = setup.originals[0];
+            const transport = graphTransport(fixture);
+            const storage = createRoutedTrustedReadyGraphStorage(setup, {
+              transferOrigins: graphNamespace(setup).downloadOrigins,
+              transfer: transport.download,
+              async graph(url, opts) {
+                const path = new URL(url).pathname;
+                if (path.endsWith('/items/' + missing.id)) return new Response(null, { status: 404 });
+                const result = await transport.request(url, { ...opts, method: 'GET' });
+                if (!confirmMissing || !path.endsWith('/items/' + setup.raw.id + '/children')) return result;
+                const inventory = await result.json() as { value: { id: string }[] };
+                return Response.json({ ...inventory, value: inventory.value.filter(item => item.id !== missing.id) });
+              },
+            }, async () => undefined, async () => undefined);
+            await storage.readOriginal(setup, missing.id, missing.size);
+          }
+          return fixture.intake.readSource();
         },
         readTaxonomy: { async read(request) {
           if (taxonomyFailure) throw taxonomyFailure;
@@ -1650,6 +1690,8 @@ it.each([
           { ...boundary, mode: supervisedMode },
           { ...boundary, jobs: boundary.jobs.map((entry, i) => i ? entry :
             { ...entry, setup: { ...entry.setup, job: '../invalid' } }) },
+          { ...boundary, jobs: [{ ...thirteen[0], setup: { ...thirteen[0].setup, company: '../invalid' },
+            intake: { ...thirteen[0].intake, company: '../invalid' } }] },
           { ...boundary, jobs: boundary.jobs.map((entry, i) => i ? entry :
             { ...entry, namespace: { ...entry.namespace, rootId: '' } }) },
         ]) {
@@ -1682,7 +1724,36 @@ it.each([
         expect((await readdir(directory)).some(name => name.endsWith('.initialPass.json'))).toBe(false);
         return;
       }
+      const finalFiles = async () => (await readdir(directory)).filter(name => name.endsWith('.finalPass.json'));
+      if (scenario === 'single company') {
+        expect(await operator.qualifyReady()).toEqual([{ key: keyOf(first.setup), state: 'pending',
+          reason: 'INITIAL_QUALIFICATION_REQUIRED' }]);
+        expect(await finalFiles()).toEqual([]);
+      }
+      if (scenario === 'missing source') {
+        await expect(operator.qualifyInitial()).rejects.toThrow('Graph metadata failed with HTTP 404');
+        confirmMissing = true;
+      }
+      if (scenario === 'terminal replay') {
+        d1Failure = new Error('Injected D1 journey read failure');
+        await expect(operator.qualifyInitial()).rejects.toBe(d1Failure);
+        expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
+        expect(await finalFiles()).toEqual([]);
+        expect(providers.size).toBe(0);
+        expect(uploadSessions).toBe(0);
+        d1Failure = undefined;
+      }
       const initial = await operator.qualifyInitial();
+      if (scenario === 'single company') {
+        const pending = await operator.qualifyReady();
+        expect(pending).toEqual([{ key: keyOf(first.setup), state: 'pending', reason: 'JOB_NOT_READY' }]);
+        expect(await finalFiles()).toEqual([]);
+        await expect(operator.handoff(first.setup.company, first.setup.job, {
+          id: 'premature', validFrom: clock - 10, expiresAt: clock + 30_000,
+        })).rejects.toThrow();
+      }
+      if (scenario === 'missing source') expect(initial[1]).toMatchObject({ state: 'held', reason: 'RAW_SOURCE_INVALID' });
+      if (scenario === 'invalid content') expect(initial[2]).toMatchObject({ state: 'held', reason: 'SETUP_CTA_INVALID' });
       if (scenario === 'missing mapping') expect(initial[1]).toMatchObject({ key: keyOf(last.setup),
         state: 'held', reason: 'MISSING_MATCHING_RULE' });
       await expect(operator.prepare(jobs[0].setup.company, 'unapproved-job')).rejects.toThrow('SUPERVISED_UNAUTHORIZED_INTAKE');
@@ -1697,11 +1768,15 @@ it.each([
         return;
       }
       const prepare = ({ setup }: Fixture) => operator.prepare(setup.company, setup.job);
-      const prepared = scenario === 'same local job'
+      const prepared = concurrent
         ? await concurrently('preparation-mutation', () => prepare(first), () => prepare(last), () => prepare(first)) : null;
       for (const [index, fixture] of fixtures.entries()) {
-        if (scenario === 'missing mapping' && index === 1) continue;
-        const result = prepared?.[index] ?? await prepare(fixture);
+        if (initial[index]?.state === 'held') continue;
+        if (scenario === 'invalid content' && index < 2) {
+          await expect(prepare(fixture)).rejects.toThrow();
+          continue;
+        }
+        const result = prepared?.get(keyOf(fixture.setup)) ?? await prepare(fixture);
         expect(created.get(keyOf(fixture.setup))!.at(-1)).toBe('READY');
         expect(result.decision).toMatchObject({ actor: 'fixture-owner', provenance: {
           kind: 'owner-authorized-machine-release', approvalDigest: approval.digest } });
@@ -1722,32 +1797,45 @@ it.each([
       }
       if (scenario === 'invalid READY') last.readyBytes.delete('READY');
       const ready = await operator.qualifyReady();
-      if (scenario === 'invalid READY' || scenario === 'missing mapping')
+      if (scenario === 'invalid READY' || scenario === 'missing mapping' || scenario === 'missing source')
         expect(ready[1]).toMatchObject({ key: keyOf(last.setup), state: 'held' });
+      if (scenario === 'invalid content') {
+        expect(ready.map(({ state }) => state)).toEqual(['held', 'held', 'held', 'qualified']);
+        expect(ready.slice(0, 2)).toMatchObject([
+          { reason: 'PREPARATION_CONTENT_INVALID' }, { reason: 'PREPARATION_CONTENT_INVALID' },
+        ]);
+        expect(summarizeSupervisedQualifications('ready', ready)).toMatchObject({ status: 'PARTIAL' });
+        await expect(prepare(first)).rejects.toThrow('PREPARATION_CONTENT_INVALID');
+      }
+      if (scenario === 'single company') {
+        expect(ready[0]).toMatchObject({ state: 'qualified', key: keyOf(first.setup) });
+        expect(await finalFiles()).toHaveLength(1);
+      }
+      const eligible = scenario === 'invalid content' ? last : first;
       if (mode === supervisedBatchMode) {
-        const readyMarker = first.readyBytes.get('READY')!;
-        first.readyBytes.delete('READY');
+        const readyMarker = eligible.readyBytes.get('READY')!;
+        eligible.readyBytes.delete('READY');
         const history = await operator.qualifyReady();
-        expect(history[0]).toMatchObject({ key: keyOf(first.setup), state: 'historical', qualifiedAt: expect.any(String) });
-        await expect(operator.handoff(first.setup.company, first.setup.job, {
+        expect(history.find(outcome => outcome.key === keyOf(eligible.setup))).toMatchObject({ key: keyOf(eligible.setup), state: 'historical', qualifiedAt: expect.any(String) });
+        await expect(operator.handoff(eligible.setup.company, eligible.setup.job, {
           id: 'stale-ready', validFrom: clock - 10, expiresAt: clock + 30_000,
         })).rejects.toThrow('GRAPH_INVENTORY_MISMATCH');
-        expect(providers.get(keyOf(first.setup))!.writes()).toBe(0);
-        first.readyBytes.set('READY', readyMarker);
+        expect(providers.get(keyOf(eligible.setup))!.writes()).toBe(0);
+        eligible.readyBytes.set('READY', readyMarker);
       }
       clock += 120_000;
       const handoff = async (fixture: Fixture, suffix: string) => operator.handoff(fixture.setup.company, fixture.setup.job,
         { id: 'supervised-fixture-' + suffix, validFrom: clock - 10, expiresAt: clock + 30_000 });
       if (mode === supervisedMode) await expect(handoff(last, 'premature-peer')).rejects.toThrow();
-      const concurrentHandoffs = scenario === 'same local job'
+      const concurrentHandoffs = concurrent
         ? await concurrently('draft', () => handoff(first, 'first'), () => handoff(last, 'last'),
           () => handoff(first, 'competing')) : null;
       for (const [index, fixture] of fixtures.entries()) {
-        if (index === 1 && (scenario === 'invalid READY' || scenario === 'missing mapping')) {
+        if (ready[index]?.state === 'held') {
           await expect(handoff(fixture, 'qualification-hold')).rejects.toThrow();
           continue;
         }
-        const result = concurrentHandoffs?.[index] ?? await handoff(fixture, String(index));
+        const result = concurrentHandoffs?.get(keyOf(fixture.setup)) ?? await handoff(fixture, String(index));
         const wrongCategory = (index === 1 && scenario === 'wrong category') || (index === 0 && scenario === 'independent failure');
         if (wrongCategory || (index === 1 && scenario === 'uncertain Teams')) {
           if (wrongCategory) {
@@ -1770,10 +1858,10 @@ it.each([
         expect((await fixture.provider.folder(fixture.setup.ready.id)).parent).toBe(fixture.setup.destination.archiveParent);
       }
       const writes = [...providers.values()].map(provider => provider.writes());
-      const completed = scenario === 'invalid READY' || scenario === 'missing mapping' ? first : last;
+      const completed = ready.at(-1)?.state === 'held' ? first : last;
       expect(await handoff(completed, 'replay')).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
       expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
-      expect(channel).toHaveLength(count - (['independent failure', 'missing mapping', 'invalid READY'].includes(scenario) ? 1 : 0));
+      expect(channel).toHaveLength(count - ready.filter(result => result.state === 'held').length - (scenario === 'independent failure' ? 1 : 0));
       const scope = { siteKey: site.siteKey, environment: site.environment };
       const revokeGrant = { action: 'revoke' as const, operationId: 'fixture-supervised-revoke', actor: 'fixture-owner',
         reference: 'fixture-owner-revocation', scope, revision: record.policy.revision, digest: record.policy.digest };

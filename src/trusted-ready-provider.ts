@@ -179,6 +179,18 @@ export async function readSupervisedProducerRecord(directory: string, setup: Rea
   return readProducerRecord(join(directory, scope + '.journal'), scope, setup, undefined, provenance);
 }
 
+/** A preparing or unsettled producer has not released a READY prerequisite. */
+export async function hasProducerOwner(directory: string, setup: ReadySetup) {
+  await privateDirectory(directory);
+  const scope = digest({ databaseId: setup.databaseId, company: setup.company, job: setup.job });
+  const lock = join(directory, scope + '.lock');
+  const present = (path: string) => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  return await present(lock) || await present(lock + '.recovery');
+}
+
 /** Local pilot only: all writers share one private filesystem directory. Failed runs retain the lock. */
 export function createFileProducerSession(options: {
   directory: string; setup: ReadySetup; producerKey?: KeyObject;

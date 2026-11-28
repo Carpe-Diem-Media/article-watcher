@@ -21,6 +21,17 @@ export function reportSupervisedResult(result, print = console.log) {
   return result.status === 'BLOCKED' ? 1 : 0;
 }
 
+export function summarizeSupervisedQualifications(stage, outcomes) {
+  const jobs = outcomes.map(({ key, state, ...details }) => ({
+    key, state, ...('reason' in details ? { reason: details.reason } : {}),
+    ...('qualifiedAt' in details ? { qualifiedAt: details.qualifiedAt } : {}),
+  }));
+  const status = jobs.every(job => job.state === 'qualified') ? 'PASS' :
+    jobs.some(job => job.state === 'qualified') ? 'PARTIAL' :
+    jobs.some(job => job.state === 'historical') ? 'HISTORICAL' : 'BLOCKED';
+  return { status, stage, jobs };
+}
+
 export async function runSupervisedStage(args, mode = supervisedMode) {
   const [stage, modulePath, approvalPath, digest, databaseId, company, job, id, rawDeadline] = args;
   const widths = { policy: 5, initial: 5, prepare: 7, ready: 5, handoff: 9 };
@@ -43,14 +54,7 @@ export async function runSupervisedStage(args, mode = supervisedMode) {
     if (stage === 'initial' || stage === 'ready') {
       const outcomes = await (stage === 'initial' ? operator.qualifyInitial() : operator.qualifyReady());
       if (mode === supervisedMode) return { status: 'PASS', stage };
-      const jobs = outcomes.map(({ key, state, ...details }) => ({
-        key, state, ...('reason' in details ? { reason: details.reason } : {}),
-        ...('qualifiedAt' in details ? { qualifiedAt: details.qualifiedAt } : {}),
-      }));
-      const status = jobs.every(job => job.state === 'qualified') ? 'PASS' :
-        jobs.some(job => job.state === 'qualified') ? 'PARTIAL' :
-        jobs.some(job => job.state === 'historical') ? 'HISTORICAL' : 'BLOCKED';
-      return { status, stage, jobs };
+      return summarizeSupervisedQualifications(stage, outcomes);
     }
     if (stage === 'prepare') await operator.prepare(company, job);
     if (stage === 'handoff') {

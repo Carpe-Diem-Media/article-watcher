@@ -146,6 +146,8 @@ const instruction = (line: string): boolean =>
  * Numbering is validated to prevent an incomplete/misordered source from being
  * silently imported as an apparently complete WordPress draft.
  */
+export class AdvertorialContentError extends Error {}
+
 export function parseAdvertorial(text: string): ParsedAdvertorial {
   type Kind = 'headline' | 'summary' | 'section' | 'cta' | 'keywords' | 'hashtags' | 'targeting';
   interface SourceBlock { number: number; kind: Kind; subNumber?: number; lines: string[] }
@@ -170,7 +172,7 @@ export function parseAdvertorial(text: string): ParsedAdvertorial {
         : title.startsWith('hashtags') ? 'hashtags' : 'targeting';
       if (blocks.some((block) => block.number === number) ||
           (current && number <= current.number)) {
-        throw new Error('Unsupported advertorial template: duplicate or out-of-order numbered heading');
+        throw new AdvertorialContentError('Unsupported advertorial template: duplicate or out-of-order numbered heading');
       }
       current = { number, kind, subNumber: sub ? Number(sub[1]) : undefined, lines: [] };
       blocks.push(current);
@@ -179,13 +181,13 @@ export function parseAdvertorial(text: string): ParsedAdvertorial {
     // An unknown numbered template section may be additional article content.
     // Reject it explicitly rather than accidentally appending it to the CTA.
     if (current && /^\d{1,3}\s*[–-]\s*[A-Za-zÀ-ÿ]/.test(line)) {
-      throw new Error('Unsupported advertorial template: unrecognised numbered heading');
+      throw new AdvertorialContentError('Unsupported advertorial template: unrecognised numbered heading');
     }
     if (current && line && !instruction(line)) current.lines.push(line);
   }
 
   const fail = (): never => {
-    throw new Error('Unsupported or incomplete Afrikaans advertorial template: required ordered title, summary, body sections and CTA missing');
+    throw new AdvertorialContentError('Unsupported or incomplete Afrikaans advertorial template: required ordered title, summary, body sections and CTA missing');
   };
   if (blocks.length < 4 || blocks[0].number !== 1 || blocks[0].kind !== 'headline' ||
       blocks[1].number !== 2 || blocks[1].kind !== 'summary') fail();
@@ -193,7 +195,7 @@ export function parseAdvertorial(text: string): ParsedAdvertorial {
   if (ctaIndex < 3 || blocks.filter((block) => block.kind === 'cta').length !== 1) fail();
 
   const bodyBlocks = blocks.slice(2, ctaIndex);
-  if (bodyBlocks.length > 24) throw new Error('Unsupported advertorial template: too many body sections (max 24)');
+  if (bodyBlocks.length > 24) throw new AdvertorialContentError('Unsupported advertorial template: too many body sections (max 24)');
   for (let i = 0; i < bodyBlocks.length; i++) {
     const block = bodyBlocks[i];
     if (block.kind !== 'section' || block.number !== i + 3 || block.subNumber !== i + 1) fail();

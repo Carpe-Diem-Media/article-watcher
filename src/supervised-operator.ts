@@ -1,8 +1,12 @@
 /** Explicit, draft-only composition for a reviewed private operator binding. */
 import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
-import { buildArticleHtml, parseAdvertorial } from './article-content';
-import { parsePromotionCtaLines } from './promo-cta';
+import { AdvertorialContentError, buildArticleHtml, parseAdvertorial } from './article-content';
+import { PreparationContentError, ReadyPackageContentError } from './local-article-journey';
+import { ImageValidationError } from './pipeline-utils';
+import { hasProducerOwner } from './trusted-ready-provider';
+import { RawSourceValidationError } from './trusted-ready-graph';
+import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { createRoutedPassStore } from './routed-pass-store';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
 import { policyIdentity } from './routing/canonical';
@@ -55,7 +59,16 @@ type Qualification<T> = { key: string; state: 'qualified'; evidence: T; qualifie
   { key: string; state: 'held'; reason: string };
 type HistoricalQualification = { key: string; state: 'historical'; qualifiedAt: string };
 
+type PendingQualification = { key: string; state: 'pending'; reason: string };
+
 class JobQualificationError extends Error {}
+class StagePrerequisiteError extends Error {}
+
+const contentError = (error: unknown) => error instanceof AdvertorialContentError ? 'ARTICLE_CONTENT_INVALID' :
+  error instanceof ImageValidationError ? 'IMAGE_CONTENT_INVALID' :
+  error instanceof SourcePromotionError ? 'CTA_CONTENT_INVALID' :
+  error instanceof ReadyPackageContentError ? 'READY_CONTENT_INVALID' :
+  error instanceof PreparationContentError ? 'PREPARATION_CONTENT_INVALID' : undefined;
 const jobRouteHolds = new Set(['unknown_company', 'unauthorized_intake', 'missing_matching_rule',
   'ambiguous_rules', 'invalid_campaign_evidence']);
 const jobPreflightHolds = new Set(['GRAPH_FOLDER_MISSING_OR_COLLISION', 'GRAPH_FOLDER_REVISION_CHANGED',
@@ -180,16 +193,23 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     const prior = await load<T>(phase, key);
     if (prior) return phase === 'finalPass' && prior.state === 'qualified'
       ? { key, state: 'historical' as const, qualifiedAt: prior.qualifiedAt } : prior;
-    let outcome: Qualification<T>;
+    let outcome: Qualification<T> | PendingQualification;
     try {
       outcome = { key, state: 'qualified', evidence: await work(), qualifiedAt: new Date(binding.now()).toISOString() };
     } catch (error) {
-      if (!(error instanceof JobQualificationError || error instanceof StagingPreflightError &&
-          error.status === undefined && jobPreflightHolds.has(error.code))) throw error;
-      outcome = { key, state: 'held', reason: error.message };
+      if (error instanceof StagePrerequisiteError) {
+        outcome = { key, state: 'pending', reason: error.message };
+      } else {
+        const reason = contentError(error) ?? (error instanceof RawSourceValidationError ? 'RAW_SOURCE_INVALID' :
+          error instanceof JobQualificationError || error instanceof StagingPreflightError &&
+            error.status === undefined && jobPreflightHolds.has(error.code) ? error.message : undefined);
+        if (!reason) throw error;
+        outcome = { key, state: 'held', reason };
+      }
     }
     await observe(observationPhase, setup);
     await assertActive();
+    if (outcome.state === 'pending') return outcome;
     await saveEvidence(jobSlot(key), phase, outcome);
     return outcome;
   }
@@ -231,14 +251,18 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   async function checkReady(job: SupervisedHandoffJob, accepted?: SupervisedHandoffEvidence) {
     const { setup, namespace, route } = job;
     const key = jobKey(setup);
-    const checkpoint = await preparation(job).read();
+    if (batch && await hasProducerOwner(binding.producerDirectory, setup))
+      throw new StagePrerequisiteError('PRODUCER_NOT_RELEASED');
     const row = await readStagingReadyRow(db, key);
-    if (batch && (!checkpoint || row?.state !== 'ready')) throw new JobQualificationError('JOB_NOT_READY');
+    if (batch && (row?.state !== 'ready' || await hasProducerOwner(binding.producerDirectory, setup)))
+      throw new StagePrerequisiteError('JOB_NOT_READY');
+    const checkpoint = await preparation(job).read();
     requireScope(checkpoint && row?.state === 'ready');
     const manifest = JSON.parse(checkpoint.manifest);
     const manifestDigest = ownerDigest(checkpoint.manifest);
     const rowDigest = ownerDigest(JSON.stringify(row));
     const parsedCta = setup.inputs.cta && parseAdvertorialCta(setup.inputs.cta.lines);
+    if (batch && !parsedCta) throw new JobQualificationError('SETUP_CTA_INVALID');
     requireScope(parsedCta);
     const prepared = new Map<string, string>([
       [manifest.article.name, manifest.article.sha256], [manifest.report.name, manifest.report.sha256],
@@ -277,6 +301,8 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     requireScope(preview.kind === 'resolved' && preview.decision.policy.digest === digest);
     if (batch && preview.decision.child.termId !== setup.destination.category)
       throw new JobQualificationError('JOB_CATEGORY_MISMATCH');
+    if (batch && (!setup.inputs.cta || !parseAdvertorialCta(setup.inputs.cta.lines)))
+      throw new JobQualificationError('SETUP_CTA_INVALID');
     requireScope(preview.decision.child.termId === setup.destination.category);
     const { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest } = preview;
     const route = { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest };
@@ -319,7 +345,16 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       const job = await routeFor(approved.setup);
       requireScope(job);
       await observe('preparation', job.setup);
-      return preparation(job).prepare();
+      const prior = batch ? await load<SupervisedHandoffEvidence>('finalPass', jobKey(job.setup)) : undefined;
+      if (prior?.state === 'held') throw new JobQualificationError(prior.reason);
+      try {
+        return await preparation(job).prepare();
+      } catch (error) {
+        const reason = batch && contentError(error);
+        if (!reason) throw error;
+        await qualify('finalPass', job.setup, async () => { throw new JobQualificationError(reason); });
+        throw error;
+      }
     },
     async qualifyReady() {
       await observe('ready');
@@ -335,11 +370,16 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
         await saveEvidence(slot, 'finalPass', evidence);
         return [];
       }
-      const outcomes: (Qualification<SupervisedHandoffEvidence> | HistoricalQualification)[] = [];
+      const outcomes: (Qualification<SupervisedHandoffEvidence> | HistoricalQualification | PendingQualification)[] = [];
       for (const { setup } of jobs) {
+        const initial = await load<PackageRoute>('initialPass', jobKey(setup));
+        if (initial?.state === 'held') {
+          outcomes.push(initial);
+          continue;
+        }
         const job = await routeFor(setup);
         outcomes.push(await qualify('finalPass', setup, async () => {
-          if (!job) throw new JobQualificationError('INITIAL_QUALIFICATION_REQUIRED');
+          if (!job) throw new StagePrerequisiteError('INITIAL_QUALIFICATION_REQUIRED');
           return checkReady(job);
         }));
       }
