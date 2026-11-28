@@ -7,6 +7,7 @@ import { ImageValidationError } from './pipeline-utils';
 import { hasProducerOwner } from './trusted-ready-provider';
 import { RawSourceValidationError } from './trusted-ready-graph';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
+import { discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource } from './routed-job-discovery';
 import { createRoutedPassStore } from './routed-pass-store';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
 import { policyIdentity } from './routing/canonical';
@@ -127,6 +128,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     const active = await policies.readActive();
     requireScope(active && active.version.revision === revision && active.version.digest === digest &&
       active.version.commit === commit && active.version.path === path && active.version.sourceDigest === sourceDigest);
+    return active;
   }
   const intake: IntakeDependencies = {
     propagateDependencyErrors: batch,
@@ -185,13 +187,13 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     requireScope(outcome.key === key && (outcome.state === 'qualified' || outcome.state === 'held'));
     return outcome;
   }
-  async function qualify<T>(phase: QualificationPhase, setup: ReadySetup, work: () => Promise<T>) {
+  async function qualify<T>(phase: QualificationPhase, setup: ReadySetup, work: () => Promise<T>, historicalOnReplay = phase === 'finalPass') {
     const observationPhase = phase === 'initialPass' ? 'initial' : 'ready';
     const key = jobKey(setup);
     await observe(observationPhase, setup);
     await assertActive();
     const prior = await load<T>(phase, key);
-    if (prior) return phase === 'finalPass' && prior.state === 'qualified'
+    if (prior) return historicalOnReplay && prior.state === 'qualified'
       ? { key, state: 'historical' as const, qualifiedAt: prior.qualifiedAt } : prior;
     let outcome: Qualification<T> | PendingQualification;
     try {
@@ -312,6 +314,60 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   }
 
   return {
+    async discoverAndQualify(source: RoutedDiscoverySource) {
+      requireScope(batch);
+      await observe('initial');
+      await assertActive();
+      requireScope(source && typeof source.request === 'function');
+      const companies = new Map((source.companies ?? []).map(company => [company.company, company]));
+      requireScope(companies.size === (source.companies?.length ?? 0));
+      for (const { setup, namespace } of jobs) {
+        const approved = { company: setup.company, companyId: namespace.companyId, rawParentId: setup.raw.parent };
+        const configured = companies.get(approved.company);
+        requireScope(!configured || isDeepStrictEqual(configured, approved));
+        companies.set(approved.company, approved);
+      }
+      const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, [...companies.values()], source);
+      await observe('initial');
+      const active = await assertActive();
+      const registered = new Set(active.policy.fixedSponsorRules.map(rule => rule.company));
+      const approved = new Map(jobs.map(job => [jobKey(job.setup), job]));
+      const outcomes = scan.held.map(item => ({ ...item, state: 'held' as const }));
+      const evaluated = [];
+      for (const candidate of scan.candidates) {
+        const job = approved.get(candidate.key);
+        if (!job) {
+          evaluated.push(!registered.has(candidate.company)
+            ? { ...candidate, state: 'held' as const, reason: 'DISCOVERY_COMPANY_NOT_IN_ACTIVE_POLICY' }
+            : { ...candidate, state: 'awaiting_approval' as const });
+          continue;
+        }
+        if (!matchesDiscoveredSource(candidate, job.setup)) {
+          evaluated.push({ ...candidate, state: 'held' as const, reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+          continue;
+        }
+        const matched = { ...candidate, approvedSourceRevision: job.intake.sourceRevision,
+          approvedArticleId: job.setup.originals[0]?.id, approvedFeatured: job.setup.featured };
+        const outcome = await qualify('initialPass', job.setup, () => initialRoute(job), true);
+        if (outcome.state === 'qualified') {
+          evaluated.push({ ...matched, state: 'qualified' as const, qualifiedAt: outcome.qualifiedAt,
+            category: outcome.evidence.decision.child.termId, parent: outcome.evidence.decision.child.parentId });
+        } else if (outcome.state === 'historical') {
+          evaluated.push({ ...matched, state: 'approved_match' as const, historicalQualificationAt: outcome.qualifiedAt });
+        } else {
+          evaluated.push({ ...matched, state: outcome.state, reason: outcome.reason });
+        }
+      }
+      await observe('initial');
+      await assertActive();
+      const matchedKeys = new Set([...outcomes, ...evaluated].map(item => item.key));
+      return { unboundCompanies: scan.unboundCompanies.map(company => ({
+        ...company, state: 'held' as const, reason: registered.has(company.name.toLowerCase())
+          ? 'DISCOVERY_COMPANY_NAMESPACE_UNBOUND' : 'DISCOVERY_UNKNOWN_COMPANY',
+      })), jobs: [...evaluated, ...outcomes, ...jobs.filter(({ setup }) => !matchedKeys.has(jobKey(setup)))
+        .map(({ setup }) => ({ company: setup.company, job: setup.job, key: jobKey(setup),
+          state: 'held' as const, reason: 'DISCOVERY_APPROVED_JOB_NOT_FOUND' }))] };
+    },
     async installPolicy() {
       await observe('policy');
       const yaml = await binding.readPolicySource(commit, path);

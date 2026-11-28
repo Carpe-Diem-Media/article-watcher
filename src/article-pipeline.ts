@@ -212,7 +212,7 @@ async function moveAndVerify(token: string, driveId: string, fileId: string,
 
 // Graph item IDs and prepared business-job keys must never share a claim namespace.
 const preparedPrefix = 'package:';
-const validJobSegment = (value: string) => /^[a-z0-9][a-z0-9_-]{0,79}$/.test(value);
+export const validJobSegment = (value: string) => /^[a-z0-9][a-z0-9_-]{0,79}$/.test(value);
 
 export function preparedArticleKey(company: string, jobId: string): string {
   if (!validJobSegment(company) || !validJobSegment(jobId)) throw new Error('Invalid company or job identity');

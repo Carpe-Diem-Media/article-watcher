@@ -3,7 +3,7 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSupervisedOperator } from '../src/supervised-operator.ts';
-import { ownerDigest, readSupervisedApproval, supervisedMode } from '../src/supervised-approval.ts';
+import { ownerDigest, readSupervisedApproval, supervisedBatchMode, supervisedMode } from '../src/supervised-approval.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -34,7 +34,7 @@ export function summarizeSupervisedQualifications(stage, outcomes) {
 
 export async function runSupervisedStage(args, mode = supervisedMode) {
   const [stage, modulePath, approvalPath, digest, databaseId, company, job, id, rawDeadline] = args;
-  const widths = { policy: 5, initial: 5, prepare: 7, ready: 5, handoff: 9 };
+  const widths = { policy: 5, initial: 5, prepare: 7, ready: 5, handoff: 9, ...(mode === supervisedBatchMode ? { discover: 5 } : {}) };
   let connection;
   try {
     if (!Object.hasOwn(widths, stage) || args.length !== widths[stage] ||
@@ -50,6 +50,15 @@ export async function runSupervisedStage(args, mode = supervisedMode) {
     if (connection.databaseId !== databaseId) throw Error();
     const operator = await createSupervisedOperator({ ...connection, approval,
       readPolicySource: async (commit, path) => git('show', commit + ':' + path) });
+    if (stage === 'discover') {
+      const result = await operator.discoverAndQualify(connection.discoveryGraph);
+      const qualified = result.jobs.some(job => job.state === 'qualified');
+      const matched = result.jobs.some(job => job.state === 'approved_match');
+      const incomplete = result.unboundCompanies.length > 0 ||
+        result.jobs.some(job => job.state !== 'qualified' && job.state !== 'approved_match');
+      return { status: qualified ? (incomplete ? 'PARTIAL' : 'PASS') :
+        matched ? 'HISTORICAL' : 'BLOCKED', stage, ...result };
+    }
     if (stage === 'policy') await operator.installPolicy();
     if (stage === 'initial' || stage === 'ready') {
       const outcomes = await (stage === 'initial' ? operator.qualifyInitial() : operator.qualifyReady());
@@ -67,7 +76,8 @@ export async function runSupervisedStage(args, mode = supervisedMode) {
     }
     return { status: 'PASS', stage };
   } catch {
-    return { status: 'BLOCKED', stage: Object.hasOwn(widths, stage) ? stage : 'invalid' };
+    return { status: 'BLOCKED', stage: Object.hasOwn(widths, stage) ? stage : 'invalid',
+      ...(stage === 'discover' && mode === supervisedBatchMode ? { reason: 'SHARED_DISCOVERY_FAILURE' } : {}) };
   } finally {
     await connection?.close();
   }

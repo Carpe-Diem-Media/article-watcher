@@ -1486,7 +1486,7 @@ it.each([
   ['lost scanner exclusion', 2], ['lost staging containment', 2],
   ['single company', 1], ['three companies', 3], ['six companies', 6], ['repeated company', 3],
   ['independent failure', 3], ['same local job', 2], ['missing mapping', 2], ['invalid READY', 2], ['shared admission failure', 2],
-  ['invalid content', 4], ['missing source', 2],
+  ['invalid content', 4], ['missing source', 2], ['discovery', 3],
 ] as const)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
   const previous = fixtures;
   await withPassStore(async directory => {
@@ -1495,8 +1495,9 @@ it.each([
     try {
       fixtures = [];
       for (let index = 0; index < count; index++) {
-        fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: count,
-          repeatCompany: scenario === 'repeated company', localJob: scenario === 'same local job' ? 'advert-001' : undefined, db: allocation.db,
+        fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
+          repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
+          localJob: scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
           invalidContent: scenario === 'invalid content' ? (['article', 'image'] as const)[index] : undefined }));
       }
       const first = fixtures[0];
@@ -1742,6 +1743,117 @@ it.each([
         expect(providers.size).toBe(0);
         expect(uploadSessions).toBe(0);
         d1Failure = undefined;
+      }
+      if (scenario === 'legacy pair') {
+        const request = vi.fn<typeof fetch>();
+        await expect(operator.discoverAndQualify({ tenant: first.setup.destination.tenant, request }))
+          .rejects.toThrow('SUPERVISED_OPERATOR_SCOPE_INVALID');
+        expect(request).not.toHaveBeenCalled();
+      }
+      if (scenario === 'discovery') {
+        const additional = await createPinnedRouteFixture({
+          slot: 'first', batchIndex: 3, batchSize: 4, db: allocation.db,
+        });
+        fixtures.push(additional);
+        const extra = graphNamespace(additional.setup);
+        const siteGraph = graphTransport(first);
+        const rootListing = '/items/' + graphNamespace(first.setup).rootId + '/children';
+        const firstLaneListing = '/items/' + first.setup.raw.parent + '/children';
+        const peerLaneListing = '/items/' + jobs[1].setup.raw.parent + '/children';
+        const invalidJobListing = '/items/' + last.setup.raw.id + '/children';
+        let failure: 'auth' | 'network' | 'pagination' | 'namespace' | undefined;
+        let invalidInventory = true;
+        let changedRevision = false;
+        let followedPage = false;
+        const source: Parameters<typeof operator.discoverAndQualify>[0] = {
+          tenant: siteGraph.tenant,
+          async request(url, init) {
+            expect(init?.method).toBe('GET');
+            const parsed = new URL(String(url));
+            const path = parsed.pathname;
+            expect(parsed.origin).toBe('https://graph.microsoft.com');
+            if (path.endsWith(peerLaneListing)) {
+              if (failure === 'auth') return new Response(null, { status: 401 });
+              if (failure === 'network') throw new Error('injected discovery network failure');
+              if (failure === 'pagination') return Response.json({ value: [],
+                '@odata.nextLink': 'https://unapproved.example/v1.0/drives/fixture-drive/items/other/children' });
+            }
+            const candidate = fixtures.find(({ setup }) =>
+              [setup.raw.id, graphNamespace(setup).companyId, setup.raw.parent]
+                .some(id => path.split('/').includes(id)));
+            const response = await (candidate ? graphTransport(candidate) : siteGraph).request(url, init);
+            if (!path.endsWith('/children')) return response;
+            const { value } = await response.json() as { value: Array<Record<string, unknown>> };
+            if (path.endsWith(rootListing)) {
+              value.push({ id: 'unknown-company-folder', name: 'unknown-company', eTag: 'unknown-company-etag',
+                folder: {}, parentReference: { id: graphNamespace(first.setup).rootId, driveId: first.setup.destination.drive } });
+              if (failure === 'namespace') value[0].parentReference = { id: 'wrong-parent', driveId: 'wrong-drive' };
+            }
+            if (path.endsWith(invalidJobListing) && invalidInventory) value[1].name = 'unsupported-image.bin';
+            if (path.endsWith('/items/' + first.setup.raw.id + '/children') && changedRevision) value[0].eTag = 'changed';
+            if (path.endsWith(firstLaneListing)) {
+              if (parsed.search) {
+                followedPage = true;
+                return Response.json({ value: value.slice(1) });
+              }
+              return Response.json({ value: value.slice(0, 1), '@odata.nextLink': parsed.href + '?$skiptoken=second' });
+            }
+            return Response.json({ value });
+          },
+        };
+        for (const [kind, reason] of [
+          ['auth', 'GRAPH_READ_PERMISSION_MISSING'], ['network', 'injected discovery network failure'],
+          ['pagination', 'GRAPH_PAGINATION_INCOMPLETE'], ['namespace', 'DISCOVERY_NAMESPACE_MISMATCH'],
+        ] as const) {
+          failure = kind;
+          await expect(operator.discoverAndQualify(source)).rejects.toThrow(reason);
+          expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
+        }
+        failure = undefined;
+        await expect(operator.discoverAndQualify({ ...source, tenant: 'wrong-tenant' }))
+          .rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        const firstScan = await operator.discoverAndQualify(source);
+        expect(followedPage).toBe(true);
+        expect(firstScan.unboundCompanies).toEqual(expect.arrayContaining([
+          expect.objectContaining({ name: 'unknown-company', reason: 'DISCOVERY_UNKNOWN_COMPANY' }),
+          expect.objectContaining({ name: additional.setup.company, reason: 'DISCOVERY_COMPANY_NAMESPACE_UNBOUND' }),
+        ]));
+        expect(firstScan.jobs).toHaveLength(3);
+        for (const { setup } of jobs.slice(0, 2)) expect(firstScan.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(setup), state: 'qualified', category: setup.destination.category, parent: 82001,
+          approvedSourceRevision: setup.editorialRevision, approvedArticleId: setup.originals[0].id,
+          approvedFeatured: setup.featured,
+        }));
+        expect(firstScan.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(last.setup), state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID',
+        }));
+        const expanded = { ...source, companies: [{
+          company: additional.setup.company, companyId: extra.companyId, rawParentId: additional.setup.raw.parent,
+        }] };
+        invalidInventory = false;
+        const next = await operator.discoverAndQualify(expanded);
+        expect(next.jobs).toContainEqual(expect.objectContaining({ key: keyOf(last.setup), state: 'qualified' }));
+        expect(next.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(additional.setup), state: 'awaiting_approval',
+        }));
+        expect(next.unboundCompanies.map(item => item.name)).toEqual(['unknown-company']);
+        const replay = await operator.discoverAndQualify(expanded);
+        expect(replay.jobs).toHaveLength(4);
+        expect(replay.jobs.filter(item => item.state === 'approved_match')).toHaveLength(3);
+        expect(replay.jobs.map(item => item.key)).toEqual(next.jobs.map(item => item.key));
+        expect(new Set(replay.jobs.map(item => item.key)).size).toBe(4);
+        const before = replay.jobs.find(item => item.key === keyOf(first.setup));
+        changedRevision = true;
+        const stale = (await operator.discoverAndQualify(expanded)).jobs.find(item => item.key === keyOf(first.setup));
+        expect(stale).toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+        expect(stale && 'inventoryRevision' in stale && stale.inventoryRevision)
+          .not.toBe(before && 'inventoryRevision' in before && before.inventoryRevision);
+        expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toHaveLength(3);
+        expect(uploadSessions).toBe(0);
+        expect(drafts.size).toBe(0);
+        expect(channel).toEqual([]);
+        expect(await readFile(file, 'utf8')).toBe(bytes);
+        return;
       }
       const initial = await operator.qualifyInitial();
       if (scenario === 'single company') {
