@@ -1486,7 +1486,7 @@ it.each([
   ['lost scanner exclusion', 2], ['lost staging containment', 2],
   ['single company', 1], ['three companies', 3], ['six companies', 6], ['repeated company', 3],
   ['independent failure', 3], ['same local job', 2], ['missing mapping', 2], ['invalid READY', 2], ['shared admission failure', 2],
-  ['invalid content', 4], ['missing source', 2], ['discovery', 3],
+  ['invalid content', 4], ['missing source', 2], ['discovery', 3], ['discovery waiver with featured CTA', 1],
 ] as const)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
   const previous = fixtures;
   await withPassStore(async directory => {
@@ -1498,7 +1498,9 @@ it.each([
         fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
           repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
           localJob: scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
-          discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] : undefined,
+          discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
+            scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
+          featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
           invalidContent: scenario === 'invalid content' ? (['article', 'image'] as const)[index] : undefined }));
       }
       const first = fixtures[0];
@@ -1754,6 +1756,16 @@ it.each([
           .rejects.toThrow('SUPERVISED_OPERATOR_SCOPE_INVALID');
         expect(request).not.toHaveBeenCalled();
       }
+      if (scenario === 'discovery waiver with featured CTA') {
+        const discoveryOperator = await createSupervisedOperator({ ...host, discoveryGraph: graphTransport(first) });
+        const result = await discoveryOperator.discoverAndQualify();
+        expect(result.jobs).toEqual([expect.objectContaining({
+          key: keyOf(first.setup), state: 'held', reason: 'CTA_FEATURED_MEDIA_REQUIRED',
+        })]);
+        await expect(discoveryOperator.prepare(first.setup.company, first.setup.job)).rejects.toThrow();
+        expect(uploadSessions).toBe(0);
+        return;
+      }
       if (scenario === 'discovery') {
         const additional = await createPinnedRouteFixture({
           slot: 'first', batchIndex: 3, batchSize: 4, discoveryMediaCount: 2, db: allocation.db,
@@ -1864,6 +1876,8 @@ it.each([
           expect.objectContaining({ name: additional.setup.company, reason: 'DISCOVERY_COMPANY_NAMESPACE_UNBOUND' }),
         ]));
         expect(firstScan.jobs).toHaveLength(3);
+        expect(jobs[0].setup.inputs.cta?.lines).toContain('CTA beeld: none');
+        expect(jobs[1].setup.inputs.cta?.lines).toContain('CTA beeld: featured');
         for (const { setup } of jobs.slice(0, 2)) expect(firstScan.jobs).toContainEqual(expect.objectContaining({
           key: keyOf(setup), state: 'qualified', category: setup.destination.category, parent: 82001,
           approvedSourceRevision: setup.editorialRevision, approvedArticleId: setup.originals[0].id,

@@ -313,8 +313,12 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     requireScope(preview.kind === 'resolved' && preview.decision.policy.digest === digest);
     if (batch && preview.decision.child.termId !== setup.destination.category)
       throw new JobQualificationError('JOB_CATEGORY_MISMATCH');
-    if (batch && (!setup.inputs.cta || !parseAdvertorialCta(setup.inputs.cta.lines)))
-      throw new JobQualificationError('SETUP_CTA_INVALID');
+    if (batch) {
+      const cta = setup.inputs.cta && parsePromotionCtaLines(setup.inputs.cta.lines);
+      if (cta?.kind !== 'structured') throw new JobQualificationError('SETUP_CTA_INVALID');
+      if (cta.value.image === 'featured' && !('sourceId' in setup.featured))
+        throw new JobQualificationError('CTA_FEATURED_MEDIA_REQUIRED');
+    }
     requireScope(preview.decision.child.termId === setup.destination.category);
     const { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest } = preview;
     const route = { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest };

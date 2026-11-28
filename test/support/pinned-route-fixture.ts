@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2;
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean;
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -103,9 +103,12 @@ export async function createPinnedRouteFixture(options?: {
   const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + companySuffix };
   const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + companySuffix };
   const archiveParent = 'fixture-archive-sponsored-001' + companySuffix;
+  const approvedCtaLines = options?.discoveryMediaCount === 0 && !options.featuredCtaWithoutMedia
+    ? ctaLines.map(line => line === 'CTA beeld: featured' ? 'CTA beeld: none' : line)
+    : ctaLines;
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
-    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...ctaLines,
+    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...approvedCtaLines,
   ].join('\n'));
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
@@ -218,7 +221,7 @@ export async function createPinnedRouteFixture(options?: {
     decision: 'fixture-setup-approval', admissionMode: 'route-aware-v2', sourceSha: 'a'.repeat(40),
     operator: 'fixture-operator', databaseId, company, job, raw, ready, originals, featured,
     editorialRevision: sourceRevision, evaluatedAt: Date.parse('2026-11-25T00:00:00Z'), editor: 'fixture-editor',
-    language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: ctaLines } },
+    language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: approvedCtaLines } },
     destination: { tenant, site: spSite, drive, archiveParent, wpOrigin: site.origin, wpEndpoint: site.endpoint,
       category, databaseFingerprint: site.databaseFingerprint, uploadsFingerprint: site.uploadsFingerprint,
       team: 'fixture-team', channel: 'fixture-channel', mode: 'workflows-webhook' },
