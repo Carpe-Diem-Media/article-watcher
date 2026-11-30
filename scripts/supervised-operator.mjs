@@ -43,7 +43,7 @@ export async function runSupervisedDiscovery(operator) {
   const stage = 'discover';
   try {
     const result = await operator.discoverAndQualify();
-    const observed = result.jobs.filter(job => !('reason' in job && job.reason === 'DISCOVERY_APPROVED_JOB_NOT_FOUND'));
+    const observed = result.jobs.filter(job => !('observed' in job && job.observed === false));
     const incomplete = result.unboundCompanies.length > 0 ||
       result.jobs.some(job => job.state !== 'qualified' && job.state !== 'approved_match');
     // Missing approved targets stay visible even when the scan itself found no work.

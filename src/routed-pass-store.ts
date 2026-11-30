@@ -9,7 +9,7 @@ import { requireRouted } from './routed-staging-authority';
 const maxBytes = 2 * 1024 * 1024;
 
 export function createRoutedPassStore(directory: string) {
-  function path(scope: string, phase: 'initialPass' | 'finalPass') {
+  function path(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold') {
     requireRouted(/^[a-f0-9]{64}$/.test(scope), 'ROUTED_PASS_SCOPE_INVALID');
     requireRouted(isAbsolute(directory) && realpathSync(directory) === directory, 'ROUTED_PASS_DIRECTORY_INVALID');
     const info = lstatSync(directory);
@@ -55,7 +55,7 @@ export function createRoutedPassStore(directory: string) {
       return { value, acceptance };
     },
 
-    readStaged(scope: string, phase: 'initialPass' | 'finalPass') {
+    readStaged(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold') {
       return readFile(path(scope, phase));
     },
 
@@ -72,7 +72,7 @@ export function createRoutedPassStore(directory: string) {
       try { fsyncSync(parent); } finally { closeSync(parent); }
     },
 
-    async create(scope: string, phase: 'initialPass' | 'finalPass', value: unknown) {
+    async create(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold', value: unknown) {
       const bytes = canonicalJson(value);
       requireRouted(Buffer.byteLength(bytes) <= maxBytes, 'ROUTED_PASS_FILE_INVALID');
       const location = path(scope, phase);

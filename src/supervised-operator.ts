@@ -184,7 +184,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   const packages = (job: SupervisedHandoffJob) => new RoutePackages(db, policies, intake, authorization(job));
 
   const jobSlot = (key: string) => ownerDigest(JSON.stringify([slot, key]));
-  async function readEvidence<T>(phase: QualificationPhase, evidenceSlot: string): Promise<T | undefined> {
+  async function readEvidence<T>(phase: QualificationPhase | 'discoveryHold', evidenceSlot: string): Promise<T | undefined> {
     await currentApproval();
     const value = await passes.readStaged(evidenceSlot, phase) as { bytes?: string; digest?: string } | undefined;
     if (!value) return;
@@ -192,6 +192,13 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     return JSON.parse(value.bytes) as T;
   }
   async function load<T>(phase: QualificationPhase, key: string) {
+    if (phase === 'initialPass' && batch) {
+      const hold = await readEvidence<Extract<Qualification<T>, { state: 'held' }>>('discoveryHold', jobSlot(key));
+      if (hold) {
+        requireScope(hold.key === key && hold.state === 'held');
+        return hold;
+      }
+    }
     const outcome = await readEvidence<Qualification<T>>(phase, jobSlot(key));
     if (!outcome) return;
     requireScope(outcome.key === key && (outcome.state === 'qualified' || outcome.state === 'held'));
@@ -225,11 +232,25 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     await saveEvidence(jobSlot(key), phase, outcome);
     return outcome;
   }
-  async function saveEvidence(evidenceSlot: string, phase: QualificationPhase, outcome: unknown) {
+  async function saveEvidence(evidenceSlot: string, phase: QualificationPhase | 'discoveryHold', outcome: unknown) {
     const bytes = JSON.stringify(outcome);
     const envelope = { bytes, digest: ownerDigest(bytes) };
     requireScope(await passes.create(evidenceSlot, phase, envelope) ||
       isDeepStrictEqual(await passes.readStaged(evidenceSlot, phase), envelope));
+  }
+  async function holdDiscoveredJob(setup: ReadySetup, reason: string) {
+    const outcome = await qualify('initialPass', setup, async () => { throw new JobQualificationError(reason); });
+    if (outcome.state === 'held') return outcome;
+    // Preserve an immutable earlier PASS while blocking further use of that approval.
+    requireScope(outcome.state === 'qualified');
+    await observe('initial', setup);
+    await assertActive();
+    const key = jobKey(setup);
+    const current = await load('initialPass', key);
+    if (current?.state === 'held') return current;
+    const hold = { key, state: 'held' as const, reason };
+    await saveEvidence(jobSlot(key), 'discoveryHold', hold);
+    return hold;
   }
   async function routeFor(setup: ReadySetup): Promise<SupervisedHandoffJob | undefined> {
     const job = jobs.find(candidate => isDeepStrictEqual(candidate.setup, setup));
@@ -347,7 +368,12 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       const active = await assertActive();
       const registered = new Set(active.policy.fixedSponsorRules.map(rule => rule.company));
       const approved = new Map(jobs.map(job => [jobKey(job.setup), job]));
-      const outcomes = scan.held.map(item => ({ ...item, state: 'held' as const }));
+      const outcomes = [];
+      for (const item of scan.held) {
+        const job = item.key ? approved.get(item.key) : undefined;
+        outcomes.push(job ? { ...item, ...await holdDiscoveredJob(job.setup, item.reason) } :
+          { ...item, state: 'held' as const });
+      }
       const evaluated = [];
       for (const candidate of scan.candidates) {
         const job = approved.get(candidate.key);
@@ -358,7 +384,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
           continue;
         }
         if (!matchesDiscoveredSource(candidate, job.setup)) {
-          evaluated.push({ ...candidate, state: 'held' as const, reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+          evaluated.push({ ...candidate, ...await holdDiscoveredJob(job.setup, 'DISCOVERY_APPROVED_SOURCE_MISMATCH') });
           continue;
         }
         const { featured } = job.setup;
@@ -366,7 +392,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
         if (!featured || !article || !isSupportedArticleFile(article.name) ||
             ('sourceId' in featured ? !candidate.originals.some(file => file.id !== article.id && file.id === featured.sourceId) :
               typeof featured.waiver !== 'string' || !featured.waiver.trim())) {
-          evaluated.push({ ...candidate, state: 'held' as const, reason: 'DISCOVERY_APPROVED_MEDIA_INVALID' });
+          evaluated.push({ ...candidate, ...await holdDiscoveredJob(job.setup, 'DISCOVERY_APPROVED_MEDIA_INVALID') });
           continue;
         }
         const matched = { ...candidate, approvedSourceRevision: job.intake.sourceRevision,
@@ -384,12 +410,15 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       await observe('initial');
       await assertActive();
       const matchedKeys = new Set([...outcomes, ...evaluated].map(item => item.key));
+      const missing = [];
+      for (const { setup } of jobs) {
+        if (!matchedKeys.has(jobKey(setup))) missing.push({ company: setup.company, job: setup.job,
+          ...await holdDiscoveredJob(setup, 'DISCOVERY_APPROVED_JOB_NOT_FOUND'), observed: false as const });
+      }
       return { unboundCompanies: scan.unboundCompanies.map(company => ({
         ...company, state: 'held' as const, reason: registered.has(company.name.toLowerCase())
           ? 'DISCOVERY_COMPANY_NAMESPACE_UNBOUND' : 'DISCOVERY_UNKNOWN_COMPANY',
-      })), jobs: [...evaluated, ...outcomes, ...jobs.filter(({ setup }) => !matchedKeys.has(jobKey(setup)))
-        .map(({ setup }) => ({ company: setup.company, job: setup.job, key: jobKey(setup),
-          state: 'held' as const, reason: 'DISCOVERY_APPROVED_JOB_NOT_FOUND' }))] };
+      })), jobs: [...evaluated, ...outcomes, ...missing] };
     },
     async installPolicy() {
       await observe('policy');
@@ -519,6 +548,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
         if (effect) await observe(effect, job.setup);
         else await currentApproval();
         await assertActive();
+        if (batch) requireScope((await load('initialPass', key))?.state === 'qualified');
       },
       async verifyEffect(subject) {
         requireScope(subject.key === key && subject.attempt.id === attempt.id &&

@@ -1896,15 +1896,16 @@ it.each([
         if (!('jobs' in run)) throw new Error('Discovery results missing');
         const next = run;
         const revived = next.jobs.find(item => item.key === keyOf(last.setup));
-        expect(revived).toMatchObject({ state: 'qualified' });
-        expect(next.jobs).toContainEqual(expect.objectContaining({ key: keyOf(last.setup), state: 'qualified' }));
+        expect(revived).toMatchObject({ state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID' });
+        await expect(operator.prepare(last.setup.company, last.setup.job)).rejects.toThrow();
+        expect(next.jobs).toContainEqual(expect.objectContaining({ key: keyOf(last.setup), state: 'held' }));
         expect(next.jobs).toContainEqual(expect.objectContaining({
           key: keyOf(additional.setup), state: 'awaiting_approval', mediaSelection: 'ambiguous',
         }));
         expect(next.unboundCompanies.map(item => item.name)).toEqual(['unknown-company']);
         const replay = await discover(expanded);
         expect(replay.jobs).toHaveLength(4);
-        expect(replay.jobs.filter(item => item.state === 'approved_match')).toHaveLength(3);
+        expect(replay.jobs.filter(item => item.state === 'approved_match')).toHaveLength(2);
         expect(replay.jobs.map(item => item.key)).toEqual(next.jobs.map(item => item.key));
         expect(new Set(replay.jobs.map(item => item.key)).size).toBe(4);
         const before = replay.jobs.find(item => item.key === keyOf(first.setup));
@@ -1914,6 +1915,10 @@ it.each([
         expect(stale && 'inventoryRevision' in stale && stale.inventoryRevision)
           .not.toBe(before && 'inventoryRevision' in before && before.inventoryRevision);
         expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toHaveLength(3);
+        changedRevision = false;
+        expect((await discover(expanded)).jobs.find(item => item.key === keyOf(first.setup)))
+          .toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+        await expect(operator.prepare(first.setup.company, first.setup.job)).rejects.toThrow();
         expect(uploadSessions).toBe(0);
         expect(drafts.size).toBe(0);
         expect(channel).toEqual([]);
@@ -1975,6 +1980,12 @@ it.each([
         });
         expect(empty.status).toBe('NO_WORK');
         expect(reportSupervisedResult(empty, vi.fn())).toBe(0);
+        hideApproved = false;
+        expect((await discover(expanded)).jobs.find(item => item.key === keyOf(jobs[1].setup)))
+          .toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_JOB_NOT_FOUND' });
+        await expect(operator.handoff(jobs[1].setup.company, jobs[1].setup.job, {
+          id: 'held-replay', validFrom: clock, expiresAt: clock + 30_000,
+        })).rejects.toThrow();
         failure = 'auth';
         const blocked = await runDiscovery(expanded);
         expect(blocked).toMatchObject({ status: 'BLOCKED', reason: 'SHARED_DISCOVERY_FAILURE' });
