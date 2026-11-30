@@ -1,5 +1,5 @@
 import { lstat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { preparedArticleKey } from './article-pipeline';
 import { isDigest } from './routing/policy';
 import { currentStandingGrant, type StandingCompany } from './standing-intake';
@@ -14,6 +14,8 @@ export type StandingCompanyConfig = StandingCompany & {
   handoff?: { reference: string; validFrom: number; validUntil: number };
 };
 
+export const standingEvidenceDirectories = ['passDirectory', 'producerDirectory', 'dispatchDirectory'] as const;
+
 export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'jobs'> {
   mode: typeof standingMode;
   validFrom: number;
@@ -22,6 +24,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   rootId: string;
   team: string;
   channel: string;
+  evidence: Record<typeof standingEvidenceDirectories[number], string>;
   companies: [StandingCompanyConfig, StandingCompanyConfig];
 }
 
@@ -62,6 +65,7 @@ export async function readStandingApproval(pin: StandingApprovalPin): Promise<St
         ![policy.sourceDigest, policy.digest, teams.webhookSha256, policy.site.databaseFingerprint,
           policy.site.uploadsFingerprint].every(isDigest) ||
         !windowWithin(record.validFrom, record.validUntil, record) || now < record.validFrom || now >= record.validUntil ||
+        !standingEvidenceDirectories.every(key => present(record.evidence?.[key]) && isAbsolute(record.evidence[key])) ||
         await standingWithdrawn(pin, 'WITHDRAWN') || !Array.isArray(companies) || companies.length !== 2 ||
         new Set(companies.map(company => company.company)).size !== 2) throw Error();
     const ids = [rootId];

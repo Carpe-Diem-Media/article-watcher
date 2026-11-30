@@ -8,7 +8,7 @@ import { ImageValidationError, isSupportedArticleFile } from './pipeline-utils';
 import { hasProducerOwner } from './trusted-ready-provider';
 import { RawSourceValidationError } from './trusted-ready-graph';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
-import { bindDiscoveryCompanies, discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource, type DiscoveredJob } from './routed-job-discovery';
+import { bindDiscoveryCompanies, discoverRoutedJobs, matchesDiscoveredSource, StandingGrantDenied, type RoutedDiscoverySource, type DiscoveredJob } from './routed-job-discovery';
 import { createRoutedPassStore } from './routed-pass-store';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
 import { policyIdentity, sha256 } from './routing/canonical';
@@ -67,9 +67,6 @@ type HistoricalQualification = { key: string; state: 'historical'; qualifiedAt: 
 type PendingQualification = { key: string; state: 'pending'; reason: string };
 
 class JobQualificationError extends Error {}
-class StandingGrantDenied extends JobQualificationError {
-  constructor() { super('STANDING_GRANT_DENIED'); }
-}
 class HandoffGrantDenied extends Error {
   constructor() { super('HANDOFF_GRANT_DENIED'); }
 }
@@ -90,7 +87,7 @@ const jobPreflightHolds = new Set(['GRAPH_FOLDER_MISSING_OR_COLLISION', 'GRAPH_F
 
 function jobContentHold(error: unknown) {
   return contentError(error) ?? (error instanceof RawSourceValidationError ? 'RAW_SOURCE_INVALID' :
-    error instanceof JobQualificationError || error instanceof StagingPreflightError &&
+    error instanceof StandingGrantDenied || error instanceof JobQualificationError || error instanceof StagingPreflightError &&
       error.status === undefined && jobPreflightHolds.has(error.code) ? error.message : undefined);
 }
 
@@ -114,13 +111,20 @@ export interface OfflineStandingOperatorBinding extends Omit<SupervisedOperatorB
   };
   target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>;
   rootId: string;
-  readCandidate(candidate: DiscoveredJob, namespace: StandingNamespace): Promise<{
+  readCandidate(candidate: DiscoveredJob, namespace: StandingNamespace, assertCurrent: () => Promise<void>): Promise<{
     observed: SourceObservation;
     setup: Omit<ReadySetup, 'company' | 'job' | 'raw' | 'ready' | 'originals' | 'editorialRevision'>;
     namespace: AdmittedJob['namespace'];
     campaign?: IntakeBinding['campaign'];
   }>;
   handoffGrant(setup: ReadySetup, attempt?: Attempt): Promise<Attempt | null>;
+}
+
+function guardDiscovery(source: RoutedDiscoverySource, assertCurrent: () => Promise<void>): RoutedDiscoverySource {
+  return { ...source, async request(input, init) {
+    await assertCurrent();
+    return source.request(input, init);
+  } };
 }
 
 export async function runOfflineStandingOperator(binding: OfflineStandingOperatorBinding) {
@@ -204,7 +208,16 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     if (await intakeCurrent(company.company) && await currentStandingGrant(currentConfig(company.company, scope), scope, now(), 'admission', issuer)) permitted.push(company);
   }
   await currentApproval();
-  const scan = await discoverRoutedJobs(binding.target, binding.rootId, permitted, binding.discoveryGraph);
+  async function assertIntake(company: string) {
+    const config = configured.find(item => item.company === company)!;
+    const scope = namespaceFor(config);
+    if (!await intakeCurrent(company) ||
+        !await currentStandingGrant(currentConfig(company, scope), scope, now(), 'admission', issuer))
+      throw new StandingGrantDenied();
+  }
+  const scan = await discoverRoutedJobs(binding.target, binding.rootId, permitted,
+    guardDiscovery(binding.discoveryGraph, currentApproval), staging ? assertIntake : undefined);
+  await currentApproval();
   if (staging) {
     if (scan.candidates.length > 3 || companies.some(company =>
       scan.candidates.filter(candidate => candidate.company === company.company).length > 2))
@@ -239,8 +252,15 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     }
     let read;
     try {
-      read = await binding.readCandidate(candidate, scope);
+      const assertCurrent = staging ? () => assertIntake(candidate.company) : currentApproval;
+      await assertCurrent();
+      read = await binding.readCandidate(candidate, scope, assertCurrent);
+      await assertCurrent();
     } catch (error) {
+      if (error instanceof StandingGrantDenied) {
+        outcomes.push({ key: candidate.key, state: 'pending', reason: error.message });
+        continue;
+      }
       const reason = jobContentHold(error);
       if (!reason) throw error;
       outcomes.push(await operator.holdDiscoveredKey(candidate.key, reason));
@@ -385,15 +405,22 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     (request.grant.action === 'activate' ? request.expected === null : request.expected === undefined);
 
   async function observe(phase: ObservationPhase, setup?: ReadySetup) {
-    await currentApproval();
-    await binding.verifyStaging(phase, structuredClone(setup ? [setup] : jobs.map(job => job.setup)));
-    await currentApproval();
-    if (standing && setup && phase !== 'initial' && phase !== 'ready' &&
-        !await standing.authorized(setup, phase.startsWith('preparation') ? 'preparation' : 'qualification'))
-      throw new StandingGrantDenied();
+    const stage = phase.startsWith('preparation') ? 'preparation' : 'qualification';
+    const assertCurrent = async () => {
+      await currentApproval();
+      if (standing && setup && !await standing.authorized(setup, stage)) throw new StandingGrantDenied();
+    };
+    await assertCurrent();
+    // Standing batches verify the shared connection here and check each scope at its job boundary.
+    const scopes = setup ? [setup] : standing ? [] : jobs.map(job => job.setup);
+    await binding.verifyStaging(phase, structuredClone(scopes));
+    await assertCurrent();
   }
   const policies = new RoutingPolicies(store, site, {
-    readTaxonomy: binding.readTaxonomy,
+    readTaxonomy: { async read(request) {
+      await currentApproval();
+      return binding.readTaxonomy.read(request);
+    } },
     propagateDependencyErrors: batch,
     async authorizeTaxonomyRead(read) {
       await currentApproval();
@@ -432,7 +459,10 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       await currentApproval();
       const job = jobs.find(job => isDeepStrictEqual(job.intake, value));
       requireScope(job);
+      if (standing && !await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
       const source = await binding.readSource(value);
+      await currentApproval();
+      if (standing && !await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
       return standing ? { ...source, submission: { ...source.submission, featured: job.setup.featured } } : source;
     },
   };
@@ -488,7 +518,16 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
   async function qualify<T>(phase: QualificationPhase, setup: ReadySetup, work: () => Promise<T>, historicalOnReplay = phase === 'finalPass') {
     const observationPhase = phase === 'initialPass' ? 'initial' : 'ready';
     const key = jobKey(setup);
-    await observe(observationPhase, setup);
+    async function observeQualification() {
+      try {
+        await observe(observationPhase, setup);
+        return true;
+      } catch (error) {
+        if (error instanceof StandingGrantDenied) return false;
+        throw error;
+      }
+    }
+    if (!await observeQualification()) return { key, state: 'pending' as const, reason: 'STANDING_GRANT_DENIED' };
     await assertActive();
     if (standing && !await standing.authorized(setup, 'qualification'))
       return { key, state: 'pending' as const, reason: 'STANDING_GRANT_DENIED' };
@@ -513,7 +552,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
         outcome = { key, state: 'held', reason };
       }
     }
-    await observe(observationPhase, setup);
+    if (!await observeQualification()) return { key, state: 'pending' as const, reason: 'STANDING_GRANT_DENIED' };
     await assertActive();
     if (outcome.state === 'pending') return outcome;
     if (standing && !await standing.authorized(setup, 'qualification'))
@@ -655,13 +694,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       requireScope(source);
       await observe('initial');
       await assertActive();
-      const guardedSource: RoutedDiscoverySource = {
-        ...source,
-        async request(input, init) {
-          await currentApproval();
-          return source.request(input, init);
-        },
-      };
+      const guardedSource = guardDiscovery(source, currentApproval);
       const scan = await discoverRoutedJobs(jobs[0].setup.destination, jobs[0].namespace.rootId, companies, guardedSource);
       await observe('initial');
       const active = await assertActive();

@@ -1,7 +1,7 @@
 import { registerHooks } from 'node:module';
 import { policyIdentity } from '../src/routing/canonical.ts';
 import { parsePolicy } from '../src/routing/policy.ts';
-import { readStandingApproval, standingMode } from '../src/standing-approval.ts';
+import { readStandingApproval, standingEvidenceDirectories, standingMode } from '../src/standing-approval.ts';
 import { execFileSync } from 'node:child_process';
 import { lstat, mkdir, readFile, realpath, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -143,6 +143,12 @@ export async function runStandingStage(args) {
     await assertCurrent();
     connection = await openStandingBinding({ record, assertCurrent });
     if (connection.databaseId !== databaseId) throw Error();
+    for (const key of standingEvidenceDirectories) {
+      const approved = record.evidence[key];
+      if (connection[key] !== approved || await realpath(approved) !== approved) throw Error();
+      const info = await lstat(approved);
+      if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) throw Error();
+    }
     const jobs = await runStandingStagingOperator(pin, { ...connection,
       readPolicySource: async (commit, policyPath) => git('show', commit + ':' + policyPath),
     }, async keys => {

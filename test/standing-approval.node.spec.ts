@@ -1,43 +1,20 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { canonicalJson, sha256 } from '../src/routing/canonical';
+import { canonicalJson, policyIdentity, sha256 } from '../src/routing/canonical';
 import { readStandingApproval, standingMode, type StandingApproval } from '../src/standing-approval';
+import { parsePolicy } from '../src/routing/policy';
 import { ownerDigest } from '../src/supervised-approval';
 
 it('authenticates the protected staging record and rejects identity, digest, expiry and withdrawal changes', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'standing-approval-'));
   try {
     const path = join(directory, 'approval.json');
-    const sourceSha = 'a'.repeat(40);
-    const digest = 'a'.repeat(64);
-    const target = { tenant: 'tenant', site: 'site', drive: 'drive' };
-    const validFrom = Date.now() - 10_000;
-    const validUntil = Date.now() + 60_000;
-    const actor = 'fixture-owner';
-    const rootId = 'root';
-    const origin = 'https://wordpress.example';
-    const companies = await Promise.all(['first', 'second'].map(async company => {
-      const namespace = { ...target, rootId, companyId: company + '-company', rawParentId: company + '-raw',
-        readyParentId: company + '-ready', archiveParentId: company + '-archive' };
-      const payload = { issuer: actor, company, reference: company + '-intake', revision: 'r1',
-        namespace, validFrom, validUntil, stages: ['admission', 'qualification', 'preparation'] as const,
-        destinations: { wordpress: origin, team: 'team', channel: 'channel' } };
-      return { ...namespace, company, enabled: true, downloadOrigins: ['https://fixture.sharepoint.com'],
-        standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
-        handoff: { reference: company + '-handoff', validFrom, validUntil } };
-    }));
-    const record: StandingApproval = {
-      mode: standingMode, sourceSha, bindingDigest: digest, databaseId: 'isolated-db', operator: 'operator',
-      owner: { kind: 'direct', actor, reference: 'fixture-decision', approvedAt: new Date(validFrom).toISOString() },
-      target, rootId, team: 'team', channel: 'channel', validFrom, validUntil,
-      policy: { commit: sourceSha, path: 'routing.yaml', sourceDigest: digest, digest, revision: 'r1',
-        site: { siteKey: 'staging', environment: 'staging', origin, endpoint: origin + '/wp-json/',
-          databaseFingerprint: digest, uploadsFingerprint: digest } },
-      teams: { credentialReference: 'workflow', webhookSha256: digest },
-      companies: [companies[0], companies[1]],
-    };
+    const record = await fixtureRecord(directory);
+    const { sourceSha, bindingDigest: digest } = record;
     const write = async (value: StandingApproval) => {
       const bytes = JSON.stringify(value);
       await writeFile(path, bytes, { mode: 0o600 });
@@ -59,3 +36,116 @@ it('authenticates the protected staging record and rejects identity, digest, exp
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+async function fixtureRecord(directory: string) {
+  const sourceSha = 'a'.repeat(40);
+  const digest = 'a'.repeat(64);
+  const target = { tenant: 'tenant', site: 'site', drive: 'drive' };
+  const validFrom = Date.now() - 10_000;
+  const validUntil = Date.now() + 240_000;
+  const actor = 'fixture-owner';
+  const rootId = 'root';
+  const origin = 'https://wordpress.example';
+  const companies = await Promise.all(['first', 'second'].map(async company => {
+    const namespace = { ...target, rootId, companyId: company + '-company', rawParentId: company + '-raw',
+      readyParentId: company + '-ready', archiveParentId: company + '-archive' };
+    const payload = { issuer: actor, company, reference: company + '-intake', revision: 'r1',
+      namespace, validFrom, validUntil, stages: ['admission', 'qualification', 'preparation'] as const,
+      destinations: { wordpress: origin, team: 'team', channel: 'channel' } };
+    return { ...namespace, company, enabled: true, downloadOrigins: ['https://fixture.sharepoint.com'],
+      standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
+      handoff: { reference: company + '-handoff', validFrom, validUntil } };
+  }));
+  const record: StandingApproval = {
+    mode: standingMode, sourceSha, bindingDigest: digest, databaseId: 'isolated-db', operator: 'operator',
+    owner: { kind: 'direct', actor, reference: 'fixture-decision', approvedAt: new Date(validFrom).toISOString() },
+    evidence: { passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory },
+    target, rootId, team: 'team', channel: 'channel', validFrom, validUntil,
+    policy: { commit: sourceSha, path: 'routing.yaml', sourceDigest: digest, digest, revision: 'r1',
+      site: { siteKey: 'staging', environment: 'staging', origin, endpoint: origin + '/wp-json/',
+        databaseFingerprint: digest, uploadsFingerprint: digest } },
+    teams: { credentialReference: 'workflow', webhookSha256: digest },
+    companies: [companies[0], companies[1]],
+  };
+  return record;
+}
+
+it('runs the protected CLI with its real lock, evidence pins and durable reservation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'standing-launcher-'));
+  const run = promisify(execFile);
+  try {
+    const repo = join(directory, 'repo');
+    await mkdir(repo);
+    await cp('src', join(repo, 'src'), { recursive: true });
+    await cp('scripts', join(repo, 'scripts'), { recursive: true });
+    await cp('migrations', join(repo, 'migrations'), { recursive: true });
+    await mkdir(join(repo, 'test/fixtures/e2e'), { recursive: true });
+    await cp('test/fixtures/e2e/local-schema.sql', join(repo, 'test/fixtures/e2e/local-schema.sql'));
+    await symlink(join(process.cwd(), 'node_modules'), join(repo, 'node_modules'));
+    const yaml = (await readFile('test/fixtures/vaw-37/policy.yaml', 'utf8')).replace('environment: isolated-test', 'environment: staging');
+    await writeFile(join(repo, 'routing.yaml'), yaml);
+    const git = (...args: string[]) => run('git', args, { cwd: repo });
+    await git('init', '-q');
+    await git('add', 'src', 'scripts', 'migrations', 'routing.yaml');
+    await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Standing launcher fixture');
+    const sourceSha = (await git('rev-parse', 'HEAD')).stdout.trim();
+    const modulePath = join(directory, 'binding.mjs');
+    await cp('test/support/standing-launcher-binding.mjs', modulePath);
+    await chmod(modulePath, 0o600);
+    const record = await fixtureRecord(directory);
+    const origin = 'https://sponsor-routing.fixture.test';
+    const site = { siteKey: 'sponsor-routing-fixture', environment: 'staging', origin,
+      endpoint: origin + '/wp-json/mcp/novamira', databaseFingerprint: 'a'.repeat(64), uploadsFingerprint: 'b'.repeat(64) };
+    const policy = parsePolicy(yaml, site);
+    record.policy = { commit: sourceSha, path: 'routing.yaml', sourceDigest: ownerDigest(yaml),
+      digest: (await policyIdentity(policy)).digest, revision: policy.revision, site };
+    record.sourceSha = sourceSha;
+    record.bindingDigest = ownerDigest(await readFile(modulePath));
+    for (const company of record.companies) {
+      company.standingGrant.payload.destinations.wordpress = origin;
+      company.standingGrant.digest = await sha256(canonicalJson(company.standingGrant.payload));
+    }
+    for (const key of Object.keys(record.evidence) as (keyof typeof record.evidence)[]) {
+      record.evidence[key] = join(directory, key);
+      await mkdir(record.evidence[key], { mode: 0o700 });
+    }
+    const db = join(directory, 'db');
+    const alternate = join(directory, 'alternate');
+    for (const path of [db, alternate]) await mkdir(path, { mode: 0o700 });
+    const recordPath = join(directory, 'record.json');
+    const trace = join(directory, 'trace');
+    const invoke = async (value = record, count = [1, 1], override?: Record<string, string>) => {
+      const bytes = JSON.stringify(value);
+      await writeFile(recordPath, bytes, { mode: 0o600 });
+      await writeFile(join(directory, 'scenario.json'), JSON.stringify({ count, override }));
+      const args = ['scripts/external-e2e.mjs', '--standing-staging-v1', modulePath, recordPath, ownerDigest(bytes), record.databaseId];
+      return run(process.execPath, args, { cwd: repo }).then(
+        ({ stdout }) => ({ code: 0, ...JSON.parse(stdout) }),
+        error => ({ code: error.code, ...JSON.parse(error.stdout) }),
+      );
+    };
+    expect(await invoke({ ...record, sourceSha: 'f'.repeat(40) })).toMatchObject({ code: 1, status: 'BLOCKED' });
+    expect(await invoke({ ...record, bindingDigest: 'f'.repeat(64) })).toMatchObject({ code: 1, status: 'BLOCKED' });
+    await expect(readFile(trace)).rejects.toMatchObject({ code: 'ENOENT' });
+    for (const key of ['databaseId', ...Object.keys(record.evidence)]) {
+      expect(await invoke(record, [1, 1], { [key]: alternate })).toMatchObject({ code: 1, status: 'BLOCKED' });
+    }
+    expect(await readFile(trace, 'utf8')).not.toContain('orchestrate');
+    await mkdir(join(directory, 'standing.lock'), { mode: 0o700 });
+    expect(await invoke()).toMatchObject({ code: 1, status: 'BLOCKED' });
+    await rm(join(directory, 'standing.lock'), { recursive: true });
+    expect(await invoke(record, [3, 1])).toMatchObject({ code: 1, reason: 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' });
+    expect((await readdir(directory)).filter(name => name.endsWith('-jobs.json'))).toHaveLength(0);
+    expect(await invoke()).toMatchObject({ code: 0, status: 'PARTIAL', jobs: [{ state: 'held' }, { state: 'held' }] });
+    const reservation = (await readdir(directory)).find(name => name.endsWith('-jobs.json'))!;
+    const before = await readFile(join(directory, reservation), 'utf8');
+    expect(JSON.parse(before)).toHaveLength(2);
+    expect(await invoke()).toMatchObject({ code: 0, status: 'PARTIAL' });
+    expect(await invoke(record, [2, 1])).toMatchObject({ code: 1, status: 'BLOCKED' });
+    expect(await invoke(record, [0, 0])).toMatchObject({ code: 0, status: 'PASS', jobs: [] });
+    expect(await readFile(join(directory, reservation), 'utf8')).toBe(before);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 120_000);
