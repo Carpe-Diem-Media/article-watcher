@@ -31,6 +31,7 @@ export function createSupervisedPreparation(options: {
   transport: TrustedReadyGraphTransport;
   assertCurrent(): Promise<void>;
   verifyMutationStaging(): Promise<void>;
+  expectedRawETag?: string;
   approvalReference: string;
   approvalDigest: string;
   ownerActor: string;
@@ -69,7 +70,7 @@ export function createSupervisedPreparation(options: {
     if (!isDeepStrictEqual(bound, setup)) throw new Error('SUPERVISED_PREPARATION_BINDING_INVALID');
     if (phase === 'mutation') await options.verifyMutationStaging();
     await options.assertCurrent();
-  }, () => verifyRoutedGraph(setup, namespace, null, options.graph, 'hierarchy'));
+  }, () => verifyRoutedGraph(setup, namespace, null, options.graph, 'hierarchy', undefined, options.expectedRawETag));
   const exclusive = createFileProducerSession({
     directory: options.producerDirectory,
     setup,

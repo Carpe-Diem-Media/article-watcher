@@ -257,7 +257,7 @@ export type RoutedReadyInventory = {
 /** Read and validate one signed routed package using injected GET transports only. */
 export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGraphNamespace,
   inventory: RoutedReadyInventory | null, transport: { tenant: string; request: typeof fetch; download: typeof fetch }, mode: 'full' | 'metadata' | 'hierarchy' = 'full',
-  preparedDigests?: ReadonlyMap<string, string>) {
+  preparedDigests?: ReadonlyMap<string, string>, expectedRawETag?: string) {
   const { destination, raw, ready, originals, company, job } = structuredClone(setup);
   const d = destination;
   const origins = [...namespace.downloadOrigins];
@@ -321,6 +321,7 @@ export async function verifyRoutedGraph(setup: ReadySetup, namespace: RoutedGrap
   }
 
   const [rawFolder, readyFolder] = await checkHierarchy();
+  check(expectedRawETag === undefined || rawFolder.eTag === expectedRawETag, 'GRAPH_FOLDER_REVISION_CHANGED');
   if (mode === 'hierarchy') return { originals: new Map<string, Uint8Array>(), prepared: new Map<string, Uint8Array>() };
   check(!inventory || (rawFolder.eTag === inventory.rawFolder.etag && readyFolder.eTag === inventory.folder.etag),
     'GRAPH_READY_FOLDER_STALE');
