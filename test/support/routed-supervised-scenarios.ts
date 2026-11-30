@@ -395,13 +395,14 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               const writes = providers.get(uncertainKey)?.writes();
               const readDrift = () => readStagingReadyRow(allocation.db, deniedKey);
               changedInventory = true;
-              expect(await invoke()).toContainEqual(expect.objectContaining({
-                key: deniedKey, state: 'held', reason: 'STANDING_ADMISSION_CHANGED',
-              }));
+              await expect(invoke()).rejects.toMatchObject({ code: 'EEXIST' });
               expect(await readDrift()).toMatchObject({ state: 'ready' });
               changedInventory = false;
               await allocation.close();
               allocation = await openLocalDatabase(dbDirectory, true);
+              await expect(invoke()).rejects.toMatchObject({ code: 'EEXIST' });
+              // Withdraw dispatch authority for the locked company so the scan can report the peer's durable hold.
+              await writeFile(join(directory, 'HANDOFF-' + hash(last.setup.company)), '');
               expect(await invoke()).toContainEqual(expect.objectContaining({
                 key: deniedKey, state: 'held', reason: 'STANDING_ADMISSION_CHANGED',
               }));
