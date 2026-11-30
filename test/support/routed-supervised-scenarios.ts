@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -6,8 +8,8 @@ import { preparedArticleKey } from '../../src/article-pipeline';
 import { fixtureWebhook, harness } from './dispatch-transport-fixture';
 import type { Manifest } from '../../src/local-article-journey';
 import { type Entry } from '../../src/ready-dispatch';
-import { canonicalJson, policyIdentity } from '../../src/routing/canonical';
-import { createSupervisedOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
+import { canonicalJson, policyIdentity, sha256 } from '../../src/routing/canonical';
+import { createSupervisedOperator, runOfflineStandingOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
 import { readSupervisedApproval, supervisedMode, supervisedBatchMode, type SupervisedApproval } from '../../src/supervised-approval';
 import { RoutingPolicies } from '../../src/routing/lifecycle';
 import { PolicyStore } from '../../src/routing/store';
@@ -15,26 +17,33 @@ import { parsePolicy } from '../../src/routing/policy';
 import { parseAdvertorial } from '../../src/article-content';
 import type { ReadySetup } from '../../src/trusted-ready';
 import { createRoutedTrustedReadyGraphStorage } from '../../src/trusted-ready-graph';
-import { openFreshRoutedDatabase } from '../../src/external-e2e-database';
+import { openFreshRoutedDatabase, openLocalDatabase } from '../../src/external-e2e-database';
 import { readStagingReadyRow } from '../../src/staging-preflight';
 import { routedStagingReceiptDigest as digest } from '../../src/routed-staging-authority';
 import { createPinnedRouteFixture } from './pinned-route-fixture';
+import { site as fixtureSite } from './routing-fixture';
 import { createRoutedStagingFixture, type Fixture } from './routed-staging-fixture';
 
 export function registerSupervisedScenarios(scenarios: readonly (readonly [string, number])[]) {
-  const { state, hash, time, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
-  vi.setConfig({ hookTimeout: 30_000, testTimeout: 30_000 });
+  const { state, hash, time: fixtureTime, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
+  vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 100_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
     const previous = state.fixtures;
-    await withPassStore(async directory => {
-      const dbDirectory = await mkdtemp(join(directory, 'd1-'));
-      const allocation = await openFreshRoutedDatabase(dbDirectory);
+    const restartDirectory = scenario === 'standing singleton' ? process.env.VAW55_REPLAY_FIXTURE : undefined;
+    const withDirectory = restartDirectory ? async (run: (path: string) => Promise<void>) => run(restartDirectory) : withPassStore;
+    await withDirectory(async directory => {
+      type ReplayState = { time: number; dbDirectory: string; ready: [string, string][]; channel: typeof channel };
+      const restart: ReplayState | undefined = restartDirectory
+        ? JSON.parse(await readFile(join(directory, 'standing-replay.json'), 'utf8')) : undefined;
+      const time = restart?.time ?? fixtureTime;
+      const dbDirectory = restart?.dbDirectory ?? await mkdtemp(join(directory, 'd1-'));
+      let allocation = restart ? await openLocalDatabase(dbDirectory, true) : await openFreshRoutedDatabase(dbDirectory);
       try {
         state.fixtures = [];
         for (let index = 0; index < count; index++) {
           state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
             repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
-            localJob: scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
+            localJob: scenario.startsWith('standing') || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
             discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
               scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
             featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
@@ -42,7 +51,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         }
         const first = state.fixtures[0];
         const last = state.fixtures.at(-1)!;
-        const jobs = await Promise.all(state.fixtures.map(async ({ setup, intake }) => {
+        const standing = scenario.startsWith('standing');
+        const jobs = standing ? [] : await Promise.all(state.fixtures.map(async ({ setup, intake }) => {
           const result = await intake.lookup(setup.company, setup.job);
           if (result.kind !== 'approved') throw new Error('Fixture intake missing');
           return { setup, namespace: graphNamespace(setup), intake: result.binding };
@@ -50,7 +60,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         if (scenario === 'invalid content') jobs[2].setup.inputs.cta!.lines = ['Invalid CTA'];
         const yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
           /  - key: batch-rule-1\n    company: batch-company-1\n    categoryKey: batch-feature-1\n/, '') : first.yamlSource;
-        const site = jobs[0].intake.destination;
+        const site = standing ? fixtureSite : jobs[0].intake.destination;
         const policy = parsePolicy(yaml, site);
         const mode = scenario === 'legacy pair' ? supervisedMode : supervisedBatchMode;
         const record: SupervisedApproval = {
@@ -69,8 +79,13 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           state.fixtures.find(fixture => keyOf(fixture.setup) === keyOf(identity))!;
         const channel: NonNullable<Parameters<typeof harness>[2]>['channel'] = [];
         const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
+        if (restart) {
+          channel.push(...restart.channel);
+          for (const [name, bytes] of restart.ready) first.readyBytes.set(name, Buffer.from(bytes, 'base64'));
+          await first.provider.move(await first.provider.folder(first.setup.ready.id), first.setup.destination.archiveParent);
+        }
         const providers = new Map<string, ReturnType<typeof harness>>();
-        const created = new Map(jobs.map(({ setup }) => [keyOf(setup), [] as string[]]));
+        const created = new Map(state.fixtures.map(({ setup }) => [keyOf(setup), [] as string[]]));
         const concurrent = scenario === 'same local job' || scenario === 'repeated company';
         let sourceFailure: Error | undefined;
         let d1Failure: Error | undefined;
@@ -182,6 +197,172 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           },
           now: () => clock,
         };
+        if (standing) {
+          const packageFixtures = [...state.fixtures];
+          const { jobs: _jobs, mode: _mode, ...authority } = record;
+          const rootId = graphNamespace(first.setup).rootId;
+          const { tenant, site: spSite, drive, wpOrigin, team, channel: channelId } = first.setup.destination;
+          const companies = await Promise.all(state.fixtures.map(async ({ setup }) => {
+            const namespace = { tenant, site: spSite, drive, rootId, companyId: graphNamespace(setup).companyId,
+              rawParentId: setup.raw.parent, readyParentId: setup.ready.parent, archiveParentId: setup.destination.archiveParent };
+            const payload = { issuer: 'article-watcher-offline-fixture', reference: 'fixture-standing-' + setup.company,
+              company: setup.company, revision: '1', namespace, validFrom: time - 1, validUntil: time + 100_000,
+              destinations: { wordpress: wpOrigin, team, channel: channelId },
+              stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true } };
+            return { ...namespace, company: setup.company, enabled: true,
+              standingGrant: { payload, digest: await sha256(canonicalJson(payload)), withdrawn: false } };
+          }));
+          let malformed: Fixture | undefined;
+          let brokenInventory = true;
+          let changedInventory = false;
+          let withdrawalDuringRead = false;
+          let handoffDenied = false;
+          let candidateReads = 0;
+          if (count === 2) {
+            malformed = await createPinnedRouteFixture({ slot: 'first', batchIndex: 2, batchSize: count,
+              repeatCompany: true, db: allocation.db });
+            state.fixtures.push(malformed);
+          }
+          const malformedKey = malformed && keyOf(malformed.setup);
+          const deniedCompanies = ['missing-grant', 'expired-grant', 'withdrawn-grant', 'disabled-company'];
+          const denied = await Promise.all(deniedCompanies.map(async company => {
+            const namespace = { ...companies[0].standingGrant.payload.namespace,
+              companyId: company + '-id', rawParentId: company + '-raw' };
+            const payload = { ...companies[0].standingGrant.payload, company, namespace,
+              validUntil: company === 'expired-grant' ? time : time + 100_000 };
+            return { ...namespace, company, enabled: company !== 'disabled-company',
+              ...(company === 'missing-grant' ? {} : { standingGrant: {
+                payload, digest: await sha256(canonicalJson(payload)), withdrawn: company === 'withdrawn-grant',
+              } }) };
+          }));
+          const run = () => runOfflineStandingOperator({
+            ...host, db: allocation.db, authority, target: { tenant, site: spSite, drive }, rootId,
+            discoveryGraph: { tenant, companies: [...companies, ...denied], async request(url, init) {
+              const path = new URL(String(url)).pathname.split('/');
+              if (denied.some(company => path.includes(company.rawParentId) || path.includes(company.companyId)))
+                throw new Error('Denied namespace was read');
+              const fixture = state.fixtures.find(({ setup }) =>
+                [setup.raw.id, setup.raw.parent, graphNamespace(setup).companyId].some(id => path.includes(id)));
+              const response = await graphTransport(fixture ?? first).request(url, init);
+              if (path.at(-1) !== 'children') return response;
+              const responseItems = await response.json() as { value: Array<Record<string, unknown>> };
+              if (path.includes(rootId)) {
+                for (const company of [...deniedCompanies, 'unknown-company']) {
+                  responseItems.value.push({ id: company + '-id', name: company, eTag: 'etag', folder: {},
+                    parentReference: { id: rootId, driveId: drive } });
+                }
+              }
+              if (malformed && brokenInventory && path.includes(malformed.setup.raw.id))
+                responseItems.value[0].name = 'unsupported.bin';
+              if (changedInventory && path.includes(first.setup.raw.id)) {
+                const article = responseItems.value.find(item => item.id === first.setup.originals[0].id)!;
+                article.eTag = 'changed';
+              }
+              return Response.json(responseItems);
+            } },
+            async readCandidate(candidate) {
+              candidateReads++;
+              if (withdrawalDuringRead) companies[0].standingGrant.withdrawn = true;
+              const fixture = find(candidate);
+              const { company, job, raw, ready, originals, editorialRevision, ...setup } = fixture.setup;
+              const observed = await fixture.intake.readSource();
+              const { featured: _priorSelection, ...submission } = observed.submission;
+              if (changedInventory) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
+              return { setup, namespace: graphNamespace(fixture.setup), observed: { ...observed, submission } };
+            },
+            async handoffGrant(setup) {
+              if (handoffDenied) return null;
+              if (!providers.has(keyOf(setup))) {
+                const fixture = find(setup);
+                const row = (await readStagingReadyRow(db, keyOf(setup)))!;
+                const manifest = JSON.parse(row.manifest) as Manifest;
+                const canonical = new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)!);
+                const promotion = parseAdvertorial(canonical).promotion;
+                if (promotion.kind !== 'structured' || !manifest.featured.name) throw new Error('Invalid fixture package');
+                const { heading, body, url, buttonLabel, image, closingText } = promotion.value;
+                const entry: Entry = { setup, manifestDigest: row.manifest_digest, rowDigest: hash(JSON.stringify(row)),
+                  ctaDigest: hash(JSON.stringify([heading, body, url, buttonLabel, image, closingText])),
+                  teamsCredentialReference: record.teams.credentialReference };
+                const index = state.fixtures.indexOf(fixture);
+                const existing = restart ? { existingDraft: true, existingMedia: true, existingPromo: true } : { drafts };
+                providers.set(keyOf(setup), harness(entry, { canonical,
+                  image: { ...manifest.featured, name: manifest.featured.name, bytes: fixture.readyBytes.get(manifest.featured.name)! },
+                  webhookSha256: record.teams.webhookSha256 }, { routeSite: site, channel, ...existing,
+                  identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'standing-fixture-' + index } }));
+              }
+              return { id: 'standing-attempt-' + setup.company, validFrom: clock - 10, expiresAt: clock + 30_000 };
+            },
+          });
+          if (restart) {
+            expect(await run()).toContainEqual(expect.objectContaining({ key: keyOf(first.setup), state: 'awaiting_editor' }));
+            expect(providers.get(keyOf(first.setup))?.writes()).toBe(0);
+            expect(created.get(keyOf(first.setup))).toEqual([]);
+            // The fixture restores the archive location once. Replay must not move it again.
+            expect(first.effects().archive).toBe(1);
+            expect(channel).toEqual(restart.channel);
+            return;
+          }
+          if (count === 1) {
+            withdrawalDuringRead = true;
+            expect(await run()).toContainEqual(expect.objectContaining({ key: keyOf(first.setup), reason: 'STANDING_GRANT_DENIED' }));
+            expect(first.readyBytes.size).toBe(0);
+            expect(await readStagingReadyRow(db, keyOf(first.setup))).toBeNull();
+            withdrawalDuringRead = false;
+            companies[0].standingGrant.withdrawn = false;
+            handoffDenied = true;
+            expect(await run()).toContainEqual(expect.objectContaining({ key: keyOf(first.setup), reason: 'HANDOFF_GRANT_DENIED' }));
+            expect(await readStagingReadyRow(db, keyOf(first.setup))).toMatchObject({ state: 'ready' });
+            expect(providers.size).toBe(0);
+            handoffDenied = false;
+          }
+          const result = await run();
+          for (const company of deniedCompanies) expect(result).toContainEqual(expect.objectContaining({
+            company, state: 'held', reason: 'STANDING_GRANT_DENIED',
+          }));
+          expect(result).toContainEqual(expect.objectContaining({
+            company: 'unknown-company', state: 'held', reason: 'DISCOVERY_UNKNOWN_COMPANY',
+          }));
+          if (malformedKey) expect(result).toContainEqual(expect.objectContaining({
+            key: malformedKey, state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID',
+          }));
+          for (const { setup } of packageFixtures) {
+            expect(result).toContainEqual(expect.objectContaining({ key: keyOf(setup), state: 'awaiting_editor' }));
+            expect(await readStagingReadyRow(db, keyOf(setup))).toMatchObject({ state: 'awaiting_editor',
+              evidence: expect.stringContaining(`"categoryIds":[${setup.destination.category}]`) });
+          }
+          const writes = [...providers.values()].map(provider => provider.writes());
+          const previousReads = candidateReads;
+          brokenInventory = false;
+          await allocation.close();
+          try {
+            if (count === 1) {
+              const snapshot = { time, dbDirectory, channel,
+                ready: [...first.readyBytes].map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]) };
+              await writeFile(join(directory, 'standing-replay.json'), JSON.stringify(snapshot), { mode: 0o600 });
+              await promisify(execFile)(process.execPath, ['node_modules/vitest/vitest.mjs', 'run',
+                '--config', 'vitest.node.config.mts', 'test/standing-operator.node.spec.ts', '-t', 'standing singleton'],
+              { env: { ...process.env, VAW55_REPLAY_FIXTURE: directory }, timeout: 45_000 });
+            }
+          } finally {
+            allocation = await openLocalDatabase(dbDirectory, true);
+          }
+          const replay = await run();
+          expect(candidateReads - previousReads).toBe(count);
+          for (const { setup } of packageFixtures) expect(replay).toContainEqual(expect.objectContaining({
+            key: keyOf(setup), state: 'awaiting_editor',
+          }));
+          if (malformedKey) expect(replay).toContainEqual(expect.objectContaining({
+            key: malformedKey, state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID',
+          }));
+          if (count === 1) {
+            changedInventory = true;
+            expect(await run()).toContainEqual(expect.objectContaining({ key: keyOf(first.setup), state: 'held',
+              reason: 'STANDING_ADMISSION_CHANGED' }));
+          }
+          expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+          expect(channel).toHaveLength(count);
+          return;
+        }
         await expect(createSupervisedOperator(host)).rejects.toThrow('SUPERVISED_OWNER_APPROVAL_DENIED');
         const drifted = structuredClone(record);
         if (count === 1) drifted.jobs[0].intake.location.drive = 'different-drive';

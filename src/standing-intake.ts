@@ -2,6 +2,7 @@
 import { preparedArticleKey } from './article-pipeline';
 import { canonicalEditorialRevision } from './editorial-source-revision';
 import { verifyIntake, type IntakeBinding, type SourceObservation } from './routing/intake';
+import { ImageValidationError, isSupportedArticleFile, validateImage } from './pipeline-utils';
 import { isDigest } from './routing/policy';
 import { canonicalJson, sha256 } from './routing/canonical';
 import type { DiscoveredJob, DiscoveryCompany } from './routed-job-discovery';
@@ -15,7 +16,8 @@ type Namespace = Omit<DiscoveryCompany, 'company'> & {
   archiveParentId: string;
 };
 
-type Stage = 'admission' | 'qualification' | 'preparation';
+const stages = ['admission', 'qualification', 'preparation'] as const;
+type Stage = typeof stages[number];
 
 export interface StandingGrant {
   payload: {
@@ -28,7 +30,8 @@ export interface StandingGrant {
     validUntil: number;
     stages: readonly Stage[];
     destinations: { wordpress: string; team: string; channel: string };
-    media?: { singleImage: boolean; waiver?: string };
+    media?: { singleImage: boolean; selectedSourceIds?: readonly string[]; waiver?: string };
+    campaigns?: ReadonlyArray<NonNullable<IntakeBinding['campaign']>>;
   };
   digest: string;
   withdrawn?: boolean;
@@ -54,6 +57,7 @@ export async function currentStandingGrant(
       canonicalJson(namespace) !== canonicalJson(payload.namespace) ||
       !Number.isSafeInteger(now) || !Number.isSafeInteger(payload.validFrom) ||
       !Number.isSafeInteger(payload.validUntil) || now < payload.validFrom || now >= payload.validUntil ||
+      !Array.isArray(payload.stages) || payload.stages.some(item => !stages.includes(item)) ||
       !payload.stages.includes(stage) ||
       ![payload.destinations.wordpress, payload.destinations.team, payload.destinations.channel].every(nonempty) ||
       await sha256(canonicalJson(payload)) !== grant.digest) return null;
@@ -65,7 +69,7 @@ export async function deriveStandingIntake(
   config: StandingCompany | undefined, namespace: Namespace, now: number,
   candidate: DiscoveredJob, observed: SourceObservation, policyDigest: string,
   destination: IntakeBinding['destination'], campaign?: IntakeBinding['campaign'],
-): Promise<IntakeBinding | null> {
+): Promise<{ binding: IntakeBinding; featured: NonNullable<SourceObservation['submission']['featured']> } | null> {
   const grant = await currentStandingGrant(config, namespace, now);
   if (!grant || candidate.company !== config?.company ||
       candidate.key !== preparedArticleKey(candidate.company, candidate.job) ||
@@ -73,13 +77,28 @@ export async function deriveStandingIntake(
       !isDigest(policyDigest) || grant.payload.destinations.wordpress !== destination.origin) return null;
   const { submission, location } = observed;
   if (location.ready.parent !== namespace.readyParentId ||
-      location.archive.parent !== namespace.archiveParentId) return null;
+      location.archive.id !== namespace.archiveParentId || location.archive.parent !== namespace.companyId) return null;
   const files = new Map([submission.article, ...submission.media].map(file => [file.id, file]));
-  const featured = submission.featured;
-  if (!featured || ('sourceId' in featured
-    ? !grant.payload.media?.singleImage || submission.media.length !== 1 ||
-      submission.media[0].id !== featured.sourceId
-    : submission.media.length !== 0 || !nonempty(featured.waiver) || featured.waiver !== grant.payload.media?.waiver)) return null;
+  if (!isSupportedArticleFile(submission.article.name) ||
+      observed.campaignId !== campaign?.id || campaign && !grant.payload.campaigns?.some(
+        allowed => allowed.id === campaign.id && allowed.reference === campaign.reference)) return null;
+
+  const media = grant.payload.media;
+  const selected = submission.media.length === 1 && media?.singleImage ? submission.media :
+    submission.media.filter(file => media?.selectedSourceIds?.includes(file.id));
+  let featured: NonNullable<typeof submission.featured>;
+  if (selected.length === 1) {
+    const image = selected[0];
+    try { validateImage(image.bytes, image.name.replace(/\.(jpe?g|png|webp)$/i, '.featured.$1')); }
+    catch (error) {
+      if (error instanceof ImageValidationError) return null;
+      throw error;
+    }
+    featured = { sourceId: image.id };
+  } else if (submission.media.length === 0 && nonempty(media?.waiver)) {
+    featured = { waiver: media.waiver };
+  } else return null;
+  const source = { ...observed, submission: { ...submission, featured } };
   const originals = [];
   for (const item of candidate.originals) {
     const file = files.get(item.id);
@@ -88,7 +107,7 @@ export async function deriveStandingIntake(
     originals.push({ id: item.id, parent: item.parent, etag: item.etag, sha256: await sha256(file.bytes) });
   }
   const binding: IntakeBinding = {
-    company: candidate.company, job: candidate.job, sourceRevision: canonicalEditorialRevision(submission),
+    company: candidate.company, job: candidate.job, sourceRevision: canonicalEditorialRevision(source.submission),
     reference: grant.payload.reference,
     authorityRevision: await sha256(canonicalJson([grant.digest, policyDigest, candidate.inventoryRevision])),
     profile: 'sponsored', admissionMode: 'route-aware-v2', destination,
@@ -104,7 +123,7 @@ export async function deriveStandingIntake(
     company: binding.company, job: binding.job, sourceRevision: binding.sourceRevision,
   }, {
     lookup: async () => ({ kind: 'approved', binding }),
-    readSource: async () => observed,
+    readSource: async () => source,
   });
-  return result.kind === 'verified' ? result.binding : null;
+  return result.kind === 'verified' ? { binding: result.binding, featured } : null;
 }

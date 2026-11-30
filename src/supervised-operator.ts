@@ -7,22 +7,24 @@ import { ImageValidationError, isSupportedArticleFile } from './pipeline-utils';
 import { hasProducerOwner } from './trusted-ready-provider';
 import { RawSourceValidationError } from './trusted-ready-graph';
 import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
-import { bindDiscoveryCompanies, discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource } from './routed-job-discovery';
+import { bindDiscoveryCompanies, discoverRoutedJobs, matchesDiscoveredSource, type RoutedDiscoverySource, type DiscoveredJob } from './routed-job-discovery';
 import { createRoutedPassStore } from './routed-pass-store';
 import type { createRoutedWordPressReader } from './routed-wordpress-read';
-import { policyIdentity } from './routing/canonical';
-import type { IntakeDependencies } from './routing/intake';
+import { policyIdentity, sha256 } from './routing/canonical';
+import { bindingIdentity, type IntakeBinding, type IntakeDependencies, type SourceObservation } from './routing/intake';
 import { RoutingPolicies, type PolicyGrant } from './routing/lifecycle';
 import { parsePolicy, sameSite } from './routing/policy';
+import { resolveFixedSponsor } from './routing/fixed-sponsor';
 import { previewRoute } from './routing/preview';
 import { RoutePackages, type PackageRoute, type RoutePackageAuthority } from './routing/route-package';
 import { PolicyStore } from './routing/store';
 import { readStagingReadyRow, StagingPreflightError, verifyRoutedGraph, verifyRoutedReadyPackage } from './staging-preflight';
-import { ownerDigest, readSupervisedApproval, supervisedBatchMode, type SupervisedApproval, type SupervisedApprovalPin } from './supervised-approval';
+import { maxSupervisedJobs, ownerDigest, readSupervisedApproval, supervisedBatchMode, type SupervisedApproval, type SupervisedApprovalPin } from './supervised-approval';
 import { executeSupervisedHandoff, type SupervisedHandoffInput, type SupervisedHandoffJob,
   type SupervisedHandoffEvidence } from './supervised-handoff';
 import { createSupervisedPreparation } from './supervised-preparation';
 import type { TrustedReadyGraphTransport } from './trusted-ready-graph';
+import { currentStandingGrant, deriveStandingIntake, type StandingCompany } from './standing-intake';
 import type { ReadySetup } from './trusted-ready';
 
 type ObservationPhase = 'policy' | 'initial' | 'preparation' | 'preparation-mutation' | 'ready' | 'handoff' | 'draft' |
@@ -64,6 +66,9 @@ type HistoricalQualification = { key: string; state: 'historical'; qualifiedAt: 
 type PendingQualification = { key: string; state: 'pending'; reason: string };
 
 class JobQualificationError extends Error {}
+class StandingGrantDenied extends JobQualificationError {
+  constructor() { super('STANDING_GRANT_DENIED'); }
+}
 class StagePrerequisiteError extends Error {}
 
 const contentError = (error: unknown) => error instanceof AdvertorialContentError ? 'ARTICLE_CONTENT_INVALID' :
@@ -79,6 +84,12 @@ const jobPreflightHolds = new Set(['GRAPH_FOLDER_MISSING_OR_COLLISION', 'GRAPH_F
   'READY_FILE_MISSING', 'READY_INVENTORY_MISMATCH', 'READY_CTA_INVALID', 'READY_CTA_MISMATCH',
   'READY_MEDIA_MISMATCH', 'READY_PROVENANCE_MISMATCH', 'READY_EDITORIAL_APPROVAL_MISMATCH']);
 
+function jobContentHold(error: unknown) {
+  return contentError(error) ?? (error instanceof RawSourceValidationError ? 'RAW_SOURCE_INVALID' :
+    error instanceof JobQualificationError || error instanceof StagingPreflightError &&
+      error.status === undefined && jobPreflightHolds.has(error.code) ? error.message : undefined);
+}
+
 export function validateSupervisedDiscoveryBinding(record: SupervisedApproval, source: RoutedDiscoverySource | undefined) {
   requireScope(record.mode === supervisedBatchMode);
   const [first] = record.jobs;
@@ -88,10 +99,215 @@ export function validateSupervisedDiscoveryBinding(record: SupervisedApproval, s
     })), source);
 }
 
+type AdmittedJob = SupervisedApproval['jobs'][number];
+type Attempt = Omit<SupervisedHandoffInput['attempt'], 'operator'>;
+type StandingNamespace = Parameters<typeof currentStandingGrant>[1];
+
+export interface OfflineStandingOperatorBinding extends Omit<SupervisedOperatorBinding, 'approval'> {
+  authority: Omit<SupervisedApproval, 'mode' | 'jobs'>;
+  discoveryGraph: Omit<RoutedDiscoverySource, 'companies'> & {
+    companies: readonly (StandingCompany & { readyParentId: string; archiveParentId: string })[];
+  };
+  target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>;
+  rootId: string;
+  readCandidate(candidate: DiscoveredJob, namespace: StandingNamespace): Promise<{
+    observed: SourceObservation;
+    setup: Omit<ReadySetup, 'company' | 'job' | 'raw' | 'ready' | 'originals' | 'editorialRevision'>;
+    namespace: AdmittedJob['namespace'];
+    campaign?: IntakeBinding['campaign'];
+  }>;
+  handoffGrant(setup: ReadySetup, attempt?: Attempt): Promise<Attempt | null>;
+}
+
+export async function runOfflineStandingOperator(binding: OfflineStandingOperatorBinding) {
+  const authority = structuredClone(binding.authority);
+  requireScope(authority.policy.site.environment === 'isolated-test' && authority.owner.kind === 'direct' &&
+    /^[a-f0-9]{40}$/.test(authority.sourceSha) && authority.databaseId && authority.operator);
+  const approval = { mode: supervisedBatchMode, path: '', sourceSha: authority.sourceSha,
+    databaseId: authority.databaseId, digest: ownerDigest(JSON.stringify(authority)) };
+  const runtime = { ...binding, approval };
+  const jobs: AdmittedJob[] = [];
+  const configured = structuredClone(binding.discoveryGraph.companies);
+  const companies = bindDiscoveryCompanies(binding.target.tenant, binding.rootId, configured, {
+    ...binding.discoveryGraph, companies: undefined,
+  });
+  const currentConfig = (company: string, scope: StandingNamespace) => {
+    const matches = binding.discoveryGraph.companies.filter(item => item.company === company);
+    requireScope(matches.length <= 1);
+    const item = matches[0];
+    return item?.readyParentId === scope.readyParentId && item.archiveParentId === scope.archiveParentId
+      ? item : undefined;
+  };
+  const namespaceFor = (company: typeof configured[number]) => ({
+    ...binding.target, rootId: binding.rootId, companyId: company.companyId, rawParentId: company.rawParentId,
+    readyParentId: company.readyParentId, archiveParentId: company.archiveParentId,
+  });
+  const current = new Map<string, { digest: string; namespace: StandingNamespace; rawETag: string }>();
+  const standing = {
+    async authorized(setup: ReadySetup, stage: 'qualification' | 'preparation') {
+      const pin = current.get(jobKey(setup));
+      const grant = pin && await currentStandingGrant(currentConfig(setup.company, pin.namespace), pin.namespace, binding.now(), stage);
+      return !!grant && grant.digest === pin?.digest;
+    },
+    handoffGrant: binding.handoffGrant,
+    rawETag: (setup: ReadySetup) => current.get(jobKey(setup))?.rawETag,
+  };
+  const operator = await composeOperator(runtime, { ...authority, mode: supervisedBatchMode, jobs }, async () => {}, standing);
+  await binding.verifyStaging('initial', []);
+  const permitted = [];
+  for (const company of companies) {
+    const scope = namespaceFor(configured.find(item => item.company === company.company)!);
+    if (await currentStandingGrant(currentConfig(company.company, scope), scope, binding.now())) permitted.push(company);
+  }
+  const scan = await discoverRoutedJobs(binding.target, binding.rootId, permitted, binding.discoveryGraph);
+  const outcomes: { key: string | null; state: string; reason?: string; company?: string }[] = [];
+  for (const item of scan.unboundCompanies) {
+    outcomes.push({ key: null, company: item.name, state: 'held', reason: configured.some(config => config.company === item.name)
+      ? 'STANDING_GRANT_DENIED' : 'DISCOVERY_UNKNOWN_COMPANY' });
+  }
+  if (!(await new PolicyStore(binding.db, authority.policy.site).active())) await operator.installPolicy();
+  const active = await operator.activePolicy();
+  for (const item of scan.held) {
+    outcomes.push(item.key ? await operator.holdDiscoveredKey(item.key, item.reason)
+      : { key: null, company: item.company, state: 'held', reason: item.reason });
+  }
+  for (const candidate of scan.candidates.slice(0, maxSupervisedJobs)) {
+    const held = await operator.discoveredHold(candidate.key);
+    if (held?.state === 'held') {
+      outcomes.push(held);
+      continue;
+    }
+    const company = configured.find(item => item.company === candidate.company)!;
+    const scope = namespaceFor(company);
+    const grant = await currentStandingGrant(currentConfig(company.company, scope), scope, binding.now());
+    if (!grant) {
+      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      continue;
+    }
+    let read;
+    try {
+      read = await binding.readCandidate(candidate, scope);
+    } catch (error) {
+      const reason = jobContentHold(error);
+      if (!reason) throw error;
+      outcomes.push(await operator.holdDiscoveredKey(candidate.key, reason));
+      continue;
+    }
+    const { observed, setup: template, namespace, campaign } = read;
+    const config = currentConfig(company.company, scope);
+    const checked = await currentStandingGrant(config, scope, binding.now(), 'qualification');
+    if (checked?.digest !== grant.digest) {
+      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      continue;
+    }
+    const derived = await deriveStandingIntake(config, scope, binding.now(), candidate,
+      observed, active.version.digest, authority.policy.site, campaign);
+    const destination = template.destination;
+    if (!derived || destination.team !== grant.payload.destinations.team ||
+        destination.channel !== grant.payload.destinations.channel ||
+        destination.wpOrigin !== authority.policy.site.origin || destination.wpEndpoint !== authority.policy.site.endpoint ||
+        destination.databaseFingerprint !== authority.policy.site.databaseFingerprint ||
+        destination.uploadsFingerprint !== authority.policy.site.uploadsFingerprint ||
+        destination.tenant !== scope.tenant || destination.site !== scope.site || destination.drive !== scope.drive ||
+        destination.archiveParent !== scope.archiveParentId ||
+        namespace.rootId !== scope.rootId || namespace.companyId !== scope.companyId ||
+        namespace.lanes['00-raw-unedited'] !== scope.rawParentId ||
+        namespace.lanes['01-ready-for-wp'] !== scope.readyParentId ||
+        namespace.lanes['02-drafts-created'] !== scope.archiveParentId) {
+      outcomes.push(await operator.holdDiscoveredKey(candidate.key, 'STANDING_INTAKE_DENIED'));
+      continue;
+    }
+    const { binding: source, featured } = derived;
+    const originals = source.originals.map(file => {
+      const discovered = candidate.originals.find(item => item.id === file.id)!;
+      return { ...file, name: discovered.name, size: discovered.size };
+    }).sort((a, b) => Number(b.id === observed.submission.article.id) - Number(a.id === observed.submission.article.id));
+    source.originals = originals.map(({ id, parent, etag, sha256 }) => ({ id, parent, etag, sha256 }));
+    const match = resolveFixedSponsor(active.policy, source.company, source.campaign?.id);
+    const category = match.kind === 'hold' ? undefined : active.policy.categories.find(item => item.key === match.rule.categoryKey);
+    if (!category) {
+      outcomes.push(await operator.holdDiscoveredKey(candidate.key, match.kind === 'hold' ? match.code : 'missing_matching_rule'));
+      continue;
+    }
+    const setup: ReadySetup = {
+      ...template, admissionMode: 'route-aware-v2', operator: authority.operator, databaseId: authority.databaseId,
+      sourceSha: authority.sourceSha, company: source.company, job: source.job, raw: source.location.raw,
+      ready: source.location.ready, originals, editorialRevision: source.sourceRevision,
+      featured,
+      ...(observed.submission.plannedPublishAt === undefined ? {} : { plannedPublishAt: observed.submission.plannedPublishAt }),
+      destination: { ...destination, category: category.termId },
+    };
+    const latest = await currentStandingGrant(currentConfig(company.company, scope), scope, binding.now(), 'qualification');
+    if (latest?.digest !== grant.digest) {
+      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      continue;
+    }
+    current.set(candidate.key, { digest: grant.digest, namespace: scope, rawETag: candidate.folder.etag });
+    jobs.push({ setup, namespace, intake: source });
+  }
+  const initial = await operator.qualifyInitial();
+  const initialHolds = new Set<string>();
+  for (const [index, job] of jobs.entries()) {
+    const { setup } = job;
+    const result = initial[index];
+    const key = jobKey(setup);
+    if (result.state === 'held' || !await standing.authorized(setup, 'preparation')) {
+      initialHolds.add(key);
+      outcomes.push(result.state === 'held' ? result : { key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      continue;
+    }
+    try {
+      const row = await readStagingReadyRow(binding.db, key);
+      if (!row || row.state === 'received' || row.state === 'awaiting_review')
+        await operator.prepare(setup.company, setup.job);
+    } catch (error) {
+      const reason = jobContentHold(error);
+      if (!reason) throw error;
+      initialHolds.add(key);
+      outcomes.push({ key, state: 'held', reason });
+    }
+  }
+  const ready = await operator.qualifyReady();
+  for (const [index, { setup }] of jobs.entries()) {
+    if (initialHolds.has(jobKey(setup))) continue;
+    const result = ready[index];
+    if (result.state !== 'qualified' && result.state !== 'historical') {
+      outcomes.push(result);
+      continue;
+    }
+    const attempt = await binding.handoffGrant(setup);
+    if (!attempt) {
+      outcomes.push({ key: result.key, state: 'held', reason: 'HANDOFF_GRANT_DENIED' });
+      continue;
+    }
+    try {
+      const [handoff] = await operator.handoff(setup.company, setup.job, attempt);
+      if (handoff.status === 'rejected') throw handoff.reason;
+      outcomes.push({ key: result.key, state: handoff.value.outcome === 'archived' ? 'awaiting_editor' : 'held',
+        reason: handoff.value.outcome });
+    } catch (error) {
+      if (!(error instanceof StandingGrantDenied)) throw error;
+      outcomes.push({ key: result.key, state: 'held', reason: error.message });
+    }
+  }
+  return outcomes;
+}
+
 export async function createSupervisedOperator(binding: SupervisedOperatorBinding) {
-  binding = { ...binding, approval: { ...binding.approval } };
+  const approval = { ...binding.approval };
+  const operator = await composeOperator({ ...binding, approval }, await readSupervisedApproval(approval),
+    async () => { await readSupervisedApproval(approval); });
+  const { activePolicy: _activePolicy, holdDiscoveredKey: _hold, discoveredHold: _readHold, ...supervised } = operator;
+  return supervised;
+}
+
+async function composeOperator(binding: SupervisedOperatorBinding, record: SupervisedApproval,
+  currentApproval: () => Promise<void>, standing?: {
+    authorized(setup: ReadySetup, stage: 'qualification' | 'preparation'): Promise<boolean>;
+    handoffGrant: OfflineStandingOperatorBinding['handoffGrant'];
+    rawETag(setup: ReadySetup): string | undefined;
+  }) {
   const { approval, db } = binding;
-  const record = await readSupervisedApproval(approval);
   const { jobs, policy, owner, teams, operator } = record;
   const batch = approval.mode === supervisedBatchMode;
   const provenance = { kind: 'owner-authorized-machine-release' as const,
@@ -102,7 +318,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
   const store = new PolicyStore(db, scope);
   const passes = createRoutedPassStore(binding.passDirectory);
   const slot = ownerDigest(JSON.stringify([approval.mode, approval.digest, approval.sourceSha, approval.databaseId]));
-  const approvedSetups = jobs.map(job => job.setup);
+
   const actions: PolicyAction[] = ['draft', 'validate', 'approve', 'activate'];
   const grant = (action: PolicyAction): PolicyGrant => ({ action, actor: operator, reference: owner.reference,
     operationId: ownerDigest(JSON.stringify([slot, action])), scope, revision, digest });
@@ -111,11 +327,14 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     isDeepStrictEqual(request.grant, grant(request.grant.action as PolicyAction)) &&
     isDeepStrictEqual(request.review, review) &&
     (request.grant.action === 'activate' ? request.expected === null : request.expected === undefined);
-  const currentApproval = async () => { await readSupervisedApproval(approval); };
+
   async function observe(phase: ObservationPhase, setup?: ReadySetup) {
     await currentApproval();
-    await binding.verifyStaging(phase, structuredClone(setup ? [setup] : approvedSetups));
+    await binding.verifyStaging(phase, structuredClone(setup ? [setup] : jobs.map(job => job.setup)));
     await currentApproval();
+    if (standing && setup && phase !== 'initial' && phase !== 'ready' &&
+        !await standing.authorized(setup, phase.startsWith('preparation') ? 'preparation' : 'qualification'))
+      throw new StandingGrantDenied();
   }
   const policies = new RoutingPolicies(store, site, {
     readTaxonomy: binding.readTaxonomy,
@@ -145,6 +364,8 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     async lookup(company, job) {
       await currentApproval();
       const selected = jobs.find(({ setup }) => setup.company === company && setup.job === job);
+      if (selected && standing && !await standing.authorized(selected.setup, 'qualification'))
+        return { kind: 'unauthorized_intake' };
       if (selected) return { kind: 'approved', binding: structuredClone(selected.intake) };
       if (!batch) return { kind: 'unauthorized_intake' };
       const active = await policies.readActive();
@@ -153,12 +374,16 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     },
     async readSource(value) {
       await currentApproval();
-      requireScope(jobs.some(job => isDeepStrictEqual(job.intake, value)));
-      return binding.readSource(value);
+      const job = jobs.find(job => isDeepStrictEqual(job.intake, value));
+      requireScope(job);
+      const source = await binding.readSource(value);
+      return standing ? { ...source, submission: { ...source.submission, featured: job.setup.featured } } : source;
     },
   };
 
   async function approvedJob(company: string, job: string) {
+    const selectedForStanding = standing && jobs.find(candidate => candidate.setup.company === company && candidate.setup.job === job);
+    if (selectedForStanding && !await standing.authorized(selectedForStanding.setup, 'qualification')) throw new StandingGrantDenied();
     const result = await intake.lookup(company, job);
     if (result.kind !== 'approved') throw new Error(result.kind === 'unknown_company'
       ? 'SUPERVISED_UNKNOWN_COMPANY' : 'SUPERVISED_UNAUTHORIZED_INTAKE');
@@ -209,7 +434,15 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     const key = jobKey(setup);
     await observe(observationPhase, setup);
     await assertActive();
+    if (standing && !await standing.authorized(setup, 'qualification'))
+      return { key, state: 'held' as const, reason: 'STANDING_GRANT_DENIED' };
     const prior = await load<T>(phase, key);
+    if (standing && prior?.state === 'qualified' && phase === 'initialPass') {
+      const admitted = jobs.find(job => jobKey(job.setup) === key)!;
+      const route = prior.evidence as PackageRoute;
+      if (route.intakeAuthorityDigest !== await sha256(bindingIdentity(admitted.intake)))
+        return { key, state: 'held' as const, reason: 'STANDING_ADMISSION_CHANGED' };
+    }
     if (prior) return historicalOnReplay && prior.state === 'qualified'
       ? { key, state: 'historical' as const, qualifiedAt: prior.qualifiedAt } : prior;
     let outcome: Qualification<T> | PendingQualification;
@@ -219,9 +452,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       if (error instanceof StagePrerequisiteError) {
         outcome = { key, state: 'pending', reason: error.message };
       } else {
-        const reason = contentError(error) ?? (error instanceof RawSourceValidationError ? 'RAW_SOURCE_INVALID' :
-          error instanceof JobQualificationError || error instanceof StagingPreflightError &&
-            error.status === undefined && jobPreflightHolds.has(error.code) ? error.message : undefined);
+        const reason = jobContentHold(error);
         if (!reason) throw error;
         outcome = { key, state: 'held', reason };
       }
@@ -229,6 +460,8 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     await observe(observationPhase, setup);
     await assertActive();
     if (outcome.state === 'pending') return outcome;
+    if (standing && !await standing.authorized(setup, 'qualification'))
+      return { key, state: 'held' as const, reason: 'STANDING_GRANT_DENIED' };
     await saveEvidence(jobSlot(key), phase, outcome);
     return outcome;
   }
@@ -246,8 +479,11 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     await observe('initial', setup);
     await assertActive();
     const key = jobKey(setup);
-    const current = await load('initialPass', key);
-    if (current?.state === 'held') return current;
+    return holdDiscoveredKey(key, reason);
+  }
+  async function holdDiscoveredKey(key: string, reason: string) {
+    const prior = await load('initialPass', key);
+    if (prior?.state === 'held') return prior;
     const hold = { key, state: 'held' as const, reason };
     await saveEvidence(jobSlot(key), 'discoveryHold', hold);
     return hold;
@@ -263,6 +499,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     const outcome = await load<PackageRoute>('initialPass', jobKey(setup));
     if (outcome?.state !== 'qualified') return;
     const route = outcome.evidence;
+    if (standing && route.intakeAuthorityDigest !== await sha256(bindingIdentity(job.intake))) return;
     requireScope(route.decision.company === setup.company && route.decision.job === setup.job &&
       route.decision.sourceRevision === setup.editorialRevision && route.decision.policy.digest === digest &&
       route.decision.child.termId === setup.destination.category);
@@ -272,10 +509,12 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     return createSupervisedPreparation({ job, db, policies, intake, producerDirectory: binding.producerDirectory,
       graph: binding.graph(structuredClone(job)), transport: binding.preparationGraph(structuredClone(job)),
       approvalReference: owner.reference, approvalDigest: approval.digest, ownerActor: owner.actor,
+      expectedRawETag: standing?.rawETag(job.setup),
       verifyMutationStaging: () => observe('preparation-mutation', job.setup),
       async assertCurrent() {
         await currentApproval();
         await assertActive();
+        if (standing && !await standing.authorized(job.setup, 'preparation')) throw new StandingGrantDenied();
         requireScope(isDeepStrictEqual(job, await routeFor(job.setup)));
       },
     });
@@ -303,7 +542,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     ]);
     if (manifest.featured.name) prepared.set(manifest.featured.name, manifest.featured.sha256);
     const snapshot = await verifyRoutedGraph(setup, namespace, accepted?.inventory ?? null, binding.graph(job),
-      'full', accepted ? undefined : prepared);
+      'full', accepted ? undefined : prepared, standing?.rawETag(setup));
     const inventory = accepted?.inventory ?? snapshot.inventory;
     requireScope(inventory);
     const evidence = { checkpoint, manifestDigest, rowDigest, ctaDigest: parsedCta,
@@ -343,12 +582,16 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
     requireScope(preview.decision.child.termId === setup.destination.category);
     const { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest } = preview;
     const route = { decision, decisionId, decisionDigest, activeFence, intakeAuthorityDigest };
-    await verifyRoutedGraph(setup, namespace, null, binding.graph({ setup, namespace, route }));
+    await verifyRoutedGraph(setup, namespace, null, binding.graph({ setup, namespace, route }),
+      'full', undefined, standing?.rawETag(setup));
     await packages({ setup, namespace, route }).qualify(setup, route, namespace);
     return route;
   }
 
   return {
+    activePolicy: assertActive,
+    holdDiscoveredKey,
+    discoveredHold: (key: string) => load('initialPass', key),
     async discoverAndQualify() {
       requireScope(batch);
       const source = binding.discoveryGraph;
@@ -458,7 +701,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       try {
         return await preparation(job).prepare();
       } catch (error) {
-        const reason = batch && contentError(error);
+        const reason = standing ? jobContentHold(error) : batch && contentError(error);
         if (!reason) throw error;
         await qualify('finalPass', job.setup, async () => { throw new JobQualificationError(reason); });
         throw error;
@@ -545,6 +788,10 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
       attempt: { ...attempt, operator }, now: binding.now,
       async assertCurrent(effect) {
         requireScope(!(readOnly && effect));
+        if (standing) {
+          requireScope(isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt));
+          if (!await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
+        }
         if (effect) await observe(effect, job.setup);
         else await currentApproval();
         await assertActive();
@@ -554,6 +801,10 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
         requireScope(subject.key === key && subject.attempt.id === attempt.id &&
           isDeepStrictEqual(subject.entry.setup, job.setup) && subject.entry.manifestDigest === evidence.manifestDigest);
         await currentApproval();
+        if (standing) {
+          requireScope(isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt));
+          if (!await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
+        }
       },
     });
   }

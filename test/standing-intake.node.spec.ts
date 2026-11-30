@@ -17,6 +17,10 @@ it('denies disabled, expired, withdrawn and changed standing grants', async () =
   };
   const pin = config.standingGrant!;
   expect(await currentStandingGrant(config, payload.namespace, 5)).toEqual(pin);
+  const malformed = { ...payload, stages: 'admissionqualification' as unknown as typeof payload.stages };
+  expect(await currentStandingGrant({ ...config, standingGrant: {
+    payload: malformed, digest: await sha256(canonicalJson(malformed)),
+  } }, payload.namespace, 5)).toBeNull();
   expect(await currentStandingGrant(config, payload.namespace, 10)).toBeNull();
   expect(await currentStandingGrant({ ...config, enabled: false }, payload.namespace, 5)).toBeNull();
   expect(await currentStandingGrant({ ...config, standingGrant: undefined }, payload.namespace, 5)).toBeNull();
