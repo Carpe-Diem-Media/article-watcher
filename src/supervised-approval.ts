@@ -44,7 +44,7 @@ const namespaceLanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created
 const maxDownloadOrigins = 16;
 const maxDownloadOriginLength = 'https://'.length + 253;
 
-function validBatchNamespace(namespace: RoutedGraphNamespace): boolean {
+export function validBatchNamespace(namespace: RoutedGraphNamespace): boolean {
   return !!namespace && Object.keys(namespace).length === 5 &&
     namespace.layout === 'company-first-v1' && typeof namespace.rootId === 'string' &&
     /^[A-Za-z0-9!_-]{1,256}$/.test(namespace.rootId) && nonempty(namespace.companyId) &&
@@ -59,29 +59,9 @@ function validBatchNamespace(namespace: RoutedGraphNamespace): boolean {
 
 export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promise<SupervisedApproval> {
   try {
-    const directory = dirname(pin.path);
-    if ((pin.mode !== supervisedMode && pin.mode !== supervisedBatchMode) || !isAbsolute(pin.path) || !isDigest(pin.digest) ||
-        !/^[a-f0-9]{40}$/.test(pin.sourceSha) || !nonempty(pin.databaseId) ||
-        await realpath(directory) !== directory) throw denied();
-    const dir = await lstat(directory);
-    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o777) !== 0o700) throw denied();
-    const stopped = async () => lstat(join(directory, 'STOP')).then(() => true, (error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-      return false;
-    });
-    if (await stopped()) throw denied();
-    const handle = await open(pin.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    let record: SupervisedApproval;
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() ||
-          (info.mode & 0o777) !== 0o600 || info.size > 256_000) throw denied();
-      const buffer = Buffer.alloc(info.size + 1);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      if (bytesRead !== info.size || ownerDigest(buffer.subarray(0, bytesRead)) !== pin.digest) throw denied();
-      record = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
-    } finally { await handle.close(); }
-    if (await stopped()) throw denied();
+    if (pin.mode !== supervisedMode && pin.mode !== supervisedBatchMode ||
+        !/^[a-f0-9]{40}$/.test(pin.sourceSha) || !nonempty(pin.databaseId)) throw denied();
+    const record = await readProtectedOperatorRecord(pin) as SupervisedApproval;
     const { owner, operator, policy, jobs, teams } = record;
     if (record.mode !== pin.mode || record.sourceSha !== pin.sourceSha || record.databaseId !== pin.databaseId ||
         !isDigest(record.bindingDigest) || !nonempty(operator) || !nonempty(owner.actor) || !nonempty(owner.reference) ||
@@ -143,4 +123,30 @@ export async function readSupervisedApproval(pin: SupervisedApprovalPin): Promis
     }
     return record;
   } catch { throw denied(); }
+}
+
+export async function readProtectedOperatorRecord(pin: { path: string; digest: string }): Promise<unknown> {
+  const directory = dirname(pin.path);
+  if (!isAbsolute(pin.path) || !isDigest(pin.digest) ||
+      await realpath(directory) !== directory) throw denied();
+  const dir = await lstat(directory);
+  if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o777) !== 0o700) throw denied();
+  const stopped = async () => lstat(join(directory, 'STOP')).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  });
+  if (await stopped()) throw denied();
+  const handle = await open(pin.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let record: unknown;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() ||
+        (info.mode & 0o777) !== 0o600 || info.size > 256_000) throw denied();
+    const buffer = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== info.size || ownerDigest(buffer.subarray(0, bytesRead)) !== pin.digest) throw denied();
+    record = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+  } finally { await handle.close(); }
+  if (await stopped()) throw denied();
+  return record;
 }

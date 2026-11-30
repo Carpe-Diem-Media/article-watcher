@@ -9,7 +9,7 @@ import { fixtureWebhook, harness } from './dispatch-transport-fixture';
 import type { Manifest } from '../../src/local-article-journey';
 import { type Entry } from '../../src/ready-dispatch';
 import { canonicalJson, policyIdentity, sha256 } from '../../src/routing/canonical';
-import { createSupervisedOperator, runOfflineStandingOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
+import { createSupervisedOperator, runOfflineStandingOperator, runStandingStagingOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
 import { readSupervisedApproval, supervisedMode, supervisedBatchMode, type SupervisedApproval } from '../../src/supervised-approval';
 import { RoutingPolicies } from '../../src/routing/lifecycle';
 import { PolicyStore } from '../../src/routing/store';
@@ -26,8 +26,10 @@ import { createRoutedStagingFixture, type Fixture } from './routed-staging-fixtu
 
 export function registerSupervisedScenarios(scenarios: readonly (readonly [string, number])[]) {
   const { state, hash, time: fixtureTime, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
-  vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 100_000 : 30_000 });
+  vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 160_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
+    const markerEffects = scenario === 'standing authenticated marker effects';
+    const authenticated = scenario.startsWith('standing authenticated');
     const previous = state.fixtures;
     const restartDirectory = scenario.startsWith('standing') ? process.env.VAW55_REPLAY_FIXTURE : undefined;
     const withDirectory = restartDirectory ? async (run: (path: string) => Promise<void>) => run(restartDirectory) : withPassStore;
@@ -41,9 +43,9 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
       try {
         state.fixtures = [];
         for (let index = 0; index < count; index++) {
-          state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
-            repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
-            localJob: scenario.startsWith('standing') || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
+          state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: authenticated ? 2 : scenario === 'discovery' ? 4 : count,
+            repeatCompany: (authenticated && index === 2) || scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
+            localJob: (scenario.startsWith('standing') && (!authenticated || index < 2)) || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
             discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
               scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
             featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
@@ -58,9 +60,10 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           return { setup, namespace: graphNamespace(setup), intake: result.binding };
         }));
         if (scenario === 'invalid content') jobs[2].setup.inputs.cta!.lines = ['Invalid CTA'];
-        const yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
+        let yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
           /  - key: batch-rule-1\n    company: batch-company-1\n    categoryKey: batch-feature-1\n/, '') : first.yamlSource;
-        const site = standing ? fixtureSite : jobs[0].intake.destination;
+        if (authenticated) yaml = yaml.replace('environment: isolated-test', 'environment: staging');
+        const site = authenticated ? { ...fixtureSite, environment: 'staging' as const } : standing ? fixtureSite : jobs[0].intake.destination;
         const policy = parsePolicy(yaml, site);
         const mode = scenario === 'legacy pair' ? supervisedMode : supervisedBatchMode;
         const record: SupervisedApproval = {
@@ -241,9 +244,9 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
                 payload, digest: await sha256(canonicalJson(payload)), withdrawn: company === 'withdrawn-grant',
               } }) };
           }));
-          const run = () => runOfflineStandingOperator({
+          const makeBinding = () => ({
             ...host, db: allocation.db, authority, target: { tenant, site: spSite, drive }, rootId,
-            discoveryGraph: { tenant, companies: [...companies, ...denied], async request(url, init) {
+            discoveryGraph: { tenant, companies: [...companies, ...denied], async request(url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) {
               const path = new URL(String(url)).pathname.split('/');
               if (denied.some(company => path.includes(company.rawParentId) || path.includes(company.companyId)))
                 throw new Error('Denied namespace was read');
@@ -260,23 +263,24 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               }
               if (malformed && brokenInventory && path.includes(malformed.setup.raw.id))
                 responseItems.value[0].name = 'unsupported.bin';
-              if (changedInventory && path.includes(first.setup.raw.id)) {
-                const article = responseItems.value.find(item => item.id === first.setup.originals[0].id)!;
+              const changing = markerEffects ? state.fixtures[1].setup : first.setup;
+              if (changedInventory && path.includes(changing.raw.id)) {
+                const article = responseItems.value.find(item => item.id === changing.originals[0].id)!;
                 article.eTag = 'changed';
               }
               return Response.json(responseItems);
             } },
-            async readCandidate(candidate) {
+            async readCandidate(candidate: Pick<ReadySetup, 'company' | 'job'>) {
               candidateReads++;
               if (withdrawalDuringRead) companies[0].standingGrant.withdrawn = true;
               const fixture = find(candidate);
               const { company, job, raw, ready, originals, editorialRevision, ...setup } = fixture.setup;
               const observed = await fixture.intake.readSource();
               const { featured: _priorSelection, ...submission } = observed.submission;
-              if (changedInventory && candidate.key === keyOf(first.setup)) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
+              if (changedInventory && keyOf(candidate) === keyOf(markerEffects ? state.fixtures[1].setup : first.setup)) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
               return { setup, namespace: graphNamespace(fixture.setup), observed: { ...observed, submission } };
             },
-            async handoffGrant(setup, attempt) {
+            async handoffGrant(setup: ReadySetup, attempt?: unknown) {
               if (handoffDenied || (withdrawFirstHandoff && attempt && keyOf(setup) === keyOf(first.setup))) return null;
               if (!providers.has(keyOf(setup))) {
                 const fixture = find(setup);
@@ -294,11 +298,134 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
                 providers.set(keyOf(setup), harness(entry, { canonical,
                   image: { ...manifest.featured, name: manifest.featured.name, bytes: fixture.readyBytes.get(manifest.featured.name)! },
                   webhookSha256: record.teams.webhookSha256 }, { routeSite: site, channel, ...existing,
+                  loseTeamsResponse: markerEffects && index === 2,
                   identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'standing-fixture-' + index } }));
               }
               return { id: 'standing-attempt-' + setup.company, validFrom: clock - 10, expiresAt: clock + 30_000 };
             },
           });
+          const run = () => runOfflineStandingOperator(makeBinding());
+          if (authenticated) {
+            const validFrom = Date.now() - 1000;
+            const validUntil = Date.now() + 220_000;
+            const registered = await Promise.all(companies.slice(0, 2).map(async item => {
+              const payload = { ...item.standingGrant.payload, issuer: authority.owner.actor, validFrom, validUntil };
+              return { ...item, standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
+                downloadOrigins: graphNamespace(first.setup).downloadOrigins,
+                handoff: { reference: 'handoff-' + item.company, validFrom, validUntil } };
+            }));
+            const approved = { ...authority, mode: 'standing-staging-v1', validFrom, validUntil,
+              evidence: { passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory },
+              target: { tenant, site: spSite, drive }, rootId, team, channel: channelId, companies: registered };
+            const raw = JSON.stringify(approved);
+            await writeFile(file, raw, { mode: 0o600 });
+            const pin = { ...approval, digest: hash(raw) };
+            const reserved: string[][] = [];
+            let discoveryMarker: string | undefined;
+            const peer = state.fixtures[1].setup;
+            const handoffMarker = join(directory, 'HANDOFF-' + hash(peer.company));
+            const taxonomyReads: { termId: number; slug: string; taxonomy: string; parentId: number }[][] = [];
+            let requests: string[] = [];
+            const invoke = async (stopAtReservation = false) => {
+              const provider = makeBinding();
+              return runStandingStagingOperator(pin, { ...provider,
+                discoveryGraph: { ...provider.discoveryGraph, async request(input, init) {
+                  const path = new URL(String(input)).pathname;
+                  requests.push(path);
+                  const response = await provider.discoveryGraph.request(input, init);
+                  if (discoveryMarker === 'STOP' && requests.length === 1 ||
+                      discoveryMarker && discoveryMarker !== 'STOP' && path.endsWith('/items/' + registered[0].companyId))
+                    await writeFile(join(directory, discoveryMarker), '');
+                  return response;
+                } },
+                readTaxonomy: { async read(request) {
+                  const snapshot = await provider.readTaxonomy.read(request);
+                  taxonomyReads.push([...snapshot.terms]);
+                  return snapshot;
+                } },
+                async verifyStaging(phase, setups) {
+                  await provider.verifyStaging(phase, setups);
+                  if (markerEffects && phase === 'draft' && setups[0].company === peer.company)
+                    await writeFile(handoffMarker, '');
+                  if (phase === 'handoff') await provider.handoffGrant(setups[0]);
+                },
+              }, async keys => {
+                if (stopAtReservation) throw new Error(JSON.stringify(keys));
+                reserved.push(keys);
+              });
+            };
+            if (!markerEffects) {
+              discoveryMarker = 'STOP';
+              await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+              expect(requests).toHaveLength(1);
+              await rm(join(directory, discoveryMarker));
+              requests = [];
+              discoveryMarker = 'INTAKE-' + hash(first.setup.company);
+              await expect(invoke(true)).rejects.toThrow(JSON.stringify([keyOf(state.fixtures[1].setup)]));
+              expect(requests.some(path => path.includes(first.setup.raw.parent))).toBe(false);
+              await rm(join(directory, discoveryMarker));
+              discoveryMarker = undefined;
+              const overflow = await createPinnedRouteFixture({ slot: 'first', batchIndex: 3,
+                repeatCompany: true, db: allocation.db });
+              state.fixtures.push(overflow);
+              await expect(invoke()).rejects.toThrow('STANDING_TRIAL_JOB_LIMIT_EXCEEDED');
+              expect(reserved).toHaveLength(0);
+              expect(candidateReads).toBe(0);
+              state.fixtures.pop();
+            }
+            const result = await invoke();
+            const expectedTaxonomy = policy.categories.map(({ termId, slug, taxonomy, parentId }) =>
+              ({ termId, slug, taxonomy, parentId }));
+            expect(taxonomyReads).toContainEqual(expectedTaxonomy);
+            if (markerEffects) {
+              const firstKey = keyOf(first.setup);
+              const deniedKey = keyOf(peer);
+              const uncertainKey = keyOf(last.setup);
+              expect(result).toEqual(expect.arrayContaining([
+                expect.objectContaining({ key: deniedKey, state: 'held', reason: 'HANDOFF_GRANT_DENIED' }),
+                expect.objectContaining({ key: firstKey, state: 'awaiting_editor' }),
+                expect.objectContaining({ key: uncertainKey, state: 'held' }),
+              ]));
+              expect(providers.get(deniedKey)?.writes()).toBe(0);
+              const readClaim = () => allocation.db.prepare(
+                "SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'",
+              ).bind(uncertainKey).first<string>('evidence');
+              const claim = await readClaim();
+              expect(claim).toEqual(expect.any(String));
+              const writes = providers.get(uncertainKey)?.writes();
+              const readDrift = () => readStagingReadyRow(allocation.db, deniedKey);
+              changedInventory = true;
+              await expect(invoke()).rejects.toMatchObject({ code: 'EEXIST' });
+              expect(await readDrift()).toMatchObject({ state: 'ready' });
+              changedInventory = false;
+              await allocation.close();
+              allocation = await openLocalDatabase(dbDirectory, true);
+              await expect(invoke()).rejects.toMatchObject({ code: 'EEXIST' });
+              // Withdraw dispatch authority for the locked company so the scan can report the peer's durable hold.
+              await writeFile(join(directory, 'HANDOFF-' + hash(last.setup.company)), '');
+              expect(await invoke()).toContainEqual(expect.objectContaining({
+                key: deniedKey, state: 'held', reason: 'STANDING_ADMISSION_CHANGED',
+              }));
+              expect(await readClaim()).toBe(claim);
+              expect(providers.get(uncertainKey)?.writes()).toBe(writes);
+              expect(providers.get(deniedKey)?.writes()).toBe(0);
+              return;
+            }
+            const keys = packageFixtures.map(({ setup }) => keyOf(setup));
+            expect(reserved[0].sort()).toEqual(keys.sort());
+            for (const { setup } of packageFixtures) {
+              expect(result).toContainEqual(expect.objectContaining({ key: keyOf(setup), state: 'awaiting_editor' }));
+              expect(await readStagingReadyRow(db, keyOf(setup))).toMatchObject({ state: 'awaiting_editor',
+                evidence: expect.stringContaining(`"categoryIds":[${setup.destination.category}]`) });
+            }
+            const writes = [...providers.values()].map(provider => provider.writes());
+            await allocation.close();
+            allocation = await openLocalDatabase(dbDirectory, true);
+            await invoke();
+            expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+            expect(channel).toHaveLength(3);
+            return;
+          }
           async function replayInNewProcess() {
             const packages = await Promise.all(packageFixtures.map(async ({ setup, readyBytes, provider }) => ({
               ready: [...readyBytes].map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]),

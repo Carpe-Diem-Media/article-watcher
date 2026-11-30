@@ -46,11 +46,12 @@ const nonempty = (value: unknown): value is string => typeof value === 'string' 
 
 export async function currentStandingGrant(
   config: StandingCompany | undefined, namespace: Namespace, now: number, stage: Stage = 'admission',
+  issuer = 'article-watcher-offline-fixture',
 ): Promise<StandingGrant | null> {
   if (config?.enabled !== true || !config.standingGrant) return null;
   const grant = structuredClone(config.standingGrant);
   const { payload } = grant;
-  if (grant.withdrawn || payload.issuer !== 'article-watcher-offline-fixture' ||
+  if (grant.withdrawn || payload.issuer !== issuer ||
       !nonempty(payload.reference) || !nonempty(payload.revision) || payload.company !== config.company ||
       config.companyId !== namespace.companyId || config.rawParentId !== namespace.rawParentId ||
       !Object.values(namespace).every(nonempty) ||
@@ -68,9 +69,9 @@ export async function currentStandingGrant(
 export async function deriveStandingIntake(
   config: StandingCompany | undefined, namespace: Namespace, now: number,
   candidate: DiscoveredJob, observed: SourceObservation, policyDigest: string,
-  destination: IntakeBinding['destination'], campaign?: IntakeBinding['campaign'],
+  destination: IntakeBinding['destination'], campaign?: IntakeBinding['campaign'], issuer?: string,
 ): Promise<{ binding: IntakeBinding; featured: NonNullable<SourceObservation['submission']['featured']> } | null> {
-  const grant = await currentStandingGrant(config, namespace, now);
+  const grant = await currentStandingGrant(config, namespace, now, 'admission', issuer);
   if (!grant || candidate.company !== config?.company ||
       candidate.key !== preparedArticleKey(candidate.company, candidate.job) ||
       candidate.folder.parent !== namespace.rawParentId || candidate.folder.drive !== namespace.drive ||
