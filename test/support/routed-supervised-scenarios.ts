@@ -29,10 +29,10 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
   vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 100_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
     const previous = state.fixtures;
-    const restartDirectory = scenario === 'standing singleton' ? process.env.VAW55_REPLAY_FIXTURE : undefined;
+    const restartDirectory = scenario.startsWith('standing') ? process.env.VAW55_REPLAY_FIXTURE : undefined;
     const withDirectory = restartDirectory ? async (run: (path: string) => Promise<void>) => run(restartDirectory) : withPassStore;
     await withDirectory(async directory => {
-      type ReplayState = { time: number; dbDirectory: string; ready: [string, string][]; channel: typeof channel };
+      type ReplayState = { time: number; dbDirectory: string; packages: { ready: [string, string][]; archived: boolean }[]; channel: typeof channel };
       const restart: ReplayState | undefined = restartDirectory
         ? JSON.parse(await readFile(join(directory, 'standing-replay.json'), 'utf8')) : undefined;
       const time = restart?.time ?? fixtureTime;
@@ -81,8 +81,11 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
         if (restart) {
           channel.push(...restart.channel);
-          for (const [name, bytes] of restart.ready) first.readyBytes.set(name, Buffer.from(bytes, 'base64'));
-          await first.provider.move(await first.provider.folder(first.setup.ready.id), first.setup.destination.archiveParent);
+          for (const [index, saved] of restart.packages.entries()) {
+            const { setup, provider, readyBytes } = state.fixtures[index];
+            for (const [name, bytes] of saved.ready) readyBytes.set(name, Buffer.from(bytes, 'base64'));
+            if (saved.archived) await provider.move(await provider.folder(setup.ready.id), setup.destination.archiveParent);
+          }
         }
         const providers = new Map<string, ReturnType<typeof harness>>();
         const created = new Map(state.fixtures.map(({ setup }) => [keyOf(setup), [] as string[]]));
@@ -296,6 +299,35 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               return { id: 'standing-attempt-' + setup.company, validFrom: clock - 10, expiresAt: clock + 30_000 };
             },
           });
+          async function replayInNewProcess() {
+            const packages = await Promise.all(packageFixtures.map(async ({ setup, readyBytes, provider }) => ({
+              ready: [...readyBytes].map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]),
+              archived: (await provider.folder(setup.ready.id)).parent === setup.destination.archiveParent,
+            })));
+            await allocation.close();
+            try {
+              await writeFile(join(directory, 'standing-replay.json'),
+                JSON.stringify({ time, dbDirectory, channel, packages }), { mode: 0o600 });
+              await promisify(execFile)(process.execPath, ['node_modules/vitest/vitest.mjs', 'run',
+                '--config', 'vitest.node.config.mts', 'test/standing-operator.node.spec.ts', '-t', scenario],
+              { env: { ...process.env, VAW55_REPLAY_FIXTURE: directory }, timeout: 45_000 });
+            } finally {
+              allocation = await openLocalDatabase(dbDirectory, true);
+            }
+          }
+          if (restart && scenario === 'standing guard isolation') {
+            const result = await run();
+            expect(result).toEqual(expect.arrayContaining([
+              expect.objectContaining({ key: keyOf(first.setup), state: 'held', reason: 'STANDING_ADMISSION_CHANGED' }),
+              expect.objectContaining({ key: keyOf(last.setup), state: 'awaiting_editor' }),
+            ]));
+            expect(providers.has(keyOf(first.setup))).toBe(false);
+            expect(first.effects().archive).toBe(0);
+            expect(providers.get(keyOf(last.setup))?.writes()).toBe(0);
+            expect([...created.values()].flat()).toEqual([]);
+            expect(channel).toEqual(restart.channel);
+            return;
+          }
           if (restart) {
             expect(await run()).toContainEqual(expect.objectContaining({ key: keyOf(first.setup), state: 'awaiting_editor' }));
             expect(providers.get(keyOf(first.setup))?.writes()).toBe(0);
@@ -339,8 +371,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             changedInventory = true;
             expect(await run()).toContainEqual(held);
             changedInventory = false;
-            await allocation.close();
-            allocation = await openLocalDatabase(dbDirectory, true);
+            await replayInNewProcess();
             expect(await run()).toContainEqual(held);
             expect(await readStagingReadyRow(allocation.db, firstKey)).toMatchObject({ state: 'ready' });
             expect(providers.get(firstKey)?.writes()).toBe(0);
@@ -367,17 +398,9 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           const writes = [...providers.values()].map(provider => provider.writes());
           const previousReads = candidateReads;
           brokenInventory = false;
-          await allocation.close();
-          try {
-            if (count === 1) {
-              const snapshot = { time, dbDirectory, channel,
-                ready: [...first.readyBytes].map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]) };
-              await writeFile(join(directory, 'standing-replay.json'), JSON.stringify(snapshot), { mode: 0o600 });
-              await promisify(execFile)(process.execPath, ['node_modules/vitest/vitest.mjs', 'run',
-                '--config', 'vitest.node.config.mts', 'test/standing-operator.node.spec.ts', '-t', 'standing singleton'],
-              { env: { ...process.env, VAW55_REPLAY_FIXTURE: directory }, timeout: 45_000 });
-            }
-          } finally {
+          if (count === 1) await replayInNewProcess();
+          else {
+            await allocation.close();
             allocation = await openLocalDatabase(dbDirectory, true);
           }
           const replay = await run();
