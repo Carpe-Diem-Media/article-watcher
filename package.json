@@ -9,7 +9,9 @@
     "test": "vitest",
     "test:offline": "vitest --config vitest.node.config.mts",
     "cf-typegen": "wrangler types",
-    "e2e:external": "node scripts/external-e2e.mjs"
+    "e2e:external": "node scripts/external-e2e.mjs",
+    "verify:fast": "tsc --noEmit && vitest run && vitest run --config vitest.node.config.mts --maxWorkers=2 test/routing-policy.node.spec.ts test/routing-d1.node.spec.ts",
+    "verify:full": "tsc --noEmit && php -l wordpress/qa/vaw-20-promotional-cta-preview.php && vitest run && vitest run --config vitest.node.config.mts --maxWorkers=2"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",

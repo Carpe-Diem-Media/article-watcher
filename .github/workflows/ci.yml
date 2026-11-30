@@ -6,12 +6,88 @@ on:
   pull_request:
     branches: [main]
 
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: Offline shards for a benchmark run
+        type: choice
+        options: ['2', '4', '6', '8']
+        default: '4'
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: TypeScript and Vitest
+  discover:
+    name: Discover test inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+      - name: Allocate integration tests
+        id: plan
+        env:
+          SHARDS: ${{ inputs.shards || '4' }}
+        run: node scripts/ci-evidence.mjs plan "$SHARDS"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-${{ github.run_attempt }}
+          path: ci-plan/plan.json
+          if-no-files-found: error
+          retention-days: 14
+  syntax:
+    name: TypeScript and PHP syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+      - run: npm exec -- tsc --noEmit
+      - run: php -l wordpress/qa/vaw-20-promotional-cta-preview.php
+
+  worker:
+    name: Worker Vitest
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-${{ github.run_attempt }}
+          path: ci-plan
+      - run: node scripts/ci-evidence.mjs run worker
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: evidence-worker-${{ github.run_attempt }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  offline:
+    name: Integration ${{ matrix.shard }}
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.discover.outputs.shards) }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -19,21 +95,57 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      - uses: ./.github/actions/ci-node
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Install dependencies
-        run: npm ci
-      - name: Check types
-        run: npx tsc --noEmit
-      - name: Check QA snippet syntax
-        run: php -l wordpress/qa/vaw-20-promotional-cta-preview.php
-      - name: Run tests
-        run: npm test -- --run
-      - name: Run offline editorial tests on Node
-        run: npm run test:offline -- --run
+          name: plan-${{ github.run_attempt }}
+          path: ci-plan
+      - name: Record runner capacity
+        run: |
+          nproc
+          free -m
+          node -p 'require("node:os").availableParallelism()'
+      - name: Run isolated integration files
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: /usr/bin/time -v node scripts/ci-evidence.mjs run "$SHARD"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: evidence-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ci-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: TypeScript and Vitest
+    if: ${{ always() }}
+    needs: [discover, syntax, worker, offline, secrets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every mandatory job
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            const results = JSON.parse(process.env.RESULTS);
+            assert.equal(results.length, 5);
+            assert(results.every(result => result === "success"), JSON.stringify(results));
+          '
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-${{ github.run_attempt }}
+          path: ci-plan
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: evidence-*-${{ github.run_attempt }}
+          path: ci-reports
+      - run: node scripts/ci-evidence.mjs verify
 
   secrets:
     name: Gitleaks
