@@ -107,7 +107,7 @@ export async function runStandingStage(args) {
   let connection;
   let lock;
   try {
-    if (args.length !== 4 || !isAbsolute(modulePath) || await realpath(modulePath) !== modulePath ||
+    if (args.length !== 4 || !isAbsolute(modulePath) ||
         git('status', '--porcelain', '--untracked-files=no').trim() ||
         git('ls-files', '--others', '--', 'src', 'scripts').trim()) throw Error();
     const pin = { path, digest, databaseId, sourceSha: git('rev-parse', 'HEAD').trim() };
@@ -118,6 +118,7 @@ export async function runStandingStage(args) {
     if (ownerDigest(policySource) !== policy.sourceDigest) throw Error();
     const parsed = parsePolicy(policySource, policy.site);
     if (parsed.revision !== policy.revision || (await policyIdentity(parsed)).digest !== policy.digest) throw Error();
+    if (await realpath(modulePath) !== modulePath) throw Error();
     const info = await lstat(modulePath);
     if (!modulePath.endsWith('.mjs') || !info.isFile() || info.nlink !== 1 ||
         info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600) throw Error();
