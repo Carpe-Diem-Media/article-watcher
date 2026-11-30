@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image';
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean;
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -103,21 +103,26 @@ export async function createPinnedRouteFixture(options?: {
   const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + companySuffix };
   const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + companySuffix };
   const archiveParent = 'fixture-archive-sponsored-001' + companySuffix;
+  const approvedCtaLines = options?.discoveryMediaCount === 0 && !options.featuredCtaWithoutMedia
+    ? ctaLines.map(line => line === 'CTA beeld: featured' ? 'CTA beeld: none' : line)
+    : ctaLines;
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
-    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...ctaLines,
+    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...approvedCtaLines,
   ].join('\n'));
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
   const imageBytes = options?.invalidContent === 'image' ? Uint8Array.of(1, 2, 3) : Uint8Array.from(rawImage);
   const article = { id: 'fixture-article-001' + suffix, name: 'sponsor-article.txt', bytes: options?.invalidContent === 'article' ? new TextEncoder().encode('Incomplete article') : articleBytes };
   const image = { id: 'fixture-image-001' + suffix, name: 'sponsor-image.png', bytes: imageBytes };
-  const originals = [article, image].map(file => ({
+  const media = options?.discoveryMediaCount === 0 ? [] : options?.discoveryMediaCount === 2
+    ? [image, { ...image, id: image.id + '-extra', name: 'client alternative.png' }] : [image];
+  const originals = [article, ...media].map(file => ({
     id: file.id, name: file.name, parent: raw.id, etag: 'fixture-source-etag-' + file.id,
     size: file.bytes.length, sha256: hash(file.bytes),
   }));
-  const featured = { sourceId: image.id };
-  const submission = { companyId: company, jobId: job, article, media: [image], featured };
+  const featured = media.length ? { sourceId: image.id } : { waiver: 'Fixture approval without featured media' };
+  const submission = { companyId: company, jobId: job, article, media, featured };
   const sourceRevision = canonicalEditorialRevision(submission);
   const companyId = 'fixture-company-folder-' + company;
   const location = {
@@ -216,7 +221,7 @@ export async function createPinnedRouteFixture(options?: {
     decision: 'fixture-setup-approval', admissionMode: 'route-aware-v2', sourceSha: 'a'.repeat(40),
     operator: 'fixture-operator', databaseId, company, job, raw, ready, originals, featured,
     editorialRevision: sourceRevision, evaluatedAt: Date.parse('2026-11-25T00:00:00Z'), editor: 'fixture-editor',
-    language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: ctaLines } },
+    language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: approvedCtaLines } },
     destination: { tenant, site: spSite, drive, archiveParent, wpOrigin: site.origin, wpEndpoint: site.endpoint,
       category, databaseFingerprint: site.databaseFingerprint, uploadsFingerprint: site.uploadsFingerprint,
       team: 'fixture-team', channel: 'fixture-channel', mode: 'workflows-webhook' },
@@ -235,7 +240,7 @@ export async function createPinnedRouteFixture(options?: {
     },
   };
   const routing = new RoutePackages(db, policies, intake, routeAuthority);
-  const originalBytes = new Map([[article.id, article.bytes], [image.id, image.bytes]]);
+  const originalBytes = new Map([article, ...media].map(file => [file.id, file.bytes]));
   const readyBytes = new Map<string, Uint8Array>();
   let checkpoint: ProducerCheckpoint | null = null;
   let producerBusy = false;

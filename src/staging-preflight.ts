@@ -20,7 +20,7 @@ const loopbackPort = Number(new URL(stagingOrigin).port);
 const sha = /^[a-f0-9]{64}$/;
 const lanes = ['00-raw-unedited', '01-ready-for-wp', '02-drafts-created'] as const;
 type Lane = typeof lanes[number];
-type Item = {
+export type Item = {
   id: string; name: string; eTag: string; size?: number; folder?: object; file?: object;
   parentReference?: { id: string; driveId: string };
 };
@@ -166,7 +166,7 @@ function canonicalGraphPath(path: string): string | undefined {
   }
 }
 
-class GraphRead {
+export class GraphRead {
   constructor(private readonly request: typeof fetch) {}
 
   private async get(url: string, redirect: 'error' | 'manual' = 'error') {

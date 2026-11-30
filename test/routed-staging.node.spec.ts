@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { openApprovedSupervisedBinding, reportSupervisedResult, summarizeSupervisedQualifications } from '../scripts/supervised-operator.mjs';
+import { openApprovedSupervisedBinding, reportSupervisedResult, runSupervisedDiscovery, summarizeSupervisedQualifications } from '../scripts/supervised-operator.mjs';
 import { preparedArticleKey } from '../src/article-pipeline';
 import { fixtureWebhook, harness, providerKey } from './support/dispatch-transport-fixture';
 import type { Manifest } from '../src/local-article-journey';
@@ -1486,7 +1486,7 @@ it.each([
   ['lost scanner exclusion', 2], ['lost staging containment', 2],
   ['single company', 1], ['three companies', 3], ['six companies', 6], ['repeated company', 3],
   ['independent failure', 3], ['same local job', 2], ['missing mapping', 2], ['invalid READY', 2], ['shared admission failure', 2],
-  ['invalid content', 4], ['missing source', 2],
+  ['invalid content', 4], ['missing source', 2], ['discovery', 3], ['discovery waiver with featured CTA', 1],
 ] as const)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
   const previous = fixtures;
   await withPassStore(async directory => {
@@ -1495,8 +1495,12 @@ it.each([
     try {
       fixtures = [];
       for (let index = 0; index < count; index++) {
-        fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: count,
-          repeatCompany: scenario === 'repeated company', localJob: scenario === 'same local job' ? 'advert-001' : undefined, db: allocation.db,
+        fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
+          repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
+          localJob: scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
+          discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
+            scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
+          featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
           invalidContent: scenario === 'invalid content' ? (['article', 'image'] as const)[index] : undefined }));
       }
       const first = fixtures[0];
@@ -1742,6 +1746,251 @@ it.each([
         expect(providers.size).toBe(0);
         expect(uploadSessions).toBe(0);
         d1Failure = undefined;
+      }
+      if (scenario === 'legacy pair') {
+        const request = vi.fn<typeof fetch>();
+        const legacy = await createSupervisedOperator({ ...host, discoveryGraph: {
+          tenant: first.setup.destination.tenant, request,
+        } });
+        await expect(legacy.discoverAndQualify())
+          .rejects.toThrow('SUPERVISED_OPERATOR_SCOPE_INVALID');
+        expect(request).not.toHaveBeenCalled();
+      }
+      if (scenario === 'discovery waiver with featured CTA') {
+        const discoveryOperator = await createSupervisedOperator({ ...host, discoveryGraph: graphTransport(first) });
+        const result = await discoveryOperator.discoverAndQualify();
+        expect(result.jobs).toEqual([expect.objectContaining({
+          key: keyOf(first.setup), state: 'held', reason: 'CTA_FEATURED_MEDIA_REQUIRED',
+        })]);
+        await expect(discoveryOperator.prepare(first.setup.company, first.setup.job)).rejects.toThrow();
+        expect(uploadSessions).toBe(0);
+        return;
+      }
+      if (scenario === 'discovery') {
+        const additional = await createPinnedRouteFixture({
+          slot: 'first', batchIndex: 3, batchSize: 4, discoveryMediaCount: 2, db: allocation.db,
+        });
+        fixtures.push(additional);
+        const extra = graphNamespace(additional.setup);
+        const siteGraph = graphTransport(first);
+        const rootListing = '/items/' + graphNamespace(first.setup).rootId + '/children';
+        const firstLaneListing = '/items/' + first.setup.raw.parent + '/children';
+        const peerLaneListing = '/items/' + jobs[1].setup.raw.parent + '/children';
+        const invalidJobListing = '/items/' + last.setup.raw.id + '/children';
+        let failure: 'auth' | 'network' | 'pagination' | 'namespace' | undefined;
+        let invalidInventory = true;
+        let changedRevision = false;
+        let followedPage = false;
+        let hideApproved = false;
+        let hideUnknown = false;
+        const source: NonNullable<SupervisedOperatorBinding['discoveryGraph']> = {
+          tenant: siteGraph.tenant,
+          async request(url, init) {
+            expect(init?.method).toBe('GET');
+            const parsed = new URL(String(url));
+            const path = parsed.pathname;
+            expect(parsed.origin).toBe('https://graph.microsoft.com');
+            if (path.endsWith(peerLaneListing)) {
+              if (failure === 'auth') return new Response(null, { status: 401 });
+              if (failure === 'network') throw new Error('injected discovery network failure');
+              if (failure === 'pagination') return Response.json({ value: [],
+                '@odata.nextLink': 'https://unapproved.example/v1.0/drives/fixture-drive/items/other/children' });
+            }
+            const candidate = fixtures.find(({ setup }) =>
+              [setup.raw.id, graphNamespace(setup).companyId, setup.raw.parent]
+                .some(id => path.split('/').includes(id)));
+            const response = await (candidate ? graphTransport(candidate) : siteGraph).request(url, init);
+            if (!path.endsWith('/children')) return response;
+            const { value } = await response.json() as { value: Array<Record<string, unknown>> };
+            if (path.endsWith(rootListing)) {
+              if (!hideUnknown) value.push({ id: 'unknown-company-folder', name: 'unknown-company', eTag: 'unknown-company-etag',
+                folder: {}, parentReference: { id: graphNamespace(first.setup).rootId, driveId: first.setup.destination.drive } });
+              if (failure === 'namespace') value[0].parentReference = { id: 'wrong-parent', driveId: 'wrong-drive' };
+            }
+            if (path.endsWith(invalidJobListing) && invalidInventory) value[1].name = 'unsupported-image.bin';
+            if (path.endsWith('/items/' + first.setup.raw.id + '/children') && changedRevision) value[0].eTag = 'changed';
+            if (hideApproved && (path.endsWith(firstLaneListing) || path.endsWith(peerLaneListing)))
+              return Response.json({ value: [] });
+            if (path.endsWith(firstLaneListing)) {
+              if (parsed.search) {
+                followedPage = true;
+                return Response.json({ value: value.slice(1) });
+              }
+              return Response.json({ value: value.slice(0, 1), '@odata.nextLink': parsed.href + '?$skiptoken=second' });
+            }
+            return Response.json({ value });
+          },
+        };
+        const discover = async (discoveryGraph: typeof source) =>
+          (await createSupervisedOperator({ ...host, discoveryGraph })).discoverAndQualify();
+        const runDiscovery = async (discoveryGraph: typeof source) =>
+          runSupervisedDiscovery(await createSupervisedOperator({ ...host, discoveryGraph }));
+        for (const [kind, reason] of [
+          ['auth', 'GRAPH_READ_PERMISSION_MISSING'], ['network', 'injected discovery network failure'],
+          ['pagination', 'GRAPH_PAGINATION_INCOMPLETE'], ['namespace', 'DISCOVERY_NAMESPACE_MISMATCH'],
+        ] as const) {
+          failure = kind;
+          await expect(discover(source)).rejects.toThrow(reason);
+          expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
+        }
+        failure = undefined;
+        for (const withdrawal of ['stop_before_metadata', 'replace_before_next_page'] as const) {
+          const requests: string[] = [];
+          let revoked = false;
+          try {
+            const result = await runDiscovery({
+              ...source,
+              async request(url, init) {
+                const parsed = new URL(String(url));
+                requests.push(parsed.pathname + parsed.search);
+                const response = await source.request(url, init);
+                if (!revoked && (withdrawal === 'stop_before_metadata'
+                  ? requests.length === 1 : parsed.pathname.endsWith(firstLaneListing) && !parsed.search)) {
+                  expect(response.ok).toBe(true);
+                  if (withdrawal === 'stop_before_metadata') await writeFile(stop, '');
+                  else await writeFile(file, bytes + ' ');
+                  revoked = true;
+                }
+                return response;
+              },
+            });
+            expect(result).toEqual({ status: 'BLOCKED', stage: 'discover', reason: 'SHARED_DISCOVERY_FAILURE' });
+            expect(revoked).toBe(true);
+            if (withdrawal === 'stop_before_metadata') {
+              expect(requests).toEqual(['/v1.0/sites/' + first.setup.destination.site + '/drive']);
+            } else {
+              expect(requests.at(-1)).toBe('/v1.0/drives/' + first.setup.destination.drive + firstLaneListing);
+            }
+            expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toEqual([]);
+          } finally {
+            await rm(stop, { force: true });
+            await writeFile(file, bytes);
+          }
+        }
+        await expect(discover({ ...source, tenant: 'wrong-tenant' }))
+          .rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        const firstScan = await discover(source);
+        expect(followedPage).toBe(true);
+        expect(firstScan.unboundCompanies).toEqual(expect.arrayContaining([
+          expect.objectContaining({ name: 'unknown-company', reason: 'DISCOVERY_UNKNOWN_COMPANY' }),
+          expect.objectContaining({ name: additional.setup.company, reason: 'DISCOVERY_COMPANY_NAMESPACE_UNBOUND' }),
+        ]));
+        expect(firstScan.jobs).toHaveLength(3);
+        expect(jobs[0].setup.inputs.cta?.lines).toContain('CTA beeld: none');
+        expect(jobs[1].setup.inputs.cta?.lines).toContain('CTA beeld: featured');
+        for (const { setup } of jobs.slice(0, 2)) expect(firstScan.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(setup), state: 'qualified', category: setup.destination.category, parent: 82001,
+          approvedSourceRevision: setup.editorialRevision, approvedArticleId: setup.originals[0].id,
+          approvedFeatured: setup.featured,
+        }));
+        expect(firstScan.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(last.setup), state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID',
+        }));
+        const expanded = { ...source, companies: [{
+          company: additional.setup.company, companyId: extra.companyId, rawParentId: additional.setup.raw.parent,
+        }] };
+        invalidInventory = false;
+        const run = await runDiscovery(expanded);
+        expect(run.status).toBe('PARTIAL');
+        expect(reportSupervisedResult(run, vi.fn())).toBe(0);
+        if (!('jobs' in run)) throw new Error('Discovery results missing');
+        const next = run;
+        const revived = next.jobs.find(item => item.key === keyOf(last.setup));
+        expect(revived).toMatchObject({ state: 'held', reason: 'DISCOVERY_RAW_INVENTORY_INVALID' });
+        await expect(operator.prepare(last.setup.company, last.setup.job)).rejects.toThrow();
+        expect(next.jobs).toContainEqual(expect.objectContaining({ key: keyOf(last.setup), state: 'held' }));
+        expect(next.jobs).toContainEqual(expect.objectContaining({
+          key: keyOf(additional.setup), state: 'awaiting_approval', mediaSelection: 'ambiguous',
+        }));
+        expect(next.unboundCompanies.map(item => item.name)).toEqual(['unknown-company']);
+        const replay = await discover(expanded);
+        expect(replay.jobs).toHaveLength(4);
+        expect(replay.jobs.filter(item => item.state === 'approved_match')).toHaveLength(2);
+        expect(replay.jobs.map(item => item.key)).toEqual(next.jobs.map(item => item.key));
+        expect(new Set(replay.jobs.map(item => item.key)).size).toBe(4);
+        const before = replay.jobs.find(item => item.key === keyOf(first.setup));
+        changedRevision = true;
+        const stale = (await discover(expanded)).jobs.find(item => item.key === keyOf(first.setup));
+        expect(stale).toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+        expect(stale && 'inventoryRevision' in stale && stale.inventoryRevision)
+          .not.toBe(before && 'inventoryRevision' in before && before.inventoryRevision);
+        expect((await readdir(directory)).filter(name => name.endsWith('.initialPass.json'))).toHaveLength(3);
+        changedRevision = false;
+        expect((await discover(expanded)).jobs.find(item => item.key === keyOf(first.setup)))
+          .toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_SOURCE_MISMATCH' });
+        await expect(operator.prepare(first.setup.company, first.setup.job)).rejects.toThrow();
+        expect(uploadSessions).toBe(0);
+        expect(drafts.size).toBe(0);
+        expect(channel).toEqual([]);
+        expect(await readFile(file, 'utf8')).toBe(bytes);
+        const marker = join(directory, 'unexpected-discovery-call');
+        const modulePath = join(directory, 'discovery-binding.mjs');
+        async function openDiscoveryModule(capability: string, suffix: number) {
+          const moduleBytes = `import { writeFileSync } from 'node:fs';
+            export function openSupervisedBinding() { return { discoveryGraph: ${capability} }; }`;
+          const path = modulePath + suffix + '.mjs';
+          await writeFile(path, moduleBytes, { mode: 0o600 });
+          const candidate = JSON.stringify({ ...record, bindingDigest: hash(moduleBytes) });
+          await writeFile(file, candidate);
+          const pin = { ...approval, digest: hash(candidate) };
+          try { return await openApprovedSupervisedBinding(pin, path, 'discover'); }
+          finally { await writeFile(file, bytes); }
+        }
+        const graphCapability = `{ tenant: ${JSON.stringify(source.tenant)}, request: () => {
+          writeFileSync(${JSON.stringify(marker)}, 'unexpected'); throw new Error('unexpected request');
+        }`;
+        await expect(openDiscoveryModule('undefined', 0)).rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        await expect(openDiscoveryModule('{ tenant: "wrong", request: null }', 1)).rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        await expect(openDiscoveryModule(graphCapability + ', companies: "malformed" }', 2))
+          .rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        await expect(openDiscoveryModule(graphCapability + ', companies: ' + JSON.stringify([{
+          company: first.setup.company, companyId: graphNamespace(first.setup).companyId, rawParentId: 'wrong-lane',
+        }]) + ' }', 3)).rejects.toThrow('DISCOVERY_NAMESPACE_MISMATCH');
+        expect(await readdir(directory)).not.toContain('unexpected-discovery-call');
+        const fixtureTransport = vi.fn(source.request);
+        vi.stubGlobal('__vaw54DiscoveryFixtureTransport', fixtureTransport);
+        try {
+          const connection = await openDiscoveryModule(`{ tenant: ${JSON.stringify(source.tenant)},
+            request: (...args) => globalThis.__vaw54DiscoveryFixtureTransport(...args) }`, 4);
+          const fromPinnedBinding = await runDiscovery(connection.discoveryGraph);
+          expect(fromPinnedBinding.status).toBe('PARTIAL');
+          expect(fixtureTransport).toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
+        const heldReplay = await runDiscovery(expanded);
+        expect(heldReplay.status).toBe('PARTIAL');
+        expect(reportSupervisedResult(heldReplay, vi.fn())).toBe(0);
+        hideApproved = true;
+        hideUnknown = true;
+        const awaiting = await runDiscovery(expanded);
+        expect(awaiting.status).toBe('PARTIAL');
+        expect('jobs' in awaiting && awaiting.jobs.filter(item => item.state === 'awaiting_approval'))
+          .toEqual([expect.objectContaining({ key: keyOf(additional.setup), mediaSelection: 'ambiguous' })]);
+        expect(reportSupervisedResult(awaiting, vi.fn())).toBe(0);
+        const noWork = await runDiscovery(source);
+        // The additional policy company is still visible but has no reviewed discovery namespace.
+        expect(noWork.status).toBe('PARTIAL');
+        const empty = await runDiscovery({
+          ...source,
+          async request(url, init) {
+            const response = await source.request(url, init);
+            if (!new URL(String(url)).pathname.endsWith(rootListing)) return response;
+            const listing = await response.json() as { value: { id: string }[] };
+            return Response.json({ value: listing.value.filter(item => item.id !== extra.companyId) });
+          },
+        });
+        expect(empty.status).toBe('NO_WORK');
+        expect(reportSupervisedResult(empty, vi.fn())).toBe(0);
+        hideApproved = false;
+        expect((await discover(expanded)).jobs.find(item => item.key === keyOf(jobs[1].setup)))
+          .toMatchObject({ state: 'held', reason: 'DISCOVERY_APPROVED_JOB_NOT_FOUND' });
+        await expect(operator.handoff(jobs[1].setup.company, jobs[1].setup.job, {
+          id: 'held-replay', validFrom: clock, expiresAt: clock + 30_000,
+        })).rejects.toThrow();
+        failure = 'auth';
+        const blocked = await runDiscovery(expanded);
+        expect(blocked).toMatchObject({ status: 'BLOCKED', reason: 'SHARED_DISCOVERY_FAILURE' });
+        expect(reportSupervisedResult(blocked, vi.fn())).toBe(1);
+        return;
       }
       const initial = await operator.qualifyInitial();
       if (scenario === 'single company') {
