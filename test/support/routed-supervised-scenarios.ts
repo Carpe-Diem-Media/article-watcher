@@ -103,6 +103,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         });
         let taxonomyFailure: Error | undefined;
         let blockStaging = false;
+        let withdrawFirstHandoff = false;
         let gate: { phase: string; entered(): void; release: Promise<void>; triggered: boolean } | undefined;
         async function concurrently<T>(phase: string, firstCall: () => Promise<T>, secondCall: () => Promise<T>,
           competingCall: () => Promise<T>) {
@@ -169,6 +170,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           }),
           async verifyStaging(phase, setups) {
             if (stagingLost || blockStaging) throw new Error(scenario);
+            if (scenario === 'standing guard isolation' && phase === 'draft' &&
+                keyOf(setups[0]) === keyOf(first.setup)) withdrawFirstHandoff = true;
             if (gate?.phase === phase && !gate.triggered && keyOf(setups[0]) === keyOf(first.setup)) {
               gate.triggered = true;
               gate.entered();
@@ -267,11 +270,11 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               const { company, job, raw, ready, originals, editorialRevision, ...setup } = fixture.setup;
               const observed = await fixture.intake.readSource();
               const { featured: _priorSelection, ...submission } = observed.submission;
-              if (changedInventory) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
+              if (changedInventory && candidate.key === keyOf(first.setup)) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
               return { setup, namespace: graphNamespace(fixture.setup), observed: { ...observed, submission } };
             },
-            async handoffGrant(setup) {
-              if (handoffDenied) return null;
+            async handoffGrant(setup, attempt) {
+              if (handoffDenied || (withdrawFirstHandoff && attempt && keyOf(setup) === keyOf(first.setup))) return null;
               if (!providers.has(keyOf(setup))) {
                 const fixture = find(setup);
                 const row = (await readStagingReadyRow(db, keyOf(setup)))!;
@@ -315,9 +318,40 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             expect(providers.size).toBe(0);
             handoffDenied = false;
           }
+          if (scenario === 'standing guard isolation') {
+            const firstKey = keyOf(first.setup);
+            const peerKey = keyOf(last.setup);
+            expect(await run()).toEqual(expect.arrayContaining([
+              expect.objectContaining({ key: firstKey, state: 'held', reason: 'HANDOFF_GRANT_DENIED' }),
+              expect.objectContaining({ key: peerKey, state: 'awaiting_editor' }),
+            ]));
+            expect(await readStagingReadyRow(allocation.db, firstKey)).toMatchObject({ state: 'ready' });
+            expect(providers.get(firstKey)?.writes()).toBe(0);
+            expect(first.effects().archive).toBe(0);
+            expect(withdrawFirstHandoff).toBe(true);
+            const readClaim = () => allocation.db.prepare(
+              "SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'",
+            ).bind(firstKey).first<string>('evidence');
+            const claim = await readClaim();
+            expect(claim).toEqual(expect.any(String));
+            withdrawFirstHandoff = false;
+            const held = expect.objectContaining({ key: firstKey, state: 'held', reason: 'STANDING_ADMISSION_CHANGED' });
+            changedInventory = true;
+            expect(await run()).toContainEqual(held);
+            changedInventory = false;
+            await allocation.close();
+            allocation = await openLocalDatabase(dbDirectory, true);
+            expect(await run()).toContainEqual(held);
+            expect(await readStagingReadyRow(allocation.db, firstKey)).toMatchObject({ state: 'ready' });
+            expect(providers.get(firstKey)?.writes()).toBe(0);
+            expect(first.effects().archive).toBe(0);
+            expect(channel).toHaveLength(1);
+            expect(await readClaim()).toBe(claim);
+            return;
+          }
           const result = await run();
           for (const company of deniedCompanies) expect(result).toContainEqual(expect.objectContaining({
-            company, state: 'held', reason: 'STANDING_GRANT_DENIED',
+            company, state: 'pending', reason: 'STANDING_GRANT_DENIED',
           }));
           expect(result).toContainEqual(expect.objectContaining({
             company: 'unknown-company', state: 'held', reason: 'DISCOVERY_UNKNOWN_COMPANY',

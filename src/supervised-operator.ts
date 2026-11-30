@@ -69,6 +69,9 @@ class JobQualificationError extends Error {}
 class StandingGrantDenied extends JobQualificationError {
   constructor() { super('STANDING_GRANT_DENIED'); }
 }
+class HandoffGrantDenied extends Error {
+  constructor() { super('HANDOFF_GRANT_DENIED'); }
+}
 class StagePrerequisiteError extends Error {}
 
 const contentError = (error: unknown) => error instanceof AdvertorialContentError ? 'ARTICLE_CONTENT_INVALID' :
@@ -162,8 +165,9 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
   const scan = await discoverRoutedJobs(binding.target, binding.rootId, permitted, binding.discoveryGraph);
   const outcomes: { key: string | null; state: string; reason?: string; company?: string }[] = [];
   for (const item of scan.unboundCompanies) {
-    outcomes.push({ key: null, company: item.name, state: 'held', reason: configured.some(config => config.company === item.name)
-      ? 'STANDING_GRANT_DENIED' : 'DISCOVERY_UNKNOWN_COMPANY' });
+    const registered = configured.some(config => config.company === item.name);
+    outcomes.push({ key: null, company: item.name, state: registered ? 'pending' : 'held',
+      reason: registered ? 'STANDING_GRANT_DENIED' : 'DISCOVERY_UNKNOWN_COMPANY' });
   }
   if (!(await new PolicyStore(binding.db, authority.policy.site).active())) await operator.installPolicy();
   const active = await operator.activePolicy();
@@ -181,7 +185,7 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
     const scope = namespaceFor(company);
     const grant = await currentStandingGrant(currentConfig(company.company, scope), scope, binding.now());
     if (!grant) {
-      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      outcomes.push({ key: candidate.key, state: 'pending', reason: 'STANDING_GRANT_DENIED' });
       continue;
     }
     let read;
@@ -197,7 +201,7 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
     const config = currentConfig(company.company, scope);
     const checked = await currentStandingGrant(config, scope, binding.now(), 'qualification');
     if (checked?.digest !== grant.digest) {
-      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      outcomes.push({ key: candidate.key, state: 'pending', reason: 'STANDING_GRANT_DENIED' });
       continue;
     }
     const derived = await deriveStandingIntake(config, scope, binding.now(), candidate,
@@ -239,7 +243,7 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
     };
     const latest = await currentStandingGrant(currentConfig(company.company, scope), scope, binding.now(), 'qualification');
     if (latest?.digest !== grant.digest) {
-      outcomes.push({ key: candidate.key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      outcomes.push({ key: candidate.key, state: 'pending', reason: 'STANDING_GRANT_DENIED' });
       continue;
     }
     current.set(candidate.key, { digest: grant.digest, namespace: scope, rawETag: candidate.folder.etag });
@@ -251,9 +255,9 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
     const { setup } = job;
     const result = initial[index];
     const key = jobKey(setup);
-    if (result.state === 'held' || !await standing.authorized(setup, 'preparation')) {
+    if (result.state !== 'qualified' || !await standing.authorized(setup, 'preparation')) {
       initialHolds.add(key);
-      outcomes.push(result.state === 'held' ? result : { key, state: 'held', reason: 'STANDING_GRANT_DENIED' });
+      outcomes.push(result.state !== 'qualified' ? result : { key, state: 'pending', reason: 'STANDING_GRANT_DENIED' });
       continue;
     }
     try {
@@ -277,7 +281,7 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
     }
     const attempt = await binding.handoffGrant(setup);
     if (!attempt) {
-      outcomes.push({ key: result.key, state: 'held', reason: 'HANDOFF_GRANT_DENIED' });
+      outcomes.push({ key: result.key, state: 'pending', reason: 'HANDOFF_GRANT_DENIED' });
       continue;
     }
     try {
@@ -286,8 +290,10 @@ export async function runOfflineStandingOperator(binding: OfflineStandingOperato
       outcomes.push({ key: result.key, state: handoff.value.outcome === 'archived' ? 'awaiting_editor' : 'held',
         reason: handoff.value.outcome });
     } catch (error) {
-      if (!(error instanceof StandingGrantDenied)) throw error;
-      outcomes.push({ key: result.key, state: 'held', reason: error.message });
+      // The WordPress adapter preserves pre-mutation guard denials as the cause of a review error.
+      const denial = error instanceof Error && error.cause instanceof HandoffGrantDenied ? error.cause : error;
+      if (!(denial instanceof StandingGrantDenied || denial instanceof HandoffGrantDenied)) throw error;
+      outcomes.push({ key: result.key, state: 'held', reason: denial.message });
     }
   }
   return outcomes;
@@ -435,13 +441,13 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     await observe(observationPhase, setup);
     await assertActive();
     if (standing && !await standing.authorized(setup, 'qualification'))
-      return { key, state: 'held' as const, reason: 'STANDING_GRANT_DENIED' };
+      return { key, state: 'pending' as const, reason: 'STANDING_GRANT_DENIED' };
     const prior = await load<T>(phase, key);
     if (standing && prior?.state === 'qualified' && phase === 'initialPass') {
       const admitted = jobs.find(job => jobKey(job.setup) === key)!;
       const route = prior.evidence as PackageRoute;
       if (route.intakeAuthorityDigest !== await sha256(bindingIdentity(admitted.intake)))
-        return { key, state: 'held' as const, reason: 'STANDING_ADMISSION_CHANGED' };
+        return holdDiscoveredKey(key, 'STANDING_ADMISSION_CHANGED');
     }
     if (prior) return historicalOnReplay && prior.state === 'qualified'
       ? { key, state: 'historical' as const, qualifiedAt: prior.qualifiedAt } : prior;
@@ -461,7 +467,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     await assertActive();
     if (outcome.state === 'pending') return outcome;
     if (standing && !await standing.authorized(setup, 'qualification'))
-      return { key, state: 'held' as const, reason: 'STANDING_GRANT_DENIED' };
+      return { key, state: 'pending' as const, reason: 'STANDING_GRANT_DENIED' };
     await saveEvidence(jobSlot(key), phase, outcome);
     return outcome;
   }
@@ -789,7 +795,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       async assertCurrent(effect) {
         requireScope(!(readOnly && effect));
         if (standing) {
-          requireScope(isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt));
+          if (!isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt)) throw new HandoffGrantDenied();
           if (!await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
         }
         if (effect) await observe(effect, job.setup);
@@ -802,7 +808,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
           isDeepStrictEqual(subject.entry.setup, job.setup) && subject.entry.manifestDigest === evidence.manifestDigest);
         await currentApproval();
         if (standing) {
-          requireScope(isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt));
+          if (!isDeepStrictEqual(await standing.handoffGrant(job.setup, attempt), attempt)) throw new HandoffGrantDenied();
           if (!await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
         }
       },

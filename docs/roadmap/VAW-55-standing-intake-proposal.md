@@ -7,3 +7,5 @@ A grant permits intake only while the configuration enables the company, the gra
 The fixture grant may permit selection of the single eligible image or record a no-image waiver. Multiple images require explicit selection, and a featured CTA requires selected media. Existing routing policy resolves categories and campaigns. The existing handoff grant separately authorizes draft, Teams and archive effects.
 
 Run the isolated fixture with Node 24 and `npm run test:offline -- run test/standing-operator.node.spec.ts`. It supplies synthetic company configuration and separate fixture handoff grants to the shared operator. It uses local D1 and fixture transports for SharePoint, WordPress and Teams.
+
+Missing current authority before admission or handoff leaves the job pending. A changed binding after initial qualification records a durable discovery hold and preserves the original qualification. Restoring the original inventory does not clear that hold. If authority changes inside handoff, existing ownership and reconciliation rules still apply.
