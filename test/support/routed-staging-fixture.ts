@@ -15,8 +15,10 @@ import { createRoutedStagingAuthority, routedStagingReceiptDigest as digest, typ
 import { createRoutedStagingPreflight, type RoutedQualificationJob, type RoutedReadyPreflight } from '../../src/routed-staging-preflight';
 import { createPinnedRouteFixture } from './pinned-route-fixture';
 
+export type Fixture = Awaited<ReturnType<typeof createPinnedRouteFixture>>;
+export type GraphFault = { path: string; change(value: unknown): unknown };
+
 export function createRoutedStagingFixture() {
-  type Fixture = Awaited<ReturnType<typeof createPinnedRouteFixture>>;
   let fixtures: Fixture[];
   let qualification: RoutedReadyPreflight['qualification'];
   let ready: RoutedReadyPreflight;
@@ -76,7 +78,6 @@ export function createRoutedStagingFixture() {
       downloadOrigins: ['https://fixture.sharepoint.com'] };
   }
 
-  type GraphFault = { path: string; change(value: unknown): unknown };
   let fault: GraphFault | undefined;
   let replacementArtifact: { folderId: string; name: string } | undefined;
   const journals = new Map<string, { directory: string; setup: ReadySetup }>();
