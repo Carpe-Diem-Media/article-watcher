@@ -944,8 +944,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             webhookSha256: record.teams.webhookSha256 }, { routeSite: site, channel, drafts,
             wrongDraftCategory: (index === 1 && scenario === 'wrong category') || (index === 0 && scenario === 'independent failure'),
             loseTeamsResponse: index === 1 && scenario === 'uncertain Teams',
-            loseTeamsResponse: markerEffects && index === 2,
-                  identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'supervised-fixture-' + index } }));
+            identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'supervised-fixture-' + index } }));
         }
         if (scenario === 'invalid READY') last.readyBytes.delete('READY');
         const ready = await operator.qualifyReady();
