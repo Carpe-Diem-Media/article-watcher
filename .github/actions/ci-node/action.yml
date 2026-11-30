@@ -1,0 +1,11 @@
+name: Install CI dependencies
+description: Set up Node 24 and install the locked dependencies.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - shell: bash
+      run: npm ci
