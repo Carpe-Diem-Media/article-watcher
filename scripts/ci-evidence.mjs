@@ -8,6 +8,7 @@ const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const write = (path, data) => writeFileSync(path, JSON.stringify(data));
 const vitest = resolve('node_modules/vitest/vitest.mjs');
 const offlineConfig = ['--config', 'vitest.node.config.mts'];
+const handoffFile = 'test/routed-staging-handoff.node.spec.ts';
 const candidate = {
   sha: process.env.GITHUB_SHA ?? 'local',
   run: process.env.GITHUB_RUN_ID ?? 'local',
@@ -53,12 +54,15 @@ function plan(count) {
   const files = [...new Set(offline.map(test => test.file))];
   const fileWeight = file => weights[file] ?? 1000;
   files.sort((a, b) => fileWeight(b) - fileWeight(a) || a.localeCompare(b));
-  const bins = Array.from({ length: count }, () => ({ files: [], weight: 0 }));
-  for (const file of files) {
+  assert(files.includes(handoffFile), 'Missing routed staging handoff coverage');
+  // The fresh handoff timed out when run alongside another workerd-heavy file.
+  const bins = Array.from({ length: count - 1 }, () => ({ files: [], weight: 0 }));
+  for (const file of files.filter(file => file !== handoffFile)) {
     const bin = bins.reduce((lightest, next) => next.weight < lightest.weight ? next : lightest);
     bin.files.push(file);
     bin.weight += fileWeight(file);
   }
+  bins.unshift({ files: [handoffFile], weight: fileWeight(handoffFile) });
   assert(bins.every(bin => bin.files.length > 0));
   const groups = { worker };
   for (const [index, bin] of bins.entries()) {

@@ -12,7 +12,7 @@ on:
         description: Offline shards for a benchmark run
         type: choice
         options: ['2', '4', '6', '8']
-        default: '4'
+        default: '6'
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -37,7 +37,7 @@ jobs:
       - name: Allocate integration tests
         id: plan
         env:
-          SHARDS: ${{ inputs.shards || '4' }}
+          SHARDS: ${{ inputs.shards || '6' }}
         run: node scripts/ci-evidence.mjs plan "$SHARDS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
