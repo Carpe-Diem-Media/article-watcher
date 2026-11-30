@@ -1,0 +1,87 @@
+import { lstat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { preparedArticleKey } from './article-pipeline';
+import { isDigest } from './routing/policy';
+import { currentStandingGrant, type StandingCompany } from './standing-intake';
+import { readProtectedOperatorRecord, validBatchNamespace, type SupervisedApproval } from './supervised-approval';
+
+export const standingMode = 'standing-staging-v1';
+
+export type StandingCompanyConfig = StandingCompany & {
+  readyParentId: string;
+  archiveParentId: string;
+  downloadOrigins: string[];
+  handoff?: { reference: string; validFrom: number; validUntil: number };
+};
+
+export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'jobs'> {
+  mode: typeof standingMode;
+  validFrom: number;
+  validUntil: number;
+  target: { tenant: string; site: string; drive: string };
+  rootId: string;
+  team: string;
+  channel: string;
+  companies: [StandingCompanyConfig, StandingCompanyConfig];
+}
+
+export interface StandingApprovalPin {
+  path: string;
+  digest: string;
+  sourceSha: string;
+  databaseId: string;
+}
+
+const present = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+const sha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+const windowWithin = (start: number, end: number, record: StandingApproval) =>
+  Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+  record.validFrom <= start && start < end && end <= record.validUntil;
+
+export async function standingWithdrawn(pin: StandingApprovalPin, marker: string) {
+  return lstat(join(dirname(pin.path), marker)).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  });
+}
+
+export async function readStandingApproval(pin: StandingApprovalPin): Promise<StandingApproval> {
+  try {
+    const record = await readProtectedOperatorRecord(pin) as StandingApproval;
+    const { owner, policy, target, companies, rootId, team, channel, teams } = record;
+    const now = Date.now();
+    if (record.mode !== standingMode || record.sourceSha !== pin.sourceSha || !sha(record.sourceSha) ||
+        record.databaseId !== pin.databaseId || !isDigest(record.bindingDigest) ||
+        !['direct', 'plane'].includes(owner.kind) ||
+        owner.actor === 'article-watcher-offline-fixture' ||
+        ![owner.actor, owner.reference, record.operator, record.databaseId, policy.revision, policy.path,
+          policy.site.siteKey, policy.site.origin, policy.site.endpoint, team, channel, teams.credentialReference,
+          target.tenant, target.site, target.drive].every(present) ||
+        !Number.isFinite(Date.parse(owner.approvedAt)) || Date.parse(owner.approvedAt) > now ||
+        policy.site.environment !== 'staging' || !sha(policy.commit) ||
+        ![policy.sourceDigest, policy.digest, teams.webhookSha256, policy.site.databaseFingerprint,
+          policy.site.uploadsFingerprint].every(isDigest) ||
+        !windowWithin(record.validFrom, record.validUntil, record) || now < record.validFrom || now >= record.validUntil ||
+        await standingWithdrawn(pin, 'WITHDRAWN') || !Array.isArray(companies) || companies.length !== 2 ||
+        new Set(companies.map(company => company.company)).size !== 2) throw Error();
+    const ids = [rootId];
+    for (const company of companies) {
+      preparedArticleKey(company.company, 'trial');
+      const { companyId, rawParentId, readyParentId, archiveParentId, downloadOrigins, standingGrant, handoff } = company;
+      const namespace = { ...target, rootId, companyId, rawParentId, readyParentId, archiveParentId };
+      if (!validBatchNamespace({ layout: 'company-first-v1', rootId, companyId, downloadOrigins,
+        lanes: { '00-raw-unedited': rawParentId, '01-ready-for-wp': readyParentId, '02-drafts-created': archiveParentId } }) ||
+        !standingGrant || !windowWithin(standingGrant.payload.validFrom, standingGrant.payload.validUntil, record) ||
+        !await currentStandingGrant(company, namespace, standingGrant.payload.validFrom, 'admission', owner.actor) ||
+        standingGrant.payload.destinations.wordpress !== policy.site.origin ||
+        standingGrant.payload.destinations.team !== team || standingGrant.payload.destinations.channel !== channel ||
+        handoff && (!present(handoff.reference) || handoff.reference === standingGrant.payload.reference ||
+          !windowWithin(handoff.validFrom, handoff.validUntil, record))) throw Error();
+      ids.push(companyId, rawParentId, readyParentId, archiveParentId);
+    }
+    if (new Set(ids).size !== ids.length) throw Error();
+    return record;
+  } catch {
+    throw new Error('STANDING_OWNER_APPROVAL_DENIED');
+  }
+}

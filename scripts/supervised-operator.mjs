@@ -1,8 +1,12 @@
+import { registerHooks } from 'node:module';
+import { policyIdentity } from '../src/routing/canonical.ts';
+import { parsePolicy } from '../src/routing/policy.ts';
+import { readStandingApproval, standingMode } from '../src/standing-approval.ts';
 import { execFileSync } from 'node:child_process';
-import { lstat, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { lstat, mkdir, readFile, realpath, rmdir, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createSupervisedOperator, validateSupervisedDiscoveryBinding } from '../src/supervised-operator.ts';
+import { createSupervisedOperator, runStandingStagingOperator, validateSupervisedDiscoveryBinding } from '../src/supervised-operator.ts';
 import { ownerDigest, readSupervisedApproval, supervisedBatchMode, supervisedMode } from '../src/supervised-approval.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -95,5 +99,67 @@ export async function runSupervisedStage(args, mode = supervisedMode) {
       ...(stage === 'discover' && mode === supervisedBatchMode ? { reason: 'SHARED_DISCOVERY_FAILURE' } : {}) };
   } finally {
     await connection?.close();
+  }
+}
+
+export async function runStandingStage(args) {
+  const [modulePath, path, digest, databaseId] = args;
+  let connection;
+  let lock;
+  try {
+    if (args.length !== 4 || !isAbsolute(modulePath) || await realpath(modulePath) !== modulePath ||
+        git('status', '--porcelain', '--untracked-files=no').trim() ||
+        git('ls-files', '--others', '--', 'src', 'scripts').trim()) throw Error();
+    const pin = { path, digest, databaseId, sourceSha: git('rev-parse', 'HEAD').trim() };
+    const assertCurrent = () => readStandingApproval(pin);
+    const record = await assertCurrent();
+    const { policy } = record;
+    const policySource = git('show', policy.commit + ':' + policy.path);
+    if (ownerDigest(policySource) !== policy.sourceDigest) throw Error();
+    const parsed = parsePolicy(policySource, policy.site);
+    if (parsed.revision !== policy.revision || (await policyIdentity(parsed)).digest !== policy.digest) throw Error();
+    const info = await lstat(modulePath);
+    if (!modulePath.endsWith('.mjs') || !info.isFile() || info.nlink !== 1 ||
+        info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600) throw Error();
+    const source = await readFile(modulePath);
+    if (ownerDigest(source) !== record.bindingDigest) throw Error();
+    const directory = dirname(path);
+    const lockPath = join(directory, 'standing.lock');
+    await mkdir(lockPath, { mode: 0o700 });
+    lock = lockPath;
+    await assertCurrent();
+    const moduleUrl = pathToFileURL(modulePath);
+    moduleUrl.searchParams.set('binding', record.bindingDigest);
+    const hook = registerHooks({
+      load(url, context, nextLoad) {
+        if (url === moduleUrl.href) return { format: 'module', source, shortCircuit: true };
+        return nextLoad(url, context);
+      },
+    });
+    let openStandingBinding;
+    try { ({ openStandingBinding } = await import(moduleUrl.href)); }
+    finally { hook.deregister(); }
+    await assertCurrent();
+    connection = await openStandingBinding({ record, assertCurrent });
+    if (connection.databaseId !== databaseId) throw Error();
+    const jobs = await runStandingStagingOperator(pin, { ...connection,
+      readPolicySource: async (commit, policyPath) => git('show', commit + ':' + policyPath),
+    }, async keys => {
+      const admission = join(directory, 'standing-' + digest + '-jobs.json');
+      try {
+        await writeFile(admission, JSON.stringify(keys), { flag: 'wx', mode: 0o600, flush: true });
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        const admitted = JSON.parse(await readFile(admission, 'utf8'));
+        if (keys.some(key => !admitted.includes(key))) throw Error();
+      }
+    });
+    return { status: jobs.some(job => job.state !== 'awaiting_editor') ? 'PARTIAL' : 'PASS', stage: standingMode, jobs };
+  } catch (error) {
+    const reason = error?.message === 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' ? error.message : undefined;
+    return { status: 'BLOCKED', stage: standingMode, ...(reason ? { reason } : {}) };
+  } finally {
+    try { await connection?.close(); }
+    finally { if (lock) await rmdir(lock); }
   }
 }

@@ -48,6 +48,9 @@ try {
     if (args.length !== 1) throw new Error('Private automatic pilot module required');
     const { runAutomaticPilotModule } = await import('../src/automatic-pilot-admission.ts');
     console.log(JSON.stringify(await runAutomaticPilotModule(args[0])));
+  } else if (mode === '--standing-staging-v1') {
+    const { reportSupervisedResult, runStandingStage } = await import('./supervised-operator.mjs');
+    process.exitCode = reportSupervisedResult(await runStandingStage(args));
   } else if (mode === '--supervised-v0.4.0' || mode === '--supervised-v0.5.0') {
     const { reportSupervisedResult, runSupervisedStage } = await import('./supervised-operator.mjs');
     process.exitCode = reportSupervisedResult(await runSupervisedStage(args, mode.slice(2)));

@@ -9,7 +9,7 @@ import { fixtureWebhook, harness } from './dispatch-transport-fixture';
 import type { Manifest } from '../../src/local-article-journey';
 import { type Entry } from '../../src/ready-dispatch';
 import { canonicalJson, policyIdentity, sha256 } from '../../src/routing/canonical';
-import { createSupervisedOperator, runOfflineStandingOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
+import { createSupervisedOperator, runOfflineStandingOperator, runStandingStagingOperator, type SupervisedOperatorBinding } from '../../src/supervised-operator';
 import { readSupervisedApproval, supervisedMode, supervisedBatchMode, type SupervisedApproval } from '../../src/supervised-approval';
 import { RoutingPolicies } from '../../src/routing/lifecycle';
 import { PolicyStore } from '../../src/routing/store';
@@ -28,6 +28,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
   const { state, hash, time: fixtureTime, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
   vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 100_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
+    const authenticated = scenario === 'standing authenticated';
     const previous = state.fixtures;
     const restartDirectory = scenario.startsWith('standing') ? process.env.VAW55_REPLAY_FIXTURE : undefined;
     const withDirectory = restartDirectory ? async (run: (path: string) => Promise<void>) => run(restartDirectory) : withPassStore;
@@ -41,9 +42,9 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
       try {
         state.fixtures = [];
         for (let index = 0; index < count; index++) {
-          state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: scenario === 'discovery' ? 4 : count,
-            repeatCompany: scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
-            localJob: scenario.startsWith('standing') || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
+          state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: authenticated ? 2 : scenario === 'discovery' ? 4 : count,
+            repeatCompany: (authenticated && index === 2) || scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
+            localJob: (scenario.startsWith('standing') && (!authenticated || index < 2)) || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
             discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
               scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
             featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
@@ -58,9 +59,10 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           return { setup, namespace: graphNamespace(setup), intake: result.binding };
         }));
         if (scenario === 'invalid content') jobs[2].setup.inputs.cta!.lines = ['Invalid CTA'];
-        const yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
+        let yaml = scenario === 'missing mapping' ? first.yamlSource.replace(
           /  - key: batch-rule-1\n    company: batch-company-1\n    categoryKey: batch-feature-1\n/, '') : first.yamlSource;
-        const site = standing ? fixtureSite : jobs[0].intake.destination;
+        if (authenticated) yaml = yaml.replace('environment: isolated-test', 'environment: staging');
+        const site = authenticated ? { ...fixtureSite, environment: 'staging' as const } : standing ? fixtureSite : jobs[0].intake.destination;
         const policy = parsePolicy(yaml, site);
         const mode = scenario === 'legacy pair' ? supervisedMode : supervisedBatchMode;
         const record: SupervisedApproval = {
@@ -241,9 +243,9 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
                 payload, digest: await sha256(canonicalJson(payload)), withdrawn: company === 'withdrawn-grant',
               } }) };
           }));
-          const run = () => runOfflineStandingOperator({
+          const makeBinding = () => ({
             ...host, db: allocation.db, authority, target: { tenant, site: spSite, drive }, rootId,
-            discoveryGraph: { tenant, companies: [...companies, ...denied], async request(url, init) {
+            discoveryGraph: { tenant, companies: [...companies, ...denied], async request(url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) {
               const path = new URL(String(url)).pathname.split('/');
               if (denied.some(company => path.includes(company.rawParentId) || path.includes(company.companyId)))
                 throw new Error('Denied namespace was read');
@@ -266,17 +268,17 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               }
               return Response.json(responseItems);
             } },
-            async readCandidate(candidate) {
+            async readCandidate(candidate: Pick<ReadySetup, 'company' | 'job'>) {
               candidateReads++;
               if (withdrawalDuringRead) companies[0].standingGrant.withdrawn = true;
               const fixture = find(candidate);
               const { company, job, raw, ready, originals, editorialRevision, ...setup } = fixture.setup;
               const observed = await fixture.intake.readSource();
               const { featured: _priorSelection, ...submission } = observed.submission;
-              if (changedInventory && candidate.key === keyOf(first.setup)) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
+              if (changedInventory && keyOf(candidate) === keyOf(first.setup)) observed.originals.find(item => item.id === submission.article.id)!.etag = 'changed';
               return { setup, namespace: graphNamespace(fixture.setup), observed: { ...observed, submission } };
             },
-            async handoffGrant(setup, attempt) {
+            async handoffGrant(setup: ReadySetup, attempt?: unknown) {
               if (handoffDenied || (withdrawFirstHandoff && attempt && keyOf(setup) === keyOf(first.setup))) return null;
               if (!providers.has(keyOf(setup))) {
                 const fixture = find(setup);
@@ -299,6 +301,52 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               return { id: 'standing-attempt-' + setup.company, validFrom: clock - 10, expiresAt: clock + 30_000 };
             },
           });
+          const run = () => runOfflineStandingOperator(makeBinding());
+          if (authenticated) {
+            const validFrom = Date.now() - 1000;
+            const validUntil = Date.now() + 100_000;
+            const registered = await Promise.all(companies.slice(0, 2).map(async item => {
+              const payload = { ...item.standingGrant.payload, issuer: authority.owner.actor, validFrom, validUntil };
+              return { ...item, standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
+                downloadOrigins: graphNamespace(first.setup).downloadOrigins,
+                handoff: { reference: 'handoff-' + item.company, validFrom, validUntil } };
+            }));
+            const approved = { ...authority, mode: 'standing-staging-v1', validFrom, validUntil,
+              target: { tenant, site: spSite, drive }, rootId, team, channel: channelId, companies: registered };
+            const raw = JSON.stringify(approved);
+            await writeFile(file, raw, { mode: 0o600 });
+            const pin = { ...approval, digest: hash(raw) };
+            const reserved: string[][] = [];
+            const invoke = async () => {
+              const provider = makeBinding();
+              return runStandingStagingOperator(pin, { ...provider, async verifyStaging(phase, setups) {
+                await provider.verifyStaging(phase, setups);
+                if (phase === 'handoff') await provider.handoffGrant(setups[0]);
+              } }, async keys => { reserved.push(keys); });
+            };
+            const overflow = await createPinnedRouteFixture({ slot: 'first', batchIndex: 3,
+              repeatCompany: true, db: allocation.db });
+            state.fixtures.push(overflow);
+            await expect(invoke()).rejects.toThrow('STANDING_TRIAL_JOB_LIMIT_EXCEEDED');
+            expect(reserved).toHaveLength(0);
+            expect(candidateReads).toBe(0);
+            state.fixtures.pop();
+            const result = await invoke();
+            const keys = packageFixtures.map(({ setup }) => keyOf(setup));
+            expect(reserved[0].sort()).toEqual(keys.sort());
+            for (const { setup } of packageFixtures) {
+              expect(result).toContainEqual(expect.objectContaining({ key: keyOf(setup), state: 'awaiting_editor' }));
+              expect(await readStagingReadyRow(db, keyOf(setup))).toMatchObject({ state: 'awaiting_editor',
+                evidence: expect.stringContaining(`"categoryIds":[${setup.destination.category}]`) });
+            }
+            const writes = [...providers.values()].map(provider => provider.writes());
+            await allocation.close();
+            allocation = await openLocalDatabase(dbDirectory, true);
+            await invoke();
+            expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+            expect(channel).toHaveLength(3);
+            return;
+          }
           async function replayInNewProcess() {
             const packages = await Promise.all(packageFixtures.map(async ({ setup, readyBytes, provider }) => ({
               ready: [...readyBytes].map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]),
