@@ -40,3 +40,19 @@ READY and RAW, and admits only jobs with no prior dispatch effects. It preserves
 a byte-for-byte copy of the stopped lock when recovery succeeds. A current
 record can verify its own completed dispatches on replay. An incomplete claim
 requires the existing reconciliation procedure.
+
+### Archive-only recovery
+
+For an authorized recovery of two routed jobs held at `notification_unknown`,
+use a fresh standing authority and the original preparation and activation
+pins. Set `continuation.keys` to the two recovery keys and supply one
+`continuation.archiveRecovery` entry per key. Each entry binds the exact
+`claimDigest`, `lockDigest`, `postId`, `attachmentId`, `messageId`, `readyId`,
+`child` and `parent`. The claim and lock digests hash the original bytes.
+Do not set `continuation.stoppedWriter` for this operation.
+
+The operator checks both existing cards and all other required readbacks before
+releasing either lock. It preserves each lock, reconciles the existing claim
+through the routed dispatch engine and permits only the conditional archive
+move. A same-record terminal replay verifies the recorded recovery receipt and
+provider state without sending another notification.

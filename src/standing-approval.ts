@@ -23,6 +23,18 @@ export interface StandingActivationAuthority {
   operator: string;
 }
 
+export interface StandingArchiveRecovery {
+  key: string;
+  claimDigest: string;
+  lockDigest: string;
+  postId: number;
+  attachmentId: number;
+  messageId: string;
+  readyId: string;
+  child: number;
+  parent: number;
+}
+
 export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'jobs'> {
   mode: typeof standingMode;
   validFrom: number;
@@ -32,7 +44,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   team: string;
   channel: string;
   activationAuthority?: StandingActivationAuthority;
-  continuation?: { preparation: Omit<StandingApprovalPin, 'databaseId'>; keys: string[]; stoppedWriter?: { key: string; digest: string } };
+  continuation?: { preparation: Omit<StandingApprovalPin, 'databaseId'>; keys: string[]; stoppedWriter?: { key: string; digest: string }; archiveRecovery?: StandingArchiveRecovery[] };
   evidence: Record<typeof standingEvidenceDirectories[number], string>;
   companies: [StandingCompanyConfig, StandingCompanyConfig];
 }
@@ -80,6 +92,14 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
         continuation.keys.some(key => !/^package:[a-z0-9][a-z0-9_-]{0,79}:[a-z0-9][a-z0-9_-]{0,79}$/.test(key)) ||
         continuation.stoppedWriter && (!continuation.keys.includes(continuation.stoppedWriter.key) ||
           !isDigest(continuation.stoppedWriter.digest)))) throw Error();
+    const recovery = continuation?.archiveRecovery;
+    if (recovery !== undefined && (!continuation || continuation.stoppedWriter || !Array.isArray(recovery) ||
+        recovery.length !== 2 || continuation.keys.length !== 2 || new Set(recovery.map(job => job.key)).size !== 2 ||
+        recovery.some(job => !continuation.keys.includes(job.key) ||
+          !isDigest(job.claimDigest) || !isDigest(job.lockDigest) || !present(job.readyId) ||
+          !/^[0-9]{1,40}$/.test(job.messageId) ||
+          ![job.postId, job.attachmentId, job.child, job.parent].every(id => Number.isSafeInteger(id) && id > 0))))
+      throw Error();
     if (record.mode !== standingMode || record.sourceSha !== pin.sourceSha || !sha(record.sourceSha) ||
         record.databaseId !== pin.databaseId || !isDigest(record.bindingDigest) ||
         !['direct', 'plane'].includes(owner.kind) ||

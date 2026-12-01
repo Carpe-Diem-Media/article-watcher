@@ -20,6 +20,7 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
   channel?: Array<{ id: string; attachments: unknown[] }>;
   drafts?: Map<string, { postId: number; category: number; attachmentId: number | null }>;
   loseTeamsResponse?: boolean;
+  deferredCards?: Array<{ id: string; attachments: unknown[] }>;
   invalidStaging?: boolean; wrongTeamsTarget?: boolean;
   racePromotion?: boolean;
   delayedDraftReads?: number; existingThumbnail?: number; routeSite?: RoutingSite;
@@ -123,6 +124,10 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
         writes++;
         if (options.loseTeamsResponse) throw new Error('Teams response lost before the card was observable');
         const payload = JSON.parse(String(init.body));
+        if (options.deferredCards) {
+          options.deferredCards.push({ id: messageId, attachments: payload.attachments });
+          throw new Error('Teams card not yet visible');
+        }
         if (options.channel) options.channel.push({ id: messageId, attachments: payload.attachments });
         const cardPagesNow = cardPages;
         if (!cardPagesNow.length) cardPages = [{ value: [] }];

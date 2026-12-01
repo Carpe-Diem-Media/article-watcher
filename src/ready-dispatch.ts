@@ -136,6 +136,7 @@ export interface Dependencies {
   /** Internal to the authenticated routed handoff composition. */
   routedHandoff?: true;
   terminalOnly?: true;
+  recoveryAdmissionOnly?: true;
   supervisedRelease?: MachineReleaseProvenance;
   /** Check the externally fenced dispatch owner of this approved v2 job. */
   assertRouteOwner?(key: string): Promise<void>;
@@ -609,6 +610,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     let recoverySnapshotValue: DispatchRecoverySnapshot | undefined;
     let recoveryInspection: DispatchInspection | undefined;
     let recoveryMedia: RouteMediaEvidence | undefined;
+    if (deps.recoveryAdmissionOnly) requireMatch(route && claim && !terminal && deps.recover && provider.inspect, 'Archive recovery evidence required');
     if (claim && !terminal) {
       if (!deps.recover || !provider.inspect) return async () => ({ key, outcome: 'held' as const, job: current });
       const snapshot = await readDispatchRecoverySnapshot(deps.db, key);
@@ -976,5 +978,6 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       }
     };
   }));
+  if (deps.recoveryAdmissionOnly) return [];
   return Promise.allSettled(jobs.map(run => run()));
 }
