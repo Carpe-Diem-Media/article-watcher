@@ -47,6 +47,11 @@ export function isSafePromotionUrl(input: string): boolean {
   return url.port === '' || url.port === '443';
 }
 
+/** Canonical editorial input must not rely on URL repair or a DNS root dot. */
+export function isCanonicalPromotionUrl(url: string): boolean {
+  return isSafePromotionUrl(url) && /^https:\/\/[^/]/i.test(url) && !new URL(url).hostname.endsWith('.');
+}
+
 /**
  * Parse either a legacy, plain closing paragraph or ALL mandatory named keys.
  * A partial or malformed structured block is an editorial error, not a guessed CTA.
