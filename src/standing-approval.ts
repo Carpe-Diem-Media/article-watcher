@@ -16,6 +16,13 @@ export type StandingCompanyConfig = StandingCompany & {
 
 export const standingEvidenceDirectories = ['passDirectory', 'producerDirectory', 'dispatchDirectory'] as const;
 
+export interface StandingActivationAuthority {
+  approvalDigest: string;
+  sourceSha: string;
+  reference: string;
+  operator: string;
+}
+
 export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'jobs'> {
   mode: typeof standingMode;
   validFrom: number;
@@ -24,6 +31,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   rootId: string;
   team: string;
   channel: string;
+  activationAuthority?: StandingActivationAuthority;
   evidence: Record<typeof standingEvidenceDirectories[number], string>;
   companies: [StandingCompanyConfig, StandingCompanyConfig];
 }
@@ -53,6 +61,7 @@ export async function readStandingApproval(pin: StandingApprovalPin): Promise<St
     const record = await readProtectedOperatorRecord(pin) as StandingApproval;
     const { owner, policy, target, companies, rootId, team, channel, teams } = record;
     const now = Date.now();
+    const activation = record.activationAuthority;
     if (record.mode !== standingMode || record.sourceSha !== pin.sourceSha || !sha(record.sourceSha) ||
         record.databaseId !== pin.databaseId || !isDigest(record.bindingDigest) ||
         !['direct', 'plane'].includes(owner.kind) ||
@@ -65,6 +74,8 @@ export async function readStandingApproval(pin: StandingApprovalPin): Promise<St
         ![policy.sourceDigest, policy.digest, teams.webhookSha256, policy.site.databaseFingerprint,
           policy.site.uploadsFingerprint].every(isDigest) ||
         !windowWithin(record.validFrom, record.validUntil, record) || now < record.validFrom || now >= record.validUntil ||
+        (activation !== undefined && (!isDigest(activation?.approvalDigest) || !sha(activation?.sourceSha) ||
+          !present(activation?.reference) || !present(activation?.operator))) ||
         !standingEvidenceDirectories.every(key => present(record.evidence?.[key]) && isAbsolute(record.evidence[key])) ||
         await standingWithdrawn(pin, 'WITHDRAWN') || !Array.isArray(companies) || companies.length !== 2 ||
         new Set(companies.map(company => company.company)).size !== 2) throw Error();

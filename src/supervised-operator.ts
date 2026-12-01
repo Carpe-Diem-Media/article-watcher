@@ -1,4 +1,4 @@
-import { readStandingApproval, standingWithdrawn, type StandingApprovalPin } from './standing-approval';
+import { readStandingApproval, standingWithdrawn, type StandingActivationAuthority, type StandingApprovalPin } from './standing-approval';
 /** Explicit, draft-only composition for a reviewed private operator binding. */
 import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
@@ -157,12 +157,12 @@ export async function runStandingStagingOperator(pin: StandingApprovalPin, provi
         validFrom: grant.validFrom, expiresAt: grant.validUntil };
     },
   };
-  return runStandingOperator(binding, authority, currentApproval, { pin, reserveJobs });
+  return runStandingOperator(binding, authority, currentApproval, { pin, reserveJobs, activationAuthority: authority.activationAuthority });
 }
 
 async function runStandingOperator(binding: OfflineStandingOperatorBinding, authority: OfflineStandingOperatorBinding['authority'],
   currentApproval: () => Promise<void>,
-  staging?: { pin: StandingApprovalPin; reserveJobs: (keys: string[]) => Promise<void> }) {
+  staging?: { pin: StandingApprovalPin; reserveJobs: (keys: string[]) => Promise<void>; activationAuthority?: StandingActivationAuthority }) {
   const issuer = staging ? authority.owner.actor : undefined;
   const now = staging ? Date.now : binding.now;
   const approval = { mode: supervisedBatchMode, path: '', sourceSha: authority.sourceSha,
@@ -196,6 +196,7 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
       const grant = pin && await currentStandingGrant(currentConfig(setup.company, pin.namespace), pin.namespace, now(), stage, issuer);
       return !!grant && grant.digest === pin?.digest;
     },
+    activationAuthority: staging?.activationAuthority,
     handoffGrant: binding.handoffGrant,
     rawETag: (setup: ReadySetup) => current.get(jobKey(setup))?.rawETag,
   };
@@ -231,7 +232,10 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     outcomes.push({ key: null, company: item.name, state: registered ? 'pending' : 'held',
       reason: registered ? 'STANDING_GRANT_DENIED' : 'DISCOVERY_UNKNOWN_COMPANY' });
   }
-  if (!(await new PolicyStore(binding.db, authority.policy.site).active())) await operator.installPolicy();
+  if (!(await new PolicyStore(binding.db, authority.policy.site).active())) {
+    requireScope(!staging?.activationAuthority);
+    await operator.installPolicy();
+  }
   const active = await operator.activePolicy();
   for (const item of scan.held) {
     outcomes.push(item.key ? await operator.holdDiscoveredKey(item.key, item.reason)
@@ -380,6 +384,7 @@ export async function createSupervisedOperator(binding: SupervisedOperatorBindin
 async function composeOperator(binding: SupervisedOperatorBinding, record: SupervisedApproval,
   currentApproval: () => Promise<void>, standing?: {
     authorized(setup: ReadySetup, stage: 'qualification' | 'preparation'): Promise<boolean>;
+    activationAuthority?: StandingActivationAuthority;
     handoffGrant: OfflineStandingOperatorBinding['handoffGrant'];
     rawETag(setup: ReadySetup): string | undefined;
   }) {
@@ -432,8 +437,18 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     },
     async authorizeActivation({ activation, approval: policyApproval }) {
       await currentApproval();
-      return activation.grant.action === 'activate' && policyApproval.grant.action === 'approve' &&
-        bound(activation) && bound(policyApproval);
+      if (activation.grant.action !== 'activate' || policyApproval.grant.action !== 'approve') return false;
+      const prior = standing?.activationAuthority;
+      if (!prior) return bound(activation) && bound(policyApproval);
+      const priorSlot = ownerDigest(JSON.stringify([approval.mode, prior.approvalDigest, prior.sourceSha, approval.databaseId]));
+      const matchesPrior = (request: typeof activation, action: 'activate' | 'approve') =>
+        isDeepStrictEqual(request.grant, { ...grant(action), actor: prior.operator, reference: prior.reference,
+          operationId: ownerDigest(JSON.stringify([priorSlot, action])) }) &&
+        isDeepStrictEqual(request.review, review) &&
+        (action === 'activate' ? request.expected === null : request.expected === undefined);
+      // The prior authority only authenticates the durable activation already in force.
+      return matchesPrior(activation, 'activate') && matchesPrior(policyApproval, 'approve') &&
+        (await store.active())?.fence === activation.grant.operationId;
     },
   });
   async function assertActive() {

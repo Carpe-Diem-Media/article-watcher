@@ -20,3 +20,7 @@ Use the [StandingApproval type](../../src/standing-approval.ts) as the record sc
 4. Create `STOP` or `WITHDRAWN` beside the record to stop the run. Create `INTAKE-<sha256(company-slug)>` or `HANDOFF-<sha256(company-slug)>` to withdraw a company grant. Preserve the markers and evidence. After an interruption, verify the original process is gone and reconcile any uncertain effects before clearing a stale `standing.lock` directory under the applicable release.
 
 The existing binding contract supplies provider transports. A reviewed private standing binding still needs to supply scoped candidate readback, verified existing READY folder identity and original bytes. Live permissions, destination identity, the actual private module and the staging allocation require evidence before release.
+
+### Reuse the active policy on an authorized retry
+
+When retaining the isolated D1 allocation, record the prior activation authority in the new protected record's `activationAuthority` field. Use the approval file digest, source SHA, owner decision reference, and operator that authorized the active policy. Verify those values against the preserved record and D1 activation evidence. Pin the same policy revision, semantic digest and reviewed Git source in the new record. The prior authority authenticates the existing activation only. Preparation and dispatch still require the new invocation's own authority. Preserve all prior holds, reservations and journals.
