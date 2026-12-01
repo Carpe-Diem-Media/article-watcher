@@ -51,6 +51,46 @@ describe('offline staff intake', () => {
     expect(propose).not.toHaveBeenCalled();
   });
 
+  it('preserves Afrikaans prose, punctuation and CTA through deterministic preparation', async () => {
+    const filename = 'Kliënt se kopie.md';
+    const fixture = readFileSync(new URL('./fixtures/editorial/' + filename, import.meta.url), 'utf8')
+      .replace('CTA Beeld: none', 'CTA Beeld: featured')
+      .replace('Jy kan met jou eie fiets oefen.', '“Bring jou fiets,” sê die instrukteur.');
+    const expected = [
+      '1 - Opskrif', 'Leer om jou fiets te herstel', '',
+      '2 - Samevatting van artikel', "Die werkswinkel wys jou hoe om 'n pap band reg te maak.", '',
+      '3 - Subopskrif 1', 'Bring jou fiets', '“Bring jou fiets,” sê die instrukteur.', '',
+      '4 - Oproep tot aksie', 'CTA Opskrif: Fietsherstelwerkswinkel', 'CTA Teks: Lees wat jy moet saambring.',
+      'CTA Bestemming: https://example.org/fiets?taal=af', 'CTA Knoppie: Lees meer',
+      'CTA Slot: Sien jou by die werkswinkel.', 'CTA Beeld: featured', '',
+    ].join('\n');
+    const afCta = {
+      heading: 'Fietsherstelwerkswinkel', body: 'Lees wat jy moet saambring.',
+      url: 'https://example.org/fiets?taal=af', buttonLabel: 'Lees meer',
+      closingText: 'Sien jou by die werkswinkel.', image: 'featured',
+    };
+    const original = new TextEncoder().encode(fixture);
+    const files = [{ ...inventory[0], name: filename, bytes: original.slice() }, inventory[1]];
+    const profiles = { fixture: 'af' } as const;
+    const result = validateStaffIntake({ ...proposal, article: filename, cta: afCta, language: 'af' }, {
+      ...context, profiles, inventory: files, expectedInventoryDigest: staffInventoryDigest(files),
+    });
+    expect(result).toMatchObject({ status: 'proposal_valid', language: 'af' });
+    if (result.status !== 'proposal_valid') throw new Error('Expected valid Afrikaans proposal');
+    const propose = vi.fn();
+    const service = new EditorialPreparation(['fixture'], { profiles, authorize: () => false, propose });
+    service.receive(result.submission);
+    const prepared = await service.transform(proposal.job, context.now, result.inputs, true);
+    expect(prepared).toMatchObject({
+      status: 'ready', revision: result.revision, canonical: { text: expected },
+      ingestion: { state: 'not_started' }, publication: { state: 'awaiting_editorial_authorization' },
+    });
+    expect(parseAdvertorial(expected).promotion).toMatchObject({ kind: 'structured', value: afCta });
+    expect(result.submission.article.bytes).toEqual(original);
+    expect(files[0].bytes).toEqual(original);
+    expect(propose).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{ company: 'unknown' }, 'company'], [{ company: 'peer' }, 'company'],
     [{ job: '../workshop' }, 'job'], [{ job: 'another' }, 'job'],
@@ -65,6 +105,22 @@ describe('offline staff intake', () => {
     expect(validateStaffIntake({ ...proposal, ...patch }, context)).toMatchObject({
       status: 'needs_correction', corrections: expect.arrayContaining([expect.objectContaining({ field })]),
     });
+  });
+
+  it.each(['\u200B', '\u0085', '\uD800', '\u0001'])('returns a field correction for unsupported CTA text %j', character => {
+    expect(validateStaffIntake({ ...proposal, cta: { ...cta, buttonLabel: 'Read' + character + ' more' } }, context))
+      .toMatchObject({ status: 'needs_correction', corrections: [{ field: 'cta.buttonLabel', message: expect.any(String) }] });
+  });
+
+  it.each(['https:example.org', 'https:///example.org', 'https://example.internal.'])('rejects noncanonical CTA URL %s', url => {
+    expect(validateStaffIntake({ ...proposal, cta: { ...cta, url } }, context))
+      .toMatchObject({ status: 'needs_correction', corrections: [{ field: 'cta.url', message: expect.any(String) }] });
+  });
+
+  it.each(['https://example.org', 'https://Example.org:443/a%20b?x=1#shop'])('preserves exact canonical CTA URL %s', url => {
+    const result = validateStaffIntake({ ...proposal, cta: { ...cta, url } }, context);
+    expect(result.status).toBe('proposal_valid');
+    if (result.status === 'proposal_valid') expect(result.inputs.cta?.lines).toContain('CTA Bestemming: ' + url);
   });
 
   it.each([

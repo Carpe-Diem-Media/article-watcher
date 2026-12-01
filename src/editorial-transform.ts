@@ -118,6 +118,8 @@ function record(value: unknown, keys: readonly string[]): value is Record<string
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+export { line as isEditorialInputLine };
+
 function line(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= limits.lineLength &&
     value === value.trim() && !/[<>\p{Cc}\p{Cf}\p{Cs}]/u.test(value);

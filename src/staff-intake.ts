@@ -1,9 +1,9 @@
 import { validJobSegment } from './article-pipeline';
 import { evaluatePublication } from './editorial-preparation';
 import { canonicalEditorialRevision, type SourceFile, type Submission } from './editorial-source-revision';
-import { copyTransformInputs, digest } from './editorial-transform';
+import { copyTransformInputs, digest, isEditorialInputLine } from './editorial-transform';
 import { isSupportedArticleFile, ImageValidationError, validateImage } from './pipeline-utils';
-import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
+import { isCanonicalPromotionUrl, parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 
 type InventoryFile = SourceFile & { etag: string };
 
@@ -75,12 +75,16 @@ export function validateStaffIntake(input: unknown, context: StaffIntakeContext)
     correct('cta', 'Use each of the six named CTA fields once. Remove extra fields.');
   const lines = Object.entries(labels).map(([key, label]) => {
     const value = values[key];
-    if (typeof value !== 'string' || !value.trim() || /[\u0000-\u001f]/u.test(value))
-      correct('cta.' + key, 'Enter one non-empty line for this CTA field.');
+    if (!isEditorialInputLine(value) || !isEditorialInputLine(label + ': ' + value))
+      correct('cta.' + key, 'Enter one non-empty line without unsupported characters or surrounding whitespace.');
     return label + ': ' + (typeof value === 'string' ? value.trim() : '');
   });
   if (!corrections.some(issue => issue.field === 'cta' || issue.field.startsWith('cta.'))) {
-    try { parsePromotionCtaLines(lines); }
+    try {
+      const promotion = parsePromotionCtaLines(lines);
+      if (promotion.kind === 'structured' && !isCanonicalPromotionUrl(promotion.value.url))
+        correct('cta.url', 'Enter an explicit public HTTPS URL with no trailing dot on the hostname.');
+    }
     catch (error) {
       if (!(error instanceof SourcePromotionError)) throw error;
       const field = error.message.match(/^Missing or invalid CTA (\w+)$/)?.[1]

@@ -1,7 +1,7 @@
 /** Pipeline A offline entry point. The Worker does not import this module. */
 import { createHash } from 'node:crypto';
 import { AdvertorialContentError, parseAdvertorial } from './article-content';
-import { parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
+import { isCanonicalPromotionUrl, parsePromotionCtaLines, SourcePromotionError } from './promo-cta';
 import { extractOfflineRtf, OfflineRtfIssue } from './offline-rtf';
 import { extractOfflineDocx, type DocxExtraction } from './offline-docx';
 import {
@@ -248,7 +248,7 @@ function validateCanonical(text: string) {
   const { url } = article.promotion.value;
   // Reject URL spellings that rely on WHATWG repair or bypass the legacy
   // hostname suffix checks via a trailing DNS root dot.
-  if (!/^https:\/\/[^/]/i.test(url) || new URL(url).hostname.endsWith('.')) {
+  if (!isCanonicalPromotionUrl(url)) {
     throw new InputIssue('invalid_cta', 'Supply an explicit HTTPS destination with a hostname and no trailing DNS root dot.');
   }
   return article.promotion.value;
