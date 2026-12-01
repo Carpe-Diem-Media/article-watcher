@@ -81,7 +81,7 @@ function setup(directory: string, language: 'af' | 'en') {
     expect(scan.candidates).toHaveLength(1);
     return scan.candidates[0];
   };
-  return { files, propose, open, discover, deps };
+  return { files, propose, open, discover, deps, reads, root, company, lane, job };
 }
 
 it.each(['af', 'en'] as const)('rewrites %s from the RAW folder and reuses the durable proposal after restart', language =>
@@ -207,4 +207,97 @@ it('retains material uncertainty for review and denies approval', () =>
     await expect(open().review(job, result.binding, 'human-editor', 'reject')).resolves.toMatchObject({
       decision: { action: 'reject' },
     });
+  }));
+
+function rewrittenParagraph(text: string) {
+  const proposal = model('en');
+  return JSON.stringify({ ...proposal, sections: [{ ...proposal.sections[0], paragraphs: [text] }] });
+}
+
+it.each([
+  ['Join the workshop for R250. Mia says: “Bring your bike,” The repair costs R999.', 'unsupported_protected_claim'],
+  ['Join the workshop for R2500. Mia says: “Bring your bike,”', 'unsupported_protected_claim'],
+  ['Mia says: “Bring your bike,” and invites you to the workshop.', 'protected_source_content_changed'],
+])('rejects changed, added or omitted Rand prices in %s', (text, code) =>
+  fixture('en', async ({ open, discover, propose }) => {
+    propose.mockResolvedValue(rewrittenParagraph(text));
+    expect(await open().prepare(await discover(), { now })).toEqual({ state: 'held', code });
+  }));
+
+it('rejects a changed straight single-quoted statement', () =>
+  fixture('en', async ({ files, open, discover, propose }) => {
+    files[0].bytes = encoder.encode(source.en.replace('“Bring your bike,”', "'Bring your bike,'"));
+    propose.mockResolvedValue(rewrittenParagraph("Join the workshop for R250. Mia says: 'Bring your helmet,'"));
+    expect(await open().prepare(await discover(), { now })).toEqual({ state: 'held', code: 'unsupported_protected_claim' });
+  }));
+
+it.each(['R250', 'R 250', '$250', 'USD 250'])('preserves valid %s and straight speech alongside ordinary apostrophes', price =>
+  fixture('en', async ({ files, open, discover, propose, deps }) => {
+    files[0].bytes = encoder.encode(`It's Mia's workshop. 'Bring your bike,' says Mia. Dis 'n werkswinkel. It costs ${price}.`);
+    const authority = deps.authority;
+    deps.authority = async (...args) => ({ ...await authority(...args),
+      campaign: { status: 'verified', facts: [], protectedLiterals: ['Mia', price] } });
+    propose.mockResolvedValue(rewrittenParagraph(`For ${price}, join Mia's workshop. Mia says: 'Bring your bike,' Dis 'n werkswinkel.`));
+    expect(await open().prepare(await discover(), { now })).toMatchObject({ state: 'review_required' });
+  }));
+
+it.each(['raw moved', 'company moved', 'company renamed', 'root renamed', 'job changed'])(
+  'holds %s before content read or model invocation', change =>
+    fixture('en', async ({ open, discover, propose, reads, root, company, lane, job }) => {
+      const candidate = await discover();
+      if (change === 'raw moved') lane.parentReference.id = 'another-company';
+      if (change === 'company moved') company.parentReference.id = 'another-root';
+      if (change === 'company renamed') company.name = 'another-sponsor';
+      if (change === 'root renamed') root.name = 'another-root';
+      if (change === 'job changed') job.eTag = 'new-job-etag';
+      reads.mockClear();
+      expect(await open().prepare(candidate, { now })).toMatchObject({ state: 'held' });
+      expect(reads.mock.calls.every(([url]) => !String(url).endsWith('/content'))).toBe(true);
+      expect(propose).not.toHaveBeenCalled();
+    }));
+
+it('rechecks the current namespace before contacting editorial approval', () =>
+  fixture('en', async ({ deps, open, discover, lane }) => {
+    const candidate = await discover();
+    const proposal = await open().prepare(candidate, { now });
+    if (proposal.state !== 'review_required') throw new Error('Expected a reviewable proposal');
+    deps.authorizeReview = vi.fn(async () => true);
+    lane.parentReference.id = 'another-company';
+    await expect(open().review(candidate, proposal.binding, 'human-editor', 'approve')).rejects.toThrow('source_namespace_changed');
+    expect(deps.authorizeReview).not.toHaveBeenCalled();
+  }));
+
+it('checks withdrawal before reading contents or calling the model', () =>
+  fixture('en', async ({ deps, open, discover, reads, propose }) => {
+    const candidate = await discover();
+    deps.assertCurrent = async () => { throw new Error('authority withdrawn'); };
+    reads.mockClear();
+    await expect(open().prepare(candidate, { now })).rejects.toThrow('authority withdrawn');
+    expect(reads).not.toHaveBeenCalled();
+    expect(propose).not.toHaveBeenCalled();
+  }));
+
+it('requires R250 separately even when the cited campaign also permits R2500', () =>
+  fixture('en', async ({ deps, propose, open, discover }) => {
+    const authority = deps.authority;
+    deps.authority = async (...args) => ({ ...await authority(...args),
+      campaign: { status: 'verified', facts: ['The equipment package costs R2500.'], protectedLiterals: ['Mia', 'R250'] },
+    });
+    const output = model('en');
+    output.sections[0] = { heading: 'Learn with us', refs: [0, 1],
+      paragraphs: ['The equipment package costs R2500. Mia says: “Bring your bike,”'] };
+    propose.mockResolvedValue(JSON.stringify(output));
+    expect(await open().prepare(await discover(), { now })).toEqual({
+      state: 'held', code: 'protected_source_content_changed',
+    });
+  }));
+
+it('holds a changed site drive before reading any article bytes', () =>
+  fixture('en', async ({ open, discover, reads, propose }) => {
+    const candidate = await discover();
+    reads.mockClear();
+    reads.mockResolvedValueOnce(Response.json({ id: 'another-drive' }));
+    expect(await open().prepare(candidate, { now })).toEqual({ state: 'held', code: 'source_namespace_changed' });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(propose).not.toHaveBeenCalled();
   }));

@@ -6,7 +6,7 @@ import { extractOfflineDocx } from './offline-docx';
 import { OfflineRtfIssue } from './offline-rtf';
 import { isSupportedArticleFile, validateImage, ImageValidationError } from './pipeline-utils';
 import { isCanonicalPromotionUrl } from './promo-cta';
-import { discoverRoutedJobs, isClientInstructions, type DiscoveredJob } from './routed-job-discovery';
+import { createRoutedNamespaceRead, DiscoveryNamespaceError, discoverRoutedJobs, isClientInstructions, type DiscoveredJob } from './routed-job-discovery';
 import { createRoutedPassStore } from './routed-pass-store';
 import { preparedArticleKey, validJobSegment } from './article-pipeline';
 import { GraphRead, type Item } from './staging-preflight';
@@ -127,7 +127,7 @@ function decode(raw: unknown, sources: ModelRequest['sources']): Rewrite {
 // Literal checks catch common claims and quotations. Source references and
 // these checks do not prove that paraphrases preserve meaning.
 const protectedText = (text: string): string[] => text.match(
-  /“[^”\n]+”|‘[^’\n]+’|"[^"\n]+"|(?:\b(?:ZAR|USD|R)\s*|[$€£])?\b\d+(?:[.,:/-]\d+)*(?:\s*%)?|\b(?:gratis|free|guaranteed|gewaarborg|discount|afslag|limited offer|beperkte aanbod)\b/giu,
+  /“[^”\n]+”|‘[^’\n]+’|"[^"\n]+"|(?<![\p{L}\p{M}\p{N}])'(?!n\b)(?=\S)(?:[^'\n]|'(?=[\p{L}\p{M}\p{N}]))+(?<=\S)'(?![\p{L}\p{M}\p{N}])|(?:\b(?:ZAR|USD|R)[ \t]*|[$€£][ \t]*|\b)\d+(?:[.,:/-]\d+)*(?:\s*%)?|\b(?:gratis|free|guaranteed|gewaarborg|discount|afslag|limited offer|beperkte aanbod)\b/giu,
 ) ?? [];
 
 function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literals: string[]) {
@@ -144,7 +144,13 @@ function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literal
   const original = sources.filter(source => source.kind === 'article' &&
     !/^\d{1,3}\s*[–-]\s*(?:Opskrif|Samevatting van artikel|Subopskrif|Oproep tot aksie)\b/i.test(source.text) &&
     !/^CTA [^:]+:/i.test(source.text)).map(source => source.text).join('\n');
-  demand([...protectedText(original), ...literals].every(value => article.includes(value)),
+  const protectedArticle = new Set(protectedText(article));
+  const wholeLiteral = (value: string) => {
+    if (protectedText(value).includes(value)) return protectedArticle.has(value);
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp('(?<![\\p{L}\\p{M}\\p{N}])' + escaped + '(?![\\p{L}\\p{M}\\p{N}])', 'u').test(article);
+  };
+  demand(protectedText(original).every(value => protectedArticle.has(value)) && literals.every(wholeLiteral),
     'protected_source_content_changed');
 }
 
@@ -172,21 +178,27 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
   }, deps.assertCurrent, 'editorial-proposal');
 
   async function snapshot(job: DiscoveredJob) {
-    const { target, companies, graph } = deps.discover;
+    const { target, companies, graph, rootId } = deps.discover;
     const lane = companies.find(company => company.company === job.company);
     demand(lane && graph.tenant === target.tenant && validJobSegment(job.company) &&
       validJobSegment(job.job) && job.key === preparedArticleKey(job.company, job.job) &&
       job.folder.drive === target.drive && job.folder.parent === lane.rawParentId &&
-      job.folder.name === job.job && job.originals.length <= 16,
+      job.folder.name === job.job && /^[A-Za-z0-9!_-]{1,256}$/.test(job.folder.id) &&
+      job.originals.length <= 16 && job.originals.every(file => /^[A-Za-z0-9!_-]{1,256}$/.test(file.id)),
       'source_namespace_changed');
     demand(deps.downloadOrigins.every(isApprovedGraphTransferOrigin), 'download_origin_invalid');
     const reader = new GraphRead(async (input, init) => {
       await deps.assertCurrent(job.company);
       return graph.request(input, init);
     });
-    const base = '/v1.0/drives/' + encodeURIComponent(target.drive) + '/items/';
-    const folderPath = base + encodeURIComponent(job.folder.id);
+    const namespace = createRoutedNamespaceRead(target, rootId, reader);
+    const folderPath = namespace.path(job.folder.id);
     async function verifyInventory() {
+      try { await namespace.verifyCompany(await namespace.readRoot(), lane!); }
+      catch (error) {
+        if (!(error instanceof DiscoveryNamespaceError)) throw error;
+        throw new EditorialHold('source_namespace_changed');
+      }
       const folder = await reader.object<Item>(folderPath);
       demand(folder.id === job.folder.id && folder.name === job.job && folder.folder && !folder.file &&
         folder.eTag === job.folder.etag && folder.parentReference?.id === lane!.rawParentId &&
@@ -203,7 +215,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
     await verifyInventory();
     const files: VerifiedFile[] = [];
     for (const file of job.originals) {
-      const bytes = await reader.bytes(base + encodeURIComponent(file.id) + '/content', file.size,
+      const bytes = await reader.bytes(namespace.path(file.id) + '/content', file.size,
         [...deps.downloadOrigins], async (input, init) => {
           await deps.assertCurrent(job.company);
           return deps.download(input, init);
@@ -234,7 +246,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       ...file, sha256: await sha256(files.find(item => item.id === file.id)!.bytes),
     })));
     const revision = await sha256(canonicalJson({ version, prompt, schema: folderEditorialSchema,
-      job: job.key, folder: job.folder, originals, featured: image.id, authority }));
+      job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };
   }
 
