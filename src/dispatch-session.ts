@@ -130,6 +130,7 @@ export async function recoverDispatchOwnership(options: {
 export async function releaseStoppedDispatchOwner(options: {
   directory: string; databaseId: string; key: string; authorize(lockDigest: string): Promise<void>;
   reconcile(lockDigest: string): Promise<boolean>;
+  preserveLock?: true;
 }) {
   const scope = scopeFor(options.databaseId, options.key);
   const path = join(options.directory, 'dispatch-' + scope + '.lock');
@@ -154,6 +155,8 @@ export async function releaseStoppedDispatchOwner(options: {
   try {
     if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  await options.authorize(lockDigest);
+  if (options.preserveLock) await createPrivate(path + '.recovered-' + lockDigest, bytes, options.directory);
   await options.authorize(lockDigest);
   await unlink(path);
   await syncDirectory(options.directory);

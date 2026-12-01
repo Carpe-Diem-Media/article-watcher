@@ -32,6 +32,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   team: string;
   channel: string;
   activationAuthority?: StandingActivationAuthority;
+  continuation?: { preparation: Omit<StandingApprovalPin, 'databaseId'>; keys: string[]; stoppedWriter?: { key: string; digest: string } };
   evidence: Record<typeof standingEvidenceDirectories[number], string>;
   companies: [StandingCompanyConfig, StandingCompanyConfig];
 }
@@ -57,11 +58,28 @@ export async function standingWithdrawn(pin: StandingApprovalPin, marker: string
 }
 
 export async function readStandingApproval(pin: StandingApprovalPin): Promise<StandingApproval> {
+  return readStandingRecord(pin, false);
+}
+
+export async function readStandingPreparation(pin: StandingApprovalPin): Promise<StandingApproval> {
+  return readStandingRecord(pin, true);
+}
+
+async function readStandingRecord(pin: StandingApprovalPin, historical: boolean): Promise<StandingApproval> {
   try {
     const record = await readProtectedOperatorRecord(pin) as StandingApproval;
     const { owner, policy, target, companies, rootId, team, channel, teams } = record;
     const now = Date.now();
     const activation = record.activationAuthority;
+    const continuation = record.continuation;
+    if (continuation && (historical || !activation || !isAbsolute(continuation.preparation.path) ||
+        dirname(continuation.preparation.path) !== dirname(pin.path) || continuation.preparation.digest === pin.digest ||
+        !isDigest(continuation.preparation.digest) || !sha(continuation.preparation.sourceSha) ||
+        !Array.isArray(continuation.keys) || continuation.keys.length < 1 || continuation.keys.length > 3 ||
+        new Set(continuation.keys).size !== continuation.keys.length ||
+        continuation.keys.some(key => !/^package:[a-z0-9][a-z0-9_-]{0,79}:[a-z0-9][a-z0-9_-]{0,79}$/.test(key)) ||
+        continuation.stoppedWriter && (!continuation.keys.includes(continuation.stoppedWriter.key) ||
+          !isDigest(continuation.stoppedWriter.digest)))) throw Error();
     if (record.mode !== standingMode || record.sourceSha !== pin.sourceSha || !sha(record.sourceSha) ||
         record.databaseId !== pin.databaseId || !isDigest(record.bindingDigest) ||
         !['direct', 'plane'].includes(owner.kind) ||
@@ -73,7 +91,8 @@ export async function readStandingApproval(pin: StandingApprovalPin): Promise<St
         policy.site.environment !== 'staging' || !sha(policy.commit) ||
         ![policy.sourceDigest, policy.digest, teams.webhookSha256, policy.site.databaseFingerprint,
           policy.site.uploadsFingerprint].every(isDigest) ||
-        !windowWithin(record.validFrom, record.validUntil, record) || now < record.validFrom || now >= record.validUntil ||
+        !windowWithin(record.validFrom, record.validUntil, record) ||
+        (!historical && (now < record.validFrom || now >= record.validUntil)) ||
         (activation !== undefined && (!isDigest(activation?.approvalDigest) || !sha(activation?.sourceSha) ||
           !present(activation?.reference) || !present(activation?.operator))) ||
         !standingEvidenceDirectories.every(key => present(record.evidence?.[key]) && isAbsolute(record.evidence[key])) ||
