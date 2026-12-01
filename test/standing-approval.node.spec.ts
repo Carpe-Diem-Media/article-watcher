@@ -145,6 +145,19 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
     expect(await invoke(record, [2, 1])).toMatchObject({ code: 1, status: 'BLOCKED' });
     expect(await invoke(record, [0, 0])).toMatchObject({ code: 0, status: 'PASS', jobs: [] });
     expect(await readFile(join(directory, reservation), 'utf8')).toBe(before);
+    const renewed = { ...record, owner: { ...record.owner, reference: 'fixture-retry-decision' } };
+    expect(await invoke(renewed)).toMatchObject({ code: 1, status: 'BLOCKED' });
+    const activationAuthority = {
+      approvalDigest: ownerDigest(JSON.stringify(record)),
+      sourceSha,
+      reference: record.owner.reference,
+      operator: record.operator,
+    };
+    expect(await invoke({ ...renewed, activationAuthority: { ...activationAuthority, approvalDigest: 'f'.repeat(64) } }))
+      .toMatchObject({ code: 1, status: 'BLOCKED' });
+    expect(await invoke({ ...renewed, activationAuthority }))
+      .toMatchObject({ code: 0, status: 'PARTIAL', jobs: [{ state: 'held' }, { state: 'held' }] });
+    expect(await readFile(join(directory, reservation), 'utf8')).toBe(before);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
