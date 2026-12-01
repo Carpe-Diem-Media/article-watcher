@@ -43,6 +43,38 @@ export interface DispatchTransport {
   }): Promise<{ url: string; tenantId: string; teamId: string; channelId: string }>;
 }
 
+interface ConfirmationAuthority {
+  now(): number;
+  expiresAt: number;
+  assertCurrent(): Promise<void>;
+  sleep?(milliseconds: number): Promise<void>;
+}
+
+const confirmationWindow = 30_000;
+const confirmationAttempts = 8;
+const transientGraphStatuses = new Set([408, 429, 500, 502, 503, 504]);
+const transientTransportCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET']);
+
+class TransientTeamsRead extends Error {
+  constructor(readonly retryAfter?: string | null) {
+    super('Transient Teams read failed');
+  }
+}
+
+function transientTransport(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { code, cause } = error as Error & { code?: string; cause?: { code?: string } };
+  return error.name === 'TimeoutError' || transientTransportCodes.has(code ?? cause?.code ?? '');
+}
+
+function retryAfterDelay(header: string | null | undefined, now: number) {
+  if (!header) return 0;
+  const value = header.trim();
+  const milliseconds = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  return Number.isNaN(milliseconds) ? 0 : Math.max(milliseconds, 0);
+}
+
 export interface DispatchInspection {
   draft: null | {
     postId: number;
@@ -79,7 +111,7 @@ function expectedEndpoint(origin: string, endpoint: string): boolean {
   return endpoint === origin + '/wp-json/mcp/novamira';
 }
 
-export async function readJsonBounded(response: Response): Promise<unknown> {
+export async function readJsonBounded(response: Response, classifyTeamsRead = false): Promise<unknown> {
   if (!response.body) throw new Error('Provider response had no body');
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -97,7 +129,8 @@ export async function readJsonBounded(response: Response): Promise<unknown> {
       }
       chunks.push(value);
     }
-  } catch {
+  } catch (cause) {
+    if (classifyTeamsRead && transientTransport(cause)) throw new TransientTeamsRead();
     throw new Error('Provider response could not be read');
   } finally { reader.releaseLock(); }
   if (tooLarge) throw new Error('Provider response exceeded the size limit');
@@ -231,7 +264,8 @@ function matchesWorkflowCard(card: JsonRecord, expected: {
 }
 
 export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInputs,
-  transports: DispatchTransport, guard: (effect: Effect) => Promise<void>, routeSite?: RoutingSite, authorizeHandoff?: (effect: Effect) => Promise<void>): DispatchProviders {
+  transports: DispatchTransport, guard: (effect: Effect) => Promise<void>, routeSite?: RoutingSite, authorizeHandoff?: (effect: Effect) => Promise<void>,
+  confirmation?: ConfirmationAuthority): DispatchProviders {
   const { setup } = entry;
   const destination = setup.destination;
   const supervised = setup.admissionMode === 'route-aware-v2';
@@ -272,7 +306,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       'Approved media waiver does not match the CTA');
   }
 
-  const send = async (url: string, init: RequestInit) => {
+  const send = async (url: string, init: RequestInit, teamsReadTimeout?: number) => {
     let target: URL;
     try { target = new URL(url); }
     catch { throw new Error('Provider request target is invalid'); }
@@ -280,11 +314,19 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       'Provider request target is not approved HTTPS');
     let response: Response;
     try {
-      response = await transports.request(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) });
-    } catch {
+      response = await transports.request(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(teamsReadTimeout ?? 15_000) });
+    } catch (error) {
+      if (teamsReadTimeout !== undefined && transientTransport(error)) throw new TransientTeamsRead();
       throw new Error('Provider transport failed; delivery status may be unknown');
     }
-    if (!response.ok) throw new Error(`Provider request failed with HTTP ${response.status}`);
+    if (!response.ok) {
+      if (teamsReadTimeout !== undefined && transientGraphStatuses.has(response.status)) {
+        const retryAfter = response.headers.get('Retry-After');
+        void response.body?.cancel().catch(() => {});
+        throw new TransientTeamsRead(retryAfter);
+      }
+      throw new Error(`Provider request failed with HTTP ${response.status}`);
+    }
     return response;
   };
   const ability = async (code: string, effect?: Effect, beforeWrite?: () => Promise<void>) => {
@@ -446,7 +488,16 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
     return resolved.url;
   };
 
-  const listMatchingCards = async (postId?: number) => {
+  const now = confirmation?.now ?? Date.now;
+  const sleep = confirmation?.sleep ?? delay;
+  const checkConfirmation = async (deadline: number) => {
+    await confirmation?.assertCurrent();
+    const remaining = Math.floor(deadline - now());
+    assert(remaining > 0, 'Teams confirmation window expired');
+    return Math.min(15_000, remaining);
+  };
+
+  const listMatchingCards = async (postId?: number, deadline?: number) => {
     const prefix = `${GRAPH}/teams/${encodeURIComponent(destination.team)}/channels/${encodeURIComponent(destination.channel)}/messages`;
     let next: string | undefined = `${prefix}?$top=50`;
     const matches: Array<{ id: string; postId: number }> = [];
@@ -456,8 +507,11 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       const pageUrl = next;
       assert(!pageUrls.has(pageUrl), 'Teams pagination repeated a page');
       pageUrls.add(pageUrl);
-      const response = await send(pageUrl, { method: 'GET', headers: { Accept: 'application/json' } });
-      const body = await readJsonBounded(response) as { value?: JsonRecord[]; '@odata.nextLink'?: string };
+      const timeout = deadline === undefined ? undefined : await checkConfirmation(deadline);
+      const response = await send(pageUrl, { method: 'GET', headers: { Accept: 'application/json' } }, timeout);
+      const body = await readJsonBounded(response, timeout !== undefined) as
+        { value?: JsonRecord[]; '@odata.nextLink'?: string };
+      if (deadline !== undefined) await checkConfirmation(deadline);
       assert(Array.isArray(body.value), 'Teams channel listing was incomplete');
       assert(body.value.length <= 50, 'Teams page exceeded the requested bound');
       for (const message of body.value) {
@@ -490,6 +544,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         assert(expectedCard && (postId === undefined || candidate === postId) && matchesWorkflowCard(cardObject, expectedCard),
         'Teams card identity or draft link is conflicting');
         matches.push({ id: message.id, postId: candidate });
+        if (deadline !== undefined) assert(matches.length === 1, 'Teams card is duplicate');
       }
       next = body['@odata.nextLink'] ? nextGraphLink(body['@odata.nextLink'], prefix) : undefined;
     }
@@ -500,17 +555,27 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
   let submittedPostId: number | undefined;
   const verifyNotification = async (sourceKey: string, postId: number) => {
     assert(sourceKey === key && Number.isSafeInteger(postId) && postId > 0, 'Notification binding changed');
-    let matches = await listMatchingCards(postId);
-    // A successful workflow request can precede the card becoming visible in Graph.
-    // Retry only the exact read and only after this transport submitted the card once.
     if (submittedPostId === postId && supervised) {
-      for (const pause of [250, 1000]) {
-        if (matches.length) break;
-        await delay(pause);
-        matches = await listMatchingCards(postId);
-      }
       submittedPostId = undefined;
-    } else if (submittedPostId === postId) {
+      const deadline = Math.min(now() + confirmationWindow, confirmation?.expiresAt ?? Infinity);
+      for (let index = 0; index < confirmationAttempts; index++) {
+        let retryAfter: string | null | undefined;
+        try {
+          const matches = await listMatchingCards(postId, deadline);
+          if (matches.length === 1) return matches[0].id;
+        } catch (error) {
+          if (!(error instanceof TransientTeamsRead)) throw error;
+          retryAfter = error.retryAfter;
+        }
+        const pause = Math.max(Math.min(250 * 2 ** index, 5000), retryAfterDelay(retryAfter, now()));
+        if (index + 1 === confirmationAttempts || pause >= deadline - now()) break;
+        await checkConfirmation(deadline);
+        await sleep(pause);
+      }
+      throw new Error('Teams card is missing or could not be confirmed within the retry budget');
+    }
+    let matches = await listMatchingCards(postId);
+    if (submittedPostId === postId) {
       const deadline = Date.now() + 30_000;
       while (!matches.length && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 1000));

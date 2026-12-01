@@ -413,3 +413,70 @@ describe('WordPress and Teams dispatch adapter', () => {
     await expect(h.factory().verifyNotification(providerKey(company1), 101)).rejects.toThrow(/pagination link/);
   });
 });
+
+describe('supervised Teams confirmation budget', () => {
+  const company1 = makeEntry('company-1', jpeg1, article1);
+  const data1 = inputsFor(company1, jpeg1, 'job-company-1.featured.jpg', 'raw-image-company-1', 'etag-company-1', article1);
+  it.each(['delayed', 'throttled', 'network', 'timeout', 'pagination', 'uncertain-send', 'exhausted', 'forbidden', 'expired', 'withdrawn', 'duplicate', 'mismatch', 'retry-after-exceeds-window'] as const)(
+    'handles %s without resending the webhook', async scenario => {
+      const entry: Entry = { ...company1, setup: { ...company1.setup, admissionMode: 'route-aware-v2' } };
+      const site = { siteKey: 'fixture', environment: 'staging' as const, origin, endpoint: entry.setup.destination.wpEndpoint,
+        databaseFingerprint: entry.setup.destination.databaseFingerprint, uploadsFingerprint: entry.setup.destination.uploadsFingerprint };
+      const channel: Array<{ id: string; attachments: unknown[] }> = [];
+      const h = harness(entry, data1, { routeSite: site, channel, existingDraft: true, existingMedia: true, existingPromo: true });
+      let now = 1000, reads = 0, sends = 0;
+      const sleeps: number[] = [];
+      const transport: DispatchTransport = { ...h.transport, async request(url, init) {
+        if (url === fixtureWebhook) {
+          sends++;
+          if (scenario === 'uncertain-send') {
+            await h.transport.request(url, init);
+            throw new Error('Fixture lost the webhook response');
+          }
+        }
+        if (sends && url.startsWith('https://graph.microsoft.com/')) {
+          reads++;
+          if (scenario === 'pagination') {
+            if (reads === 1) return Response.json({ value: channel, '@odata.nextLink': url.split('?')[0] + '?$skiptoken=fixture' });
+            if (reads === 2) {
+              expect(url).toContain('$skiptoken=fixture');
+              return new Response(null, { status: 503 });
+            }
+            expect(url).toContain('$top=50');
+          }
+          if (scenario === 'uncertain-send' && reads === 1) return Response.json({ value: [] });
+          if (scenario === 'forbidden') return new Response(null, { status: 403 });
+          if (scenario === 'throttled' && reads === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '2' } });
+          if (scenario === 'retry-after-exceeds-window')
+            return new Response(null, { status: 503, headers: { 'Retry-After': '120' } });
+          if (scenario === 'network' && reads === 1) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+          if (scenario === 'timeout' && reads === 1) throw new DOMException('Fixture timed out', 'TimeoutError');
+          if (scenario === 'mismatch') {
+            const message = structuredClone(channel[0]);
+            const [{ content }] = message.attachments as Array<{content: {actions: Array<{url:string}>}}>;
+            content.actions[0].url = origin + '/wp-admin/post.php?post=102&action=edit';
+            return Response.json({ value: [message] });
+          }
+          if (scenario === 'duplicate') return Response.json({value:[channel[0], {...channel[0], id:'duplicate'}]});
+          if (['exhausted', 'expired', 'withdrawn'].includes(scenario) || scenario === 'delayed' && reads < 3)
+            return Response.json({ value: [] });
+        }
+        return h.transport.request(url, init);
+      } };
+      const guard = async () => {};
+      const provider = createDispatchWordPressTeams(entry, data1, transport, guard, site, guard, {
+        now: () => now, expiresAt: scenario === 'expired' ? 1251 : 90_000,
+        async assertCurrent() { if (scenario === 'withdrawn' && sleeps.length) throw new Error('withdrawn'); },
+        async sleep(ms: number) { sleeps.push(ms); now += scenario === 'expired' ? ms + 1 : ms; },
+      });
+      await provider.writes.notify(h.env, h.client, 'article.txt', 101, h.formatted, '', '');
+      const confirmation = provider.verifyNotification(providerKey(entry), 101);
+      if (['delayed', 'throttled', 'network', 'timeout', 'pagination', 'uncertain-send'].includes(scenario)) await expect(confirmation).resolves.toBe('sent-message-id');
+      else await expect(confirmation).rejects.toThrow();
+      expect(sends).toBe(1);
+      if (scenario === 'throttled') expect(sleeps).toEqual([2000]);
+      if (scenario === 'pagination') expect(reads).toBe(3);
+      if (['forbidden', 'duplicate', 'mismatch', 'expired', 'withdrawn', 'retry-after-exceeds-window'].includes(scenario)) expect(reads).toBe(1);
+      if (scenario === 'exhausted') expect(reads).toBeLessThanOrEqual(8);
+    });
+});
