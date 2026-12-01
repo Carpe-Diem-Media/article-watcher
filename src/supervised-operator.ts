@@ -145,7 +145,7 @@ type StandingPhase = 'authority' | 'preflight' | 'discovery' | 'policy' | 'admis
   'initial-qualification' | 'preparation' | 'ready-qualification' | 'handoff';
 
 export async function runStandingStagingOperator(pin: StandingApprovalPin, provider: StandingStagingBinding,
-  reserveJobs: (keys: string[]) => Promise<void>, reportPhase?: (phase: StandingPhase) => void) {
+  reserveJobs: (keys: string[]) => Promise<void>, reportPhase?: (phase: StandingPhase) => void, admissionOnly = false) {
   reportPhase?.('authority');
   const authority = await readStandingApproval(pin);
   const currentApproval = async () => { await readStandingApproval(pin); };
@@ -160,6 +160,7 @@ export async function runStandingStagingOperator(pin: StandingApprovalPin, provi
     }, authority.activationAuthority));
     continuation = { ...authority.continuation, historical };
   }
+  requireScope(!admissionOnly || continuation);
   const binding: OfflineStandingOperatorBinding = {
     ...provider, authority, target: authority.target, rootId: authority.rootId,
     discoveryGraph: { ...provider.discoveryGraph, companies: authority.companies },
@@ -174,12 +175,12 @@ export async function runStandingStagingOperator(pin: StandingApprovalPin, provi
         validFrom: grant.validFrom, expiresAt: grant.validUntil };
     },
   };
-  return runStandingOperator(binding, authority, currentApproval, { pin, reserveJobs, activationAuthority: authority.activationAuthority, continuation, reportPhase });
+  return runStandingOperator(binding, authority, currentApproval, { pin, reserveJobs, activationAuthority: authority.activationAuthority, continuation, reportPhase, admissionOnly });
 }
 
 async function runStandingOperator(binding: OfflineStandingOperatorBinding, authority: OfflineStandingOperatorBinding['authority'],
   currentApproval: () => Promise<void>,
-  staging?: { pin: StandingApprovalPin; reserveJobs: (keys: string[]) => Promise<void>; activationAuthority?: StandingActivationAuthority; continuation?: Continuation; reportPhase?: (phase: StandingPhase) => void }) {
+  staging?: { pin: StandingApprovalPin; reserveJobs: (keys: string[]) => Promise<void>; activationAuthority?: StandingActivationAuthority; continuation?: Continuation; reportPhase?: (phase: StandingPhase) => void; admissionOnly?: boolean }) {
   const reportPhase = staging?.reportPhase;
   reportPhase?.('preflight');
   const continuation = staging?.continuation;
@@ -365,10 +366,19 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
   }
   if (continuation) {
     requireScope(jobs.length === continuation.keys.length && !outcomes.some(item => item.key !== null));
-    reportPhase?.('handoff');
+    reportPhase?.('ready-qualification');
+    const selected = [];
     for (const { setup } of jobs) {
       const attempt = await binding.handoffGrant(setup);
       requireScope(attempt);
+      const [verification] = await operator.handoff(setup.company, setup.job, attempt, true);
+      if (verification?.status === 'rejected') throw verification.reason;
+      requireScope(!verification || verification.value.outcome === 'archived');
+      selected.push({ setup, attempt });
+    }
+    if (staging?.admissionOnly) return selected.map(({ setup }) => ({ key: jobKey(setup), state: 'verified' }));
+    reportPhase?.('handoff');
+    for (const { setup, attempt } of selected) {
       const [result] = await operator.handoff(setup.company, setup.job, attempt);
       if (result.status === 'rejected') throw result.reason;
       outcomes.push({ key: jobKey(setup), state: result.value.outcome === 'archived' ? 'awaiting_editor' : 'held',
@@ -916,7 +926,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       }
       return outcomes;
     },
-    async handoff(company: string, jobId: string, attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>) {
+    async handoff(company: string, jobId: string, attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>, admissionOnly = false) {
       const approved = await approvedJob(company, jobId);
       const job = await routeFor(approved.setup);
       requireScope(job);
@@ -941,12 +951,12 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       }
       const accepted = await load<SupervisedHandoffEvidence>('finalPass', key);
       requireScope(accepted?.state === 'qualified' && accepted.evidence.checkpoint.key === key);
-      return handoff(job, accepted.evidence, attempt);
+      return handoff(job, accepted.evidence, attempt, admissionOnly);
     },
   };
 
   async function handoff(job: SupervisedHandoffJob, evidence: SupervisedHandoffEvidence,
-    attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>) {
+    attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>, admissionOnly = false) {
     const selected = await readStagingReadyRow(db, jobKey(job.setup));
     requireScope(selected?.state === 'ready' || selected?.state === 'awaiting_editor');
     if (selected.state === 'ready') {
@@ -954,17 +964,17 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       await checkReady(job, evidence);
     }
     await observe('handoff', job.setup);
-    return dispatch(job, evidence, attempt, selected.state === 'awaiting_editor');
+    return dispatch(job, evidence, attempt, selected.state === 'awaiting_editor', admissionOnly);
   }
 
   function dispatch(job: SupervisedHandoffJob, evidence: SupervisedHandoffEvidence,
-    attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>, readOnly: boolean) {
+    attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>, readOnly: boolean, admissionOnly = false) {
     const key = jobKey(job.setup);
     return executeSupervisedHandoff({ job, evidence, provenance, db, databaseId: approval.databaseId, sourceSha: approval.sourceSha,
       directory: binding.dispatchDirectory, policies, intake, authorizeRoute: authorization(job).authorize,
       graph: binding.graph, dispatchGraph: binding.dispatchGraph, dispatchWordPressTeams: binding.dispatchWordPressTeams,
       journal: async requested => requested === key ? readCheckpoint(job) : null,
-      continuation: historical ? { preparationSourceSha: historical.sourceSha,
+      continuation: historical ? { preparationSourceSha: historical.sourceSha, admissionOnly, terminalOnly: readOnly,
         stoppedLockDigest: !readOnly && standing?.continuation?.stoppedWriter?.key === key
           ? standing.continuation.stoppedWriter.digest : undefined } : undefined,
       teamsCredentialReference: teams.credentialReference, webhookSha256: teams.webhookSha256,

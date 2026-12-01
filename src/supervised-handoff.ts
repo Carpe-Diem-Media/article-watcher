@@ -1,7 +1,7 @@
 /** Single-job supervised dispatch for an already verified routed READY package. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { releaseStoppedDispatchOwner, withDispatchOwnership } from './dispatch-session';
+import { checkDispatchAdmission, releaseStoppedDispatchOwner, withDispatchOwnership } from './dispatch-session';
 import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
 import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch-wordpress-teams';
 import { dispatchReadyPair, readDispatchRecoverySnapshot, type Attempt, type Effect, type Entry } from './ready-dispatch';
@@ -63,7 +63,7 @@ export interface SupervisedHandoffInput {
   webhookSha256: string;
   attempt: { id: string; operator: string; validFrom: number; expiresAt: number };
   now(): number;
-  continuation?: { preparationSourceSha: string; stoppedLockDigest?: string };
+  continuation?: { preparationSourceSha: string; stoppedLockDigest?: string; admissionOnly?: boolean; terminalOnly?: boolean };
 }
 
 /**
@@ -158,6 +158,14 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
   }
 
   const stoppedLockDigest = input.continuation?.stoppedLockDigest;
+  const terminalOnly = input.continuation?.terminalOnly === true;
+  if (input.continuation?.admissionOnly && !terminalOnly) {
+    if (!await unstartedSnapshot()) throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
+    await checkDispatchAdmission({ directory: input.directory, databaseId: input.databaseId, key, stoppedLockDigest });
+    if (!await reconcileUnstarted()) throw new Error(stoppedLockDigest
+      ? 'RECOVERY_OUTCOME_UNVERIFIED' : 'CONTINUATION_EFFECTS_NOT_ABSENT');
+    return [];
+  }
   if (stoppedLockDigest) {
     if (!await unstartedSnapshot()) throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
     await releaseStoppedDispatchOwner({ directory: input.directory, databaseId: input.databaseId, key,
@@ -170,13 +178,12 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     });
   }
 
-  return withDispatchOwnership({ directory: input.directory, databaseId: input.databaseId, keys: [key],
-    assertAuthority: () => input.assertCurrent() }, async session => {
+  async function execute(session: { assertOwner(): Promise<void>; assertLockOwner(): Promise<void> }) {
     if (input.continuation) {
       const snapshot = await readDispatchRecoverySnapshot(input.db, key);
-      if (snapshot.journey?.state === 'awaiting_editor') {
+      if (terminalOnly) {
         const previous = snapshot.claim ? JSON.parse(snapshot.claim) : null;
-        if (previous?.approval !== approval || !isDeepStrictEqual(previous.attempt, attempt))
+        if (snapshot.journey?.state !== 'awaiting_editor' || previous?.approval !== approval || !isDeepStrictEqual(previous.attempt, attempt))
           throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
       } else if (!await reconcileUnstarted()) {
         throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
@@ -200,7 +207,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     });
     const results = await dispatchReadyPair(approval, attempt, {
       db: input.db, databaseId: input.databaseId, sourceSha: input.sourceSha, now: input.now,
-      routing, routedHandoff: true, supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
+      routing, routedHandoff: true, ...(terminalOnly && { terminalOnly: true }), supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
       async verifyAuthority(bytes, supplied, selected, effect) {
         if (bytes !== approval || !isDeepStrictEqual(supplied, attempt) || selected && selected !== key ||
             effect && !effects.includes(effect)) throw new Error('SUPERVISED_HANDOFF_AUTHORITY_SCOPE_INVALID');
@@ -227,7 +234,13 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     if (results.some(item => item.status === 'rejected' || item.value.outcome === 'held'))
       throw new HeldDispatchResults(results);
     return results;
-  }).catch(error => {
+  }
+
+  const run = terminalOnly
+    ? execute({ assertOwner: () => input.assertCurrent(), assertLockOwner: () => input.assertCurrent() })
+    : withDispatchOwnership({ directory: input.directory, databaseId: input.databaseId, keys: [key],
+      assertAuthority: () => input.assertCurrent() }, execute);
+  return run.catch(error => {
     if (error instanceof HeldDispatchResults) return error.results;
     throw error;
   });
