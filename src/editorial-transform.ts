@@ -245,7 +245,10 @@ export function buildTransformRequest(
 
 type Context = ReturnType<typeof buildTransformRequest>;
 
-export async function proposeWithDeadline(options: TransformOptions, request: TransformRequest): Promise<unknown> {
+export async function proposeWithDeadline<Request>(
+  options: { propose(request: Request, signal: AbortSignal): Promise<unknown>; deadlineMs?: number },
+  request: Request,
+): Promise<unknown> {
   const controller = new AbortController();
   const deadline = options.deadlineMs ?? limits.deadlineMs;
   let timer: ReturnType<typeof setTimeout> | undefined;

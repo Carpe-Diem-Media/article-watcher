@@ -34,6 +34,8 @@ export type DiscoveredJob = {
   mediaSelection: 'waiver_required' | 'selection_required' | 'ambiguous';
 };
 
+export const isClientInstructions = (name: string) => name.toLowerCase() === 'client instructions.txt';
+
 const rawLane = '00-raw-unedited';
 const maxCompanies = 100;
 const maxCandidates = 1000;
@@ -80,7 +82,7 @@ export function bindDiscoveryCompanies(tenant: string, rootId: string, approved:
 
 export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>) {
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal') {
   const companyNames = new Set(configured.map(item => item.company));
   const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
   const graph = new GraphRead(source.request);
@@ -152,13 +154,15 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
           hold('DISCOVERY_JOB_FOLDER_CHANGED');
           continue;
         }
+        const isInstructions = (name: string) => mode === 'editorial-proposal' && isClientInstructions(name);
+        const content = files.filter(file => typeof file.name !== 'string' || !isInstructions(file.name));
         if (files.length < 1 || files.length > 16 || files.some(item => !validId(item.id) || configuredIds.has(item.id) ||
             !item.file || item.folder || !belongs(item, folder.id) || !validTag(item.eTag) ||
             typeof item.name !== 'string' || !item.name || /[\\/\x00-\x1f]/.test(item.name) ||
             !Number.isSafeInteger(item.size) || item.size! <= 0 || item.size! > 4 * 1024 * 1024) ||
             new Set(files.map(item => item.name.toLowerCase())).size !== files.length ||
-            files.filter(item => isSupportedArticleFile(item.name)).length !== 1 ||
-            files.some(item => !isSupportedArticleFile(item.name) && !/\.(jpe?g|png|webp)$/i.test(item.name))) {
+            content.filter(item => isSupportedArticleFile(item.name)).length !== 1 ||
+            content.some(item => !isSupportedArticleFile(item.name) && !/\.(jpe?g|png|webp)$/i.test(item.name))) {
           hold('DISCOVERY_RAW_INVENTORY_INVALID');
           continue;
         }
@@ -169,7 +173,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
           observedIds.add(id);
         }
         const observed = { company, job, key: preparedArticleKey(company, job), folder: entry(folder, rawParentId), originals };
-        const mediaSelection = files.length === 1 ? 'waiver_required' : files.length === 2 ? 'selection_required' : 'ambiguous';
+        const mediaSelection = content.length === 1 ? 'waiver_required' : content.length === 2 ? 'selection_required' : 'ambiguous';
         candidates.push({ ...observed, state: 'discovered', mediaSelection, inventoryRevision: await sha256(canonicalJson(observed)) });
       }
     } catch (error) {
