@@ -1,3 +1,6 @@
+import { applyArticleJobsMetadata } from '../../src/article-jobs-metadata';
+import { staffInventoryDigest } from '../../src/staff-intake';
+import { jobFields, jobPin } from './article-jobs-fixture';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -32,6 +35,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
     const archiveRecovery = scenario === 'standing authenticated archive recovery';
     const continuation = archiveRecovery || scenario === 'standing authenticated continuation';
     const markerEffects = scenario === 'standing authenticated marker effects';
+    const nativeMetadata = scenario.startsWith('standing native metadata');
     const positiveFormats = scenario === 'standing formats';
     const heldFormats = scenario === 'standing format holds';
     const authenticated = scenario.startsWith('standing authenticated');
@@ -315,6 +319,66 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             },
           });
           const run = () => runOfflineStandingOperator(makeBinding());
+          if (nativeMetadata) {
+            const { setup, readyBytes } = first;
+            const key = keyOf(setup);
+            const { submission, originals } = await first.intake.readSource();
+            const files = [submission.article, ...submission.media].map(file => ({
+              ...file, etag: originals.find(item => item.id === file.id)!.etag,
+            }));
+            const originalBytes = files.map(file => Uint8Array.from(file.bytes));
+            const expectedInventoryDigest = staffInventoryDigest(files);
+            const host = makeBinding();
+            const forbidden = () => { throw new Error('Dispatch is prohibited'); };
+            const metadataGraph = {
+              tenant,
+              request: vi.fn<typeof fetch>(async (url, init) => {
+                expect(String(url)).toContain('/lists/fixture-list/items/7?$expand=fields');
+                expect(init).toMatchObject({ method: 'GET', redirect: 'error' });
+                return Response.json({ id: jobPin.item,
+                  eTag: scenario.endsWith('stale release') && created.get(key)!.includes('manifest.json')
+                    ? '"metadata-v2"' : jobPin.etag,
+                  fields: { ...jobFields, Company: setup.company, JobReference: setup.job, RequestedLocal: 'invalid' },
+                });
+              }),
+            };
+            const execute = () => runOfflineStandingOperator({
+              ...host, handoffGrant: async () => null, dispatchGraph: forbidden, dispatchWordPressTeams: forbidden,
+              async readCandidate(candidate, namespace, assertCurrent) {
+                const result = await host.readCandidate(candidate);
+                expect(namespace.site).toBe(jobPin.site);
+                return applyArticleJobsMetadata(result, metadataGraph, jobPin, {
+                  company: setup.company, job: setup.job, profiles: { [setup.company]: 'en' },
+                  expectedInventoryDigest, ctaAuthority: setup.inputs.cta!.authority, now: time,
+                }, assertCurrent);
+              },
+            });
+            const outcome = (await execute()).find(item => item.key === key);
+            if (scenario.endsWith('stale release')) {
+              expect(outcome).toMatchObject({ key, state: 'held', reason: expect.stringContaining('ARTICLE_JOBS_CORRECTION') });
+              expect(readyBytes.has('READY')).toBe(false);
+              expect((await execute()).find(item => item.key === key)).toMatchObject({ key, state: 'held' });
+              return;
+            }
+            expect(outcome).toMatchObject({ key, state: 'pending', reason: 'HANDOFF_GRANT_DENIED' });
+            const row = (await readStagingReadyRow(db, key))!;
+            const manifest = JSON.parse(row.manifest) as Manifest;
+            const articleText = new TextDecoder().decode(readyBytes.get(manifest.article.name)!);
+            expect(articleText).toBe(new TextDecoder().decode(originalBytes[0]).trimEnd() + '\n');
+            expect(manifest).toMatchObject({ publication: { exception: 'invalid_date' },
+              route: { decision: { child: { termId: setup.destination.category } } },
+              approval: { binding: { candidateHash: hash(articleText),
+                reportHash: hash(readyBytes.get(manifest.report.name)!) } },
+              featured: { sourceId: files[1].id, sha256: hash(originalBytes[1]) } });
+            expect(new TextDecoder().decode(readyBytes.get('READY'))).toBe(row.manifest_digest);
+            expect(created.get(key)!.at(-1)).toBe('READY');
+            const writes = [...created.get(key)!];
+            expect(await execute()).toContainEqual(outcome);
+            expect(created.get(key)).toEqual(writes);
+            expect(files.map(file => Uint8Array.from(file.bytes))).toEqual(originalBytes);
+            expect(metadataGraph.request.mock.calls.length).toBeGreaterThan(2);
+            return;
+          }
           if (positiveFormats || heldFormats) {
             const forbiddenDispatch = () => { throw new Error('Preparation qualification must not open dispatch'); };
             const qualifyFormats = () => runOfflineStandingOperator({

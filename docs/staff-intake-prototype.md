@@ -58,3 +58,34 @@ A correction requires fresh validation and any applicable guarded review.
 
 The prototype runs offline. Wiring it into native SharePoint Article Jobs
 metadata and evaluating staff-approved client samples remain separate work.
+
+## Native Article Jobs read adapter
+
+`applyArticleJobsMetadata` composes with the standing binding's existing
+`readCandidate` after verified source readback. Return its whole result to the
+operator, including the metadata guard. The operator binds the proposal and
+list item revision into the existing intake authority revision and rechecks
+the item during qualification, preparation, review and READY release.
+
+The trusted binding supplies the tenant, site, list, item ID, expected item
+eTag and reviewed internal column mapping. It also supplies the earlier
+inventory digest and, for a previously reviewed proposal, its proposal digest.
+These pins come from an independent trusted snapshot. Do not compute the
+expected values from the row or inventory being checked. Use the guarded
+transport for the verified tenant. It must honor the request's abort signal,
+including during body reads. The adapter reads one item, with a 10-second
+request deadline and a 64 KiB response cap.
+
+The fixture column mapping is defined by `articleJobsColumns`.
+`Company`, `JobReference`, `ArticleFilename` and `FeaturedImageFilename`
+map to the identity and file selections above. The six `Cta*` columns map to
+the corresponding CTA fields. `RequestedLocal` and `Language` map to the
+optional worksheet fields. Use internal API names and keep the URL and local
+time columns as text. Verify the live schema and scoped list read permission
+before using a real list. The fixtures do not establish either.
+
+A field correction is a hold. HTTP failures and transport failures remain
+provider errors. A stale row or changed proposal cannot authorize a new
+release under the earlier pins. Readback does not make operations on the
+list, file storage and preparation checkpoint atomic. There are no list
+writes. The standing binding can still use its existing non-list path.

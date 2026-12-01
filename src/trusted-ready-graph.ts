@@ -57,7 +57,7 @@ function transferUrl(value: string | undefined, approvedOrigins: readonly string
   return url.href;
 }
 
-async function boundedBody(response: Response, limit: number) {
+export async function boundedBody(response: Response, limit: number) {
   const reader = response.body?.getReader();
   requireThat(reader, 'Graph content body is missing');
   const chunks: Uint8Array[] = [];

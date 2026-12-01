@@ -1,3 +1,4 @@
+import { ArticleJobsCorrection } from './article-jobs-metadata';
 import { readStandingApproval, readStandingPreparation, type StandingApproval, standingWithdrawn, type StandingActivationAuthority, type StandingApprovalPin } from './standing-approval';
 /** Explicit, draft-only composition for a reviewed private operator binding. */
 import { isDeepStrictEqual } from 'node:util';
@@ -87,7 +88,7 @@ const jobPreflightHolds = new Set(['GRAPH_FOLDER_MISSING_OR_COLLISION', 'GRAPH_F
 
 function jobContentHold(error: unknown) {
   return contentError(error) ?? (error instanceof RawSourceValidationError ? 'RAW_SOURCE_INVALID' :
-    error instanceof StandingGrantDenied || error instanceof JobQualificationError || error instanceof StagingPreflightError &&
+    error instanceof ArticleJobsCorrection || error instanceof StandingGrantDenied || error instanceof JobQualificationError || error instanceof StagingPreflightError &&
       error.status === undefined && jobPreflightHolds.has(error.code) ? error.message : undefined);
 }
 
@@ -116,6 +117,7 @@ export interface OfflineStandingOperatorBinding extends Omit<SupervisedOperatorB
     setup: Omit<ReadySetup, 'company' | 'job' | 'raw' | 'ready' | 'originals' | 'editorialRevision'>;
     namespace: AdmittedJob['namespace'];
     campaign?: IntakeBinding['campaign'];
+    metadata?: { digest: string; assertCurrent(): Promise<void> };
   }>;
   handoffGrant(setup: ReadySetup, attempt?: Attempt): Promise<Attempt | null>;
 }
@@ -206,7 +208,7 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     ...binding.target, rootId: binding.rootId, companyId: company.companyId, rawParentId: company.rawParentId,
     readyParentId: company.readyParentId, archiveParentId: company.archiveParentId,
   });
-  const current = new Map<string, { digest: string; namespace: StandingNamespace; rawETag: string }>();
+  const current = new Map<string, { digest: string; namespace: StandingNamespace; rawETag: string; assertMetadataCurrent?: () => Promise<void> }>();
   const intakeCurrent = async (company: string) => {
     await currentApproval();
     return !staging || !await standingWithdrawn(staging.pin, 'INTAKE-' + ownerDigest(company));
@@ -221,6 +223,8 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     activationAuthority: staging?.activationAuthority,
     continuation,
     handoffGrant: binding.handoffGrant,
+    hasMetadata: (setup: ReadySetup) => !!current.get(jobKey(setup))?.assertMetadataCurrent,
+    assertMetadataCurrent: (setup: ReadySetup) => current.get(jobKey(setup))?.assertMetadataCurrent?.(),
     rawETag: (setup: ReadySetup) => current.get(jobKey(setup))?.rawETag,
   };
   const operator = await composeOperator(runtime, { ...authority, mode: supervisedBatchMode, jobs }, currentApproval, standing);
@@ -333,6 +337,8 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
       continue;
     }
     const { binding: source, featured } = derived;
+    if (read.metadata)
+      source.authorityRevision = await sha256(JSON.stringify([source.authorityRevision, read.metadata.digest]));
     const originals = source.originals.map(file => {
       const discovered = candidate.originals.find(item => item.id === file.id)!;
       return { ...file, name: discovered.name, size: discovered.size };
@@ -366,7 +372,7 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
       outcomes.push({ key: candidate.key, state: 'pending', reason: 'STANDING_GRANT_DENIED' });
       continue;
     }
-    current.set(candidate.key, { digest: grant.digest, namespace: scope, rawETag: candidate.folder.etag });
+    current.set(candidate.key, { digest: grant.digest, namespace: scope, rawETag: candidate.folder.etag, assertMetadataCurrent: read.metadata?.assertCurrent });
     jobs.push({ setup, namespace, intake: source });
   }
   if (continuation) {
@@ -460,6 +466,8 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     continuation?: Continuation;
     handoffGrant: OfflineStandingOperatorBinding['handoffGrant'];
     rawETag(setup: ReadySetup): string | undefined;
+    hasMetadata?(setup: ReadySetup): boolean;
+    assertMetadataCurrent?(setup: ReadySetup): Promise<void> | undefined;
   }) {
   const { approval, db } = binding;
   const { jobs, policy, owner, teams, operator } = record;
@@ -554,7 +562,9 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       const source = await binding.readSource(value);
       await currentApproval();
       if (standing && !await standing.authorized(job.setup, 'qualification')) throw new StandingGrantDenied();
-      return standing ? { ...source, submission: { ...source.submission, featured: job.setup.featured } } : source;
+      return standing ? { ...source, submission: { ...source.submission, featured: job.setup.featured,
+        ...(standing.hasMetadata?.(job.setup) && { plannedPublishAt: job.setup.plannedPublishAt }),
+      } } : source;
     },
   };
 
@@ -707,6 +717,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
         await currentApproval();
         await assertActive();
         if (standing && !await standing.authorized(job.setup, 'preparation')) throw new StandingGrantDenied();
+        await standing?.assertMetadataCurrent?.(job.setup);
         requireScope(isDeepStrictEqual(job, await routeFor(job.setup)));
       },
     });
@@ -729,6 +740,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     const row = await readStagingReadyRow(db, key);
     if (batch && (row?.state !== 'ready' || await hasProducerOwner(binding.producerDirectory, setup)))
       throw new StagePrerequisiteError('JOB_NOT_READY');
+    await standing?.assertMetadataCurrent?.(setup);
     const checkpoint = await readCheckpoint(job);
     requireScope(checkpoint && row?.state === 'ready');
     const manifest = JSON.parse(checkpoint.manifest);
@@ -770,6 +782,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
   }
 
   async function initialRoute({ setup, intake: source, namespace }: SupervisedApproval['jobs'][number]) {
+    await standing?.assertMetadataCurrent?.(setup);
     requireScope(await readStagingReadyRow(db, jobKey(setup)) === null);
     const preview = await previewRoute({ company: source.company, job: source.job, sourceRevision: source.sourceRevision },
       policies, intake);
