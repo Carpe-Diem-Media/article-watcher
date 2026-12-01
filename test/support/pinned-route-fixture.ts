@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean;
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -103,9 +103,9 @@ export async function createPinnedRouteFixture(options?: {
   const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + companySuffix };
   const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + companySuffix };
   const archiveParent = 'fixture-archive-sponsored-001' + companySuffix;
-  const approvedCtaLines = options?.discoveryMediaCount === 0 && !options.featuredCtaWithoutMedia
+  const approvedCtaLines = options?.articleInput?.cta ?? (options?.discoveryMediaCount === 0 && !options.featuredCtaWithoutMedia
     ? ctaLines.map(line => line === 'CTA beeld: featured' ? 'CTA beeld: none' : line)
-    : ctaLines;
+    : ctaLines);
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
     '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...approvedCtaLines,
@@ -113,7 +113,12 @@ export async function createPinnedRouteFixture(options?: {
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
   const imageBytes = options?.invalidContent === 'image' ? Uint8Array.of(1, 2, 3) : Uint8Array.from(rawImage);
-  const article = { id: 'fixture-article-001' + suffix, name: 'sponsor-article.txt', bytes: options?.invalidContent === 'article' ? new TextEncoder().encode('Incomplete article') : articleBytes };
+  const article = {
+    id: 'fixture-article-001' + suffix,
+    name: options?.articleInput?.name ?? 'sponsor-article.txt',
+    bytes: options?.articleInput?.bytes ??
+      (options?.invalidContent === 'article' ? new TextEncoder().encode('Incomplete article') : articleBytes),
+  };
   const image = { id: 'fixture-image-001' + suffix, name: 'sponsor-image.png', bytes: imageBytes };
   const media = options?.discoveryMediaCount === 0 ? [] : options?.discoveryMediaCount === 2
     ? [image, { ...image, id: image.id + '-extra', name: 'client alternative.png' }] : [image];

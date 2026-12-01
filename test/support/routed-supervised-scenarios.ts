@@ -20,6 +20,7 @@ import { createRoutedTrustedReadyGraphStorage } from '../../src/trusted-ready-gr
 import { openFreshRoutedDatabase, openLocalDatabase } from '../../src/external-e2e-database';
 import { readStagingReadyRow } from '../../src/staging-preflight';
 import { routedStagingReceiptDigest as digest } from '../../src/routed-staging-authority';
+import { standingFormats, standingFormatHolds } from './standing-format-fixtures';
 import { createPinnedRouteFixture } from './pinned-route-fixture';
 import { site as fixtureSite } from './routing-fixture';
 import { createRoutedStagingFixture, type Fixture } from './routed-staging-fixture';
@@ -31,6 +32,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
     const archiveRecovery = scenario === 'standing authenticated archive recovery';
     const continuation = archiveRecovery || scenario === 'standing authenticated continuation';
     const markerEffects = scenario === 'standing authenticated marker effects';
+    const positiveFormats = scenario === 'standing formats';
+    const heldFormats = scenario === 'standing format holds';
     const authenticated = scenario.startsWith('standing authenticated');
     const previous = state.fixtures;
     const restartDirectory = scenario.startsWith('standing') ? process.env.VAW55_REPLAY_FIXTURE : undefined;
@@ -49,7 +52,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           state.fixtures.push(await createPinnedRouteFixture({ slot: 'first', batchIndex: index, batchSize: authenticated ? 2 : scenario === 'discovery' ? 4 : count,
             repeatCompany: (authenticated && index === 2) || scenario === 'repeated company' || (scenario === 'discovery' && index === 2),
             localJob: (scenario.startsWith('standing') && (!authenticated || index < 2)) || scenario === 'same local job' || (scenario === 'discovery' && index < 2) ? 'advert-001' : undefined, db: allocation.db,
-            discoveryMediaCount: scenario === 'discovery' ? ([0, 2] as const)[index] :
+            articleInput: positiveFormats ? standingFormats[index] : heldFormats ? standingFormatHolds[index] : undefined,
+            discoveryMediaCount: heldFormats && index === 3 ? 2 : scenario === 'discovery' ? ([0, 2] as const)[index] :
               scenario === 'discovery waiver with featured CTA' ? 0 : undefined,
             featuredCtaWithoutMedia: scenario === 'discovery waiver with featured CTA',
             invalidContent: scenario === 'invalid content' ? (['article', 'image'] as const)[index] : undefined }));
@@ -311,6 +315,80 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             },
           });
           const run = () => runOfflineStandingOperator(makeBinding());
+          if (positiveFormats || heldFormats) {
+            const forbiddenDispatch = () => { throw new Error('Preparation qualification must not open dispatch'); };
+            const qualifyFormats = () => runOfflineStandingOperator({
+              ...makeBinding(), handoffGrant: async () => null,
+              dispatchWordPressTeams: forbiddenDispatch, dispatchGraph: forbiddenDispatch,
+            });
+            const readOriginals = async () => Promise.all(packageFixtures.map(async fixture => {
+              const { submission } = await fixture.intake.readSource();
+              return structuredClone([submission.article, ...submission.media]);
+            }));
+            const originals = await readOriginals();
+            const outcomes = await qualifyFormats();
+            for (const [index, fixture] of packageFixtures.entries()) {
+              const { setup, readyBytes } = fixture;
+              const key = keyOf(setup);
+              const row = await readStagingReadyRow(db, key);
+              const outcome = outcomes.find(item => item.key === key);
+              const pin = await db.prepare('SELECT decision_digest, manifest_digest, route FROM routing_job_pins WHERE job_key = ?')
+                .bind(key).first<{ decision_digest: string; manifest_digest: string; route: string }>();
+              if (heldFormats) {
+                const diagnostic = standingFormatHolds[index].diagnostic;
+                if (diagnostic) {
+                  expect(outcome).toMatchObject({ state: 'held', reason: 'PREPARATION_CONTENT_INVALID' });
+                  expect(row?.state).toBe('needs_attention');
+                  expect(row?.evidence).toContain(diagnostic);
+                } else {
+                  expect(outcome).toMatchObject({ state: 'held', reason: 'STANDING_INTAKE_DENIED' });
+                  expect(row).toBeNull();
+                }
+                expect(pin).toBeNull();
+                expect(readyBytes.size).toBe(0);
+                expect(created.get(key)).toEqual([]);
+                continue;
+              }
+              const sample = standingFormats[index];
+              expect(outcome).toMatchObject({ state: 'pending', reason: 'HANDOFF_GRANT_DENIED' });
+              expect(row?.state).toBe('ready');
+              const manifest = JSON.parse(row!.manifest) as Manifest;
+              expect(manifest).toMatchObject({ version: 2, company: setup.company, job: setup.job,
+                route: { decision: { child: { termId: setup.destination.category } } },
+                featured: { sourceId: originals[index][1].id, sha256: hash(originals[index][1].bytes) } });
+              expect(pin).toMatchObject({ decision_digest: manifest.routeDecisionDigest,
+                manifest_digest: hash(row!.manifest) });
+              expect(JSON.parse(pin!.route)).toEqual(manifest.route);
+              expect(manifest.originals).toEqual(originals[index].map(file => expect.objectContaining({
+                id: file.id, name: file.name, sha256: hash(file.bytes),
+              })));
+              const article = readyBytes.get(manifest.article.name)!;
+              const report = readyBytes.get(manifest.report.name)!;
+              expect(new TextDecoder().decode(article)).toBe(sample.canonical);
+              expect(manifest.article.sha256).toBe(hash(article));
+              expect(manifest.report.sha256).toBe(hash(report));
+              expect(manifest.approval).toMatchObject({ actor: 'fixture-owner', binding: {
+                candidateHash: hash(article), reportHash: hash(report), routeDecisionDigest: manifest.routeDecisionDigest,
+              } });
+              expect(JSON.parse(new TextDecoder().decode(report)).preparation.article).toMatchObject({
+                sourceId: originals[index][0].id, sourceName: sample.name, sourceSha256: hash(sample.bytes),
+                extractedSha256: hash(sample.extracted), outputSha256: hash(sample.canonical),
+              });
+              expect(new TextDecoder().decode(readyBytes.get('READY'))).toBe(row!.manifest_digest);
+              expect(readyBytes.get('manifest.json')).toEqual(new TextEncoder().encode(row!.manifest));
+              expect(created.get(key)).toEqual([manifest.article.name,
+                expect.stringMatching(/\.featured\.png$/), manifest.report.name, 'manifest.json', 'READY']);
+            }
+            expect(await readOriginals()).toEqual(originals);
+            const writes = structuredClone(created);
+            expect(await qualifyFormats()).toEqual(outcomes);
+            expect(created).toEqual(writes);
+            expect(await readOriginals()).toEqual(originals);
+            expect(providers.size).toBe(0);
+            expect(channel).toEqual([]);
+            expect(drafts.size).toBe(0);
+            return;
+          }
           if (authenticated) {
             let fixtureNow = Date.now();
             if (continuation) {
