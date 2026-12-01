@@ -137,14 +137,19 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
     await rm(join(directory, 'standing.lock'), { recursive: true });
     expect(await invoke(record, [3, 1])).toMatchObject({ code: 1, reason: 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' });
     expect((await readdir(directory)).filter(name => name.endsWith('-jobs.json'))).toHaveLength(0);
+    const wrongPredecessor = { approvalDigest: 'f'.repeat(64), sourceSha, reference: record.owner.reference, operator: record.operator };
+    expect(await invoke({ ...record, activationAuthority: wrongPredecessor }))
+      .toMatchObject({ code: 1, status: 'BLOCKED' });
     expect(await invoke()).toMatchObject({ code: 0, status: 'PARTIAL', jobs: [{ state: 'held' }, { state: 'held' }] });
-    const reservation = (await readdir(directory)).find(name => name.endsWith('-jobs.json'))!;
+    const reservation = 'standing-' + ownerDigest(JSON.stringify(record)) + '-jobs.json';
     const before = await readFile(join(directory, reservation), 'utf8');
     expect(JSON.parse(before)).toHaveLength(2);
     expect(await invoke()).toMatchObject({ code: 0, status: 'PARTIAL' });
     expect(await invoke(record, [2, 1])).toMatchObject({ code: 1, status: 'BLOCKED' });
     expect(await invoke(record, [0, 0])).toMatchObject({ code: 0, status: 'PASS', jobs: [] });
     expect(await readFile(join(directory, reservation), 'utf8')).toBe(before);
+    expect(await invoke({ ...record, activationAuthority: wrongPredecessor }))
+      .toMatchObject({ code: 1, status: 'BLOCKED' });
     const renewed = { ...record, owner: { ...record.owner, reference: 'fixture-retry-decision' } };
     expect(await invoke(renewed)).toMatchObject({ code: 1, status: 'BLOCKED' });
     const activationAuthority = {

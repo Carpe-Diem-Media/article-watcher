@@ -373,6 +373,50 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               expect(candidateReads).toBe(0);
               state.fixtures.pop();
             }
+            async function policyEvidence() {
+              return {
+                active: (await allocation.db.prepare('SELECT * FROM routing_active_policy').all()).results,
+                versions: (await allocation.db.prepare('SELECT * FROM routing_policy_versions ORDER BY revision').all()).results,
+                audit: (await allocation.db.prepare('SELECT * FROM routing_policy_audit ORDER BY operation_id').all()).results,
+              };
+            }
+            let previousPolicy: Awaited<ReturnType<typeof policyEvidence>> | undefined;
+            if (!markerEffects) {
+              const intakeMarkers = registered.map(item => join(directory, 'INTAKE-' + hash(item.company)));
+              for (const marker of intakeMarkers) await writeFile(marker, '');
+              await invoke();
+              expect(candidateReads).toBe(0);
+              previousPolicy = await policyEvidence();
+              expect(previousPolicy.active).toHaveLength(1);
+              reserved.length = 0;
+              for (const marker of intakeMarkers) await rm(marker);
+              const activationAuthority = { approvalDigest: pin.digest, sourceSha: pin.sourceSha,
+                reference: approved.owner.reference, operator: approved.operator };
+              const renewed = { ...approved, sourceSha: 'e'.repeat(40),
+                owner: { ...approved.owner, reference: 'fixture-cross-version-retry' }, activationAuthority };
+              expect(renewed.sourceSha).not.toBe(pin.sourceSha);
+              pin.sourceSha = renewed.sourceSha;
+              async function repin(value: object) {
+                const bytes = JSON.stringify(value);
+                await writeFile(file, bytes, { mode: 0o600 });
+                pin.digest = hash(bytes);
+              }
+              await repin({ ...renewed, activationAuthority: { ...activationAuthority, sourceSha: 'b'.repeat(40) } });
+              await expect(invoke()).rejects.toThrow();
+              await repin({ ...renewed, validUntil: Date.now() - 1 });
+              await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+              await repin(renewed);
+              expect(pin.digest).not.toBe(activationAuthority.approvalDigest);
+              for (const name of ['STOP', 'WITHDRAWN']) {
+                const marker = join(directory, name);
+                await writeFile(marker, '');
+                await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+                await rm(marker);
+              }
+              expect(await policyEvidence()).toEqual(previousPolicy);
+              expect(candidateReads).toBe(0);
+              reserved.length = 0;
+            }
             const result = await invoke();
             const expectedTaxonomy = policy.categories.map(({ termId, slug, taxonomy, parentId }) =>
               ({ termId, slug, taxonomy, parentId }));
@@ -418,12 +462,27 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               expect(await readStagingReadyRow(db, keyOf(setup))).toMatchObject({ state: 'awaiting_editor',
                 evidence: expect.stringContaining(`"categoryIds":[${setup.destination.category}]`) });
             }
+            if (previousPolicy) {
+              expect(await policyEvidence()).toEqual(previousPolicy);
+              const journals = (await readdir(directory)).filter(name => name.endsWith('.journal'));
+              const prepared = (await Promise.all(journals.map(async name =>
+                JSON.parse(await readFile(join(directory, name), 'utf8')))))
+                .filter(journal => journal.kind === 'article-watcher-producer-v1');
+              expect(prepared).toHaveLength(3);
+              for (const { setup } of packageFixtures) {
+                expect(prepared.find(journal => journal.checkpoint?.key === keyOf(setup))).toMatchObject({
+                  sourceSha: pin.sourceSha,
+                  provenance: { approvalDigest: pin.digest, approvalReference: 'fixture-cross-version-retry' },
+                });
+              }
+            }
             const writes = [...providers.values()].map(provider => provider.writes());
             await allocation.close();
             allocation = await openLocalDatabase(dbDirectory, true);
             await invoke();
             expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
             expect(channel).toHaveLength(3);
+            if (previousPolicy) expect(await policyEvidence()).toEqual(previousPolicy);
             return;
           }
           async function replayInNewProcess() {

@@ -232,7 +232,10 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
     outcomes.push({ key: null, company: item.name, state: registered ? 'pending' : 'held',
       reason: registered ? 'STANDING_GRANT_DENIED' : 'DISCOVERY_UNKNOWN_COMPANY' });
   }
-  if (!(await new PolicyStore(binding.db, authority.policy.site).active())) await operator.installPolicy();
+  if (!(await new PolicyStore(binding.db, authority.policy.site).active())) {
+    requireScope(!staging?.activationAuthority);
+    await operator.installPolicy();
+  }
   const active = await operator.activePolicy();
   for (const item of scan.held) {
     outcomes.push(item.key ? await operator.holdDiscoveredKey(item.key, item.reason)
@@ -435,9 +438,8 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     async authorizeActivation({ activation, approval: policyApproval }) {
       await currentApproval();
       if (activation.grant.action !== 'activate' || policyApproval.grant.action !== 'approve') return false;
-      if (bound(activation) && bound(policyApproval)) return true;
       const prior = standing?.activationAuthority;
-      if (!prior) return false;
+      if (!prior) return bound(activation) && bound(policyApproval);
       const priorSlot = ownerDigest(JSON.stringify([approval.mode, prior.approvalDigest, prior.sourceSha, approval.databaseId]));
       const matchesPrior = (request: typeof activation, action: 'activate' | 'approve') =>
         isDeepStrictEqual(request.grant, { ...grant(action), actor: prior.operator, reference: prior.reference,
