@@ -125,8 +125,8 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
         error => ({ code: error.code, ...JSON.parse(error.stdout) }),
       );
     };
-    expect(await invoke({ ...record, sourceSha: 'f'.repeat(40) })).toMatchObject({ code: 1, status: 'BLOCKED' });
-    expect(await invoke({ ...record, bindingDigest: 'f'.repeat(64) })).toMatchObject({ code: 1, status: 'BLOCKED' });
+    expect(await invoke({ ...record, sourceSha: 'f'.repeat(40) })).toMatchObject({ code: 1, status: 'BLOCKED', failedPhase: 'authority' });
+    expect(await invoke({ ...record, bindingDigest: 'f'.repeat(64) })).toMatchObject({ code: 1, status: 'BLOCKED', failedPhase: 'binding' });
     await expect(readFile(trace)).rejects.toMatchObject({ code: 'ENOENT' });
     for (const key of ['databaseId', ...Object.keys(record.evidence)]) {
       expect(await invoke(record, [1, 1], { [key]: alternate })).toMatchObject({ code: 1, status: 'BLOCKED' });
@@ -135,7 +135,7 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
     await mkdir(join(directory, 'standing.lock'), { mode: 0o700 });
     expect(await invoke()).toMatchObject({ code: 1, status: 'BLOCKED' });
     await rm(join(directory, 'standing.lock'), { recursive: true });
-    expect(await invoke(record, [3, 1])).toMatchObject({ code: 1, reason: 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' });
+    expect(await invoke(record, [3, 1])).toMatchObject({ code: 1, failedPhase: 'discovery', reason: 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' });
     expect((await readdir(directory)).filter(name => name.endsWith('-jobs.json'))).toHaveLength(0);
     const wrongPredecessor = { approvalDigest: 'f'.repeat(64), sourceSha, reference: record.owner.reference, operator: record.operator };
     expect(await invoke({ ...record, activationAuthority: wrongPredecessor }))

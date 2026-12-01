@@ -126,24 +126,35 @@ export async function recoverDispatchOwnership(options: {
   } });
 }
 
-/** Release only the exact stopped writer under the calling route's recovery policy. */
-export async function releaseStoppedDispatchOwner(options: {
-  directory: string; databaseId: string; key: string; authorize(lockDigest: string): Promise<void>;
-  reconcile(lockDigest: string): Promise<boolean>;
+/** Read-only lock admission. Recovery and acquisition recheck ownership before making changes. */
+export async function checkDispatchAdmission(options: {
+  directory: string; databaseId: string; key: string; stoppedLockDigest?: string;
 }) {
   const scope = scopeFor(options.databaseId, options.key);
   const path = join(options.directory, 'dispatch-' + scope + '.lock');
   await privateDirectory(options.directory);
-  const bytes = await readPrivate(path);
-  const lock = JSON.parse(bytes) as { kind: string; scope: string; pid: number; processIdentity: string };
-  const lockDigest = createHash('sha256').update(bytes).digest('hex');
-  await options.authorize(lockDigest);
-  if (lock.kind !== 'article-watcher-dispatch-owner-v1' || lock.scope !== scope ||
-      !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || typeof lock.processIdentity !== 'string') fail('RECOVERY_BINDING_INVALID');
-  try {
-    if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  try { await lstat(path + '.recovery'); fail('OWNERSHIP_RECOVERY_IN_PROGRESS'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  if (options.stoppedLockDigest) {
+    await readStoppedLock(path, scope, async digest => {
+      if (digest !== options.stoppedLockDigest) fail('CONTINUATION_LOCK_MISMATCH');
+    });
+  } else {
+    try { await lstat(path); fail('CONTINUATION_LOCK_MISMATCH'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+}
 
+/** Release only the exact stopped writer under the calling route's recovery policy. */
+export async function releaseStoppedDispatchOwner(options: {
+  directory: string; databaseId: string; key: string; authorize(lockDigest: string): Promise<void>;
+  reconcile(lockDigest: string): Promise<boolean>;
+  preserveLock?: true;
+}) {
+  const scope = scopeFor(options.databaseId, options.key);
+  const path = join(options.directory, 'dispatch-' + scope + '.lock');
+  await privateDirectory(options.directory);
+  const { bytes, lock, lockDigest } = await readStoppedLock(path, scope, options.authorize);
   const mutex = path + '.recovery';
   await createPrivate(mutex, lockDigest, options.directory);
   if (await readPrivate(path) !== bytes) fail('OWNERSHIP_CHANGED_DURING_RECOVERY');
@@ -155,8 +166,24 @@ export async function releaseStoppedDispatchOwner(options: {
     if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   await options.authorize(lockDigest);
+  if (options.preserveLock) await createPrivate(path + '.recovered-' + lockDigest, bytes, options.directory);
+  await options.authorize(lockDigest);
   await unlink(path);
   await syncDirectory(options.directory);
   await unlink(mutex);
   await syncDirectory(options.directory);
+}
+
+
+async function readStoppedLock(path: string, scope: string, authorize: (digest: string) => Promise<void>) {
+  const bytes = await readPrivate(path);
+  const lock = JSON.parse(bytes) as { kind: string; scope: string; pid: number; processIdentity: string };
+  const lockDigest = createHash('sha256').update(bytes).digest('hex');
+  await authorize(lockDigest);
+  if (lock.kind !== 'article-watcher-dispatch-owner-v1' || lock.scope !== scope ||
+      !Number.isSafeInteger(lock.pid) || lock.pid <= 0 || typeof lock.processIdentity !== 'string') fail('RECOVERY_BINDING_INVALID');
+  try {
+    if (await processIdentity(lock.pid) === lock.processIdentity) fail('PREVIOUS_WRITER_STILL_RUNNING');
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  return { bytes, lock, lockDigest };
 }

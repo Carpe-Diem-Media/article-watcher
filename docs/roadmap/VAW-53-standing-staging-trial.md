@@ -24,3 +24,19 @@ The existing binding contract supplies provider transports. A reviewed private s
 ### Reuse the active policy on an authorized retry
 
 When retaining the isolated D1 allocation, record the prior activation authority in the new protected record's `activationAuthority` field. Use the approval file digest, source SHA, owner decision reference, and operator that authorized the active policy. Verify those values against the preserved record and D1 activation evidence. Pin the same policy revision, semantic digest and reviewed Git source in the new record. The prior authority authenticates the existing activation only. Preparation and dispatch still require the new invocation's own authority. Preserve all prior holds, reservations and journals.
+
+### Resume a prepared READY batch
+
+Use a fresh standing authority with the existing activation pin and a
+`continuation` object. Set `preparation` to the absolute protected record
+`path`, its SHA-256 `digest`, and its `sourceSha`. Keep it beside the current
+record. Set `keys` to the exact prepared package keys. If a stopped dispatch
+writer left a lock, set `stoppedWriter` to its exact package `key` and lock
+SHA-256 `digest`.
+
+Use the same isolated D1, policy, provider destinations and evidence directories.
+The operator reads the historical qualification and producer records, checks
+READY and RAW, and admits only jobs with no prior dispatch effects. It preserves
+a byte-for-byte copy of the stopped lock when recovery succeeds. A current
+record can verify its own completed dispatches on replay. An incomplete claim
+requires the existing reconciliation procedure.

@@ -56,6 +56,7 @@ export interface DispatchInspection {
 export type DispatchProviders = Pick<BoundProviders, 'wordpress' | 'writes' | 'verifyNotification' |
   'inspectRoute' | 'inspectRouteMedia' | 'uploadRouteMedia' | 'attachExistingMedia' | 'supervisedWordPress'> & {
   inspect(): Promise<DispatchInspection>;
+  inspectUnstarted(): Promise<boolean>;
 };
 
 class ReviewRequired extends Error {}
@@ -855,5 +856,17 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       },
     } : {};
 
-  return { ...(supervised && { supervisedWordPress: true as const }), ...routePorts, wordpress, writes, verifyNotification, inspect };
+  async function inspectUnstarted() {
+    assert(supervised, 'Unstarted inspection requires an authenticated routed package');
+    const { draft, notification } = await inspect();
+    if (draft || notification.count !== 0) return false;
+    const result = await ability(`
+      ${scopedInventory('attachment', '_article_watcher_media_package', phpValue(key))}
+      return ['matches' => $ids];
+    `);
+    assert(Array.isArray(result.matches), 'WordPress media lookup was inconclusive');
+    return result.matches.length === 0 && await findMediaDetails(0) === null;
+  }
+
+  return { ...(supervised && { supervisedWordPress: true as const }), ...routePorts, wordpress, writes, verifyNotification, inspect, inspectUnstarted };
 }

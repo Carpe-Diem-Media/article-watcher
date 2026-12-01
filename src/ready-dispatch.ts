@@ -135,6 +135,7 @@ export interface Dependencies {
   routing?: RoutePackages;
   /** Internal to the authenticated routed handoff composition. */
   routedHandoff?: true;
+  terminalOnly?: true;
   supervisedRelease?: MachineReleaseProvenance;
   /** Check the externally fenced dispatch owner of this approved v2 job. */
   assertRouteOwner?(key: string): Promise<void>;
@@ -591,6 +592,7 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     const current = await readJob();
     const claim = await readClaim();
     const terminal = current?.status === 'archived' && (await readRow())?.state === 'awaiting_editor';
+    requireMatch(!deps.terminalOnly || terminal, 'Terminal dispatch checkpoint changed');
     if (claim) requireMatch(JSON.parse(claim).approval === approval, 'Conflicting dispatch claim');
     requireMatch(!current || claim, 'Import exists outside the guarded dispatch');
     const archived = terminal || (Boolean(claim) && await location() === 'archived');

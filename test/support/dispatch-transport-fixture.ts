@@ -67,6 +67,8 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
             focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
             editorial: 'approved_canonical', rawThumbnail: thumbnail ? [String(thumbnail)] : [],
             category: [(storedDraft?.category ?? submittedCategory) + (options.wrongDraftCategory ? 1 : 0)], thumbnail }] : [] };
+        } else if (code.includes("'matches' => $ids") && code.includes('_article_watcher_media_package')) {
+          data = { matches: mediaPresent ? [attachmentId] : [] };
         } else if (code.includes("'matches' => $items")) {
           data = { matches: mediaPresent ? [{ id: attachmentId, etag: inputs.image?.sourceETag, status: 'inherit', mime: expectedImageMime(inputs.image?.name ?? ''), parent: postId,
             thumbnail, source: inputs.image?.sourceId, hash: inputs.image?.sha256, name: inputs.image?.name,

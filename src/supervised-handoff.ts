@@ -1,10 +1,10 @@
 /** Single-job supervised dispatch for an already verified routed READY package. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { withDispatchOwnership } from './dispatch-session';
+import { checkDispatchAdmission, releaseStoppedDispatchOwner, withDispatchOwnership } from './dispatch-session';
 import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
 import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch-wordpress-teams';
-import { dispatchReadyPair, type Attempt, type Effect, type Entry } from './ready-dispatch';
+import { dispatchReadyPair, readDispatchRecoverySnapshot, type Attempt, type Effect, type Entry } from './ready-dispatch';
 import type { MachineReleaseProvenance } from './local-article-journey';
 import { HeldDispatchResults } from './dispatch-provider';
 import { RoutePackages, type RoutePackageAuthority, type PackageRoute } from './routing/route-package';
@@ -63,6 +63,7 @@ export interface SupervisedHandoffInput {
   webhookSha256: string;
   attempt: { id: string; operator: string; validFrom: number; expiresAt: number };
   now(): number;
+  continuation?: { preparationSourceSha: string; stoppedLockDigest?: string; admissionOnly?: boolean; terminalOnly?: boolean };
 }
 
 /**
@@ -75,7 +76,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
   const { setup, route, namespace } = job;
   const key = `package:${setup.company}:${setup.job}`;
   if (setup.admissionMode !== 'route-aware-v2' || setup.databaseId !== input.databaseId ||
-      !/^[a-f0-9]{40}$/.test(input.sourceSha) || setup.sourceSha !== input.sourceSha ||
+      !/^[a-f0-9]{40}$/.test(input.sourceSha) || setup.sourceSha !== (input.continuation?.preparationSourceSha ?? input.sourceSha) ||
       evidence.checkpoint.key !== key || evidence.checkpoint.setupDigest !== hash(JSON.stringify(setup)) ||
       hash(evidence.checkpoint.manifest) !== evidence.manifestDigest ||
       ![evidence.manifestDigest, evidence.contractDigest, evidence.rowDigest, evidence.ctaDigest]
@@ -95,9 +96,99 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     throw new Error('SUPERVISED_HANDOFF_ATTEMPT_INVALID');
   await input.assertCurrent();
 
-  return withDispatchOwnership({ directory: input.directory, databaseId: input.databaseId, keys: [key],
-    assertAuthority: () => input.assertCurrent() }, async session => {
-    const manifest = JSON.parse(evidence.checkpoint.manifest) as Manifest;
+  const manifest = JSON.parse(evidence.checkpoint.manifest) as Manifest;
+  async function bind(guard: (effect: Effect) => Promise<void>) {
+    const site = route.decision.site;
+    const graph = createDispatchGraph(entry, input.dispatchGraph(structuredClone(job)), guard,
+      { transferOrigins: namespace.downloadOrigins, articleName: manifest.article.name,
+        imageName: 'sourceId' in manifest.featured ? manifest.featured.name : undefined });
+    const files = await graph.files(setup.ready.id);
+    async function artifact(expected: { name: string; sha256: string }) {
+      const matches = files.filter(file => file.kind === 'file' && file.name === expected.name);
+      if (matches.length !== 1) throw new Error('SUPERVISED_HANDOFF_ARTIFACT_INVALID');
+      const bytes = await graph.read(matches[0].id, matches[0].size);
+      if (hash(bytes) !== expected.sha256) throw new Error('SUPERVISED_HANDOFF_ARTIFACT_CHANGED');
+      return bytes;
+    }
+    const canonical = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+      .decode(await artifact(manifest.article));
+    const featured = 'sourceId' in manifest.featured ? { ...manifest.featured,
+      bytes: await artifact(manifest.featured) } : undefined;
+    return { ...graph, ...createDispatchWordPressTeams(entry, { canonical, image: featured,
+      webhookSha256: input.webhookSha256 }, input.dispatchWordPressTeams(structuredClone(job)), guard, site, guard) };
+  }
+
+  const readSnapshot = () => readDispatchRecoverySnapshot(input.db, key);
+  const readOwner = () => input.db.prepare('SELECT fence FROM routing_job_owners WHERE job_key = ?').bind(key).first();
+  const sourceIds = [key, ...setup.originals.map(file => file.id)];
+  const placeholders = sourceIds.map(() => '?').join(', ');
+  const scannerClaim = () => input.db.prepare(`SELECT file_id FROM article_claims WHERE file_id IN (${placeholders}) LIMIT 1`)
+    .bind(...sourceIds).first();
+  const scannerEffect = () => input.db.prepare(`SELECT file_id FROM processed_files WHERE file_id IN (${placeholders}) LIMIT 1`)
+    .bind(...sourceIds).first();
+  async function unstartedSnapshot() {
+    const snapshot = await readSnapshot();
+    if (snapshot.journey?.state !== 'ready' || snapshot.journey.manifest !== evidence.checkpoint.manifest ||
+        hash(JSON.stringify(snapshot.journey)) !== evidence.rowDigest || snapshot.claim || snapshot.job ||
+        snapshot.processed || snapshot.events.some(event => event.stage.startsWith('dispatch:')) ||
+        await readOwner() || await scannerClaim() || await scannerEffect()) return null;
+    return snapshot;
+  }
+
+  async function reconcileUnstarted() {
+    await input.assertCurrent();
+    const snapshot = await unstartedSnapshot();
+    if (!snapshot) return false;
+    if (!isDeepStrictEqual(await input.journal(key), evidence.checkpoint)) return false;
+    await verifyRoutedGraph(setup, namespace, evidence.inventory, input.graph(job), 'full');
+    const provider = await bind(async () => { throw new Error('CONTINUATION_READ_ONLY'); });
+    const folder = await provider.folder(setup.ready.id);
+    const archive = await provider.folders(setup.destination.archiveParent);
+    if (folder.parent !== setup.ready.parent || archive.some(item =>
+      item.id === setup.ready.id || item.name.toLowerCase() === setup.job.toLowerCase())) return false;
+    if (!await provider.inspectUnstarted()) return false;
+    const routes = new RoutePackages(input.db, input.policies, input.intake, {
+      machineReleaseProvenance: input.provenance,
+      async mode(candidate) { return isDeepStrictEqual(candidate, setup) ? 'route-aware-v2' : null; },
+      authorize: input.authorizeRoute,
+    });
+    await routes.verifyPinned(setup, route, 'dispatch', evidence.checkpoint, () => input.assertCurrent());
+    await input.assertCurrent();
+    return isDeepStrictEqual(await unstartedSnapshot(), snapshot);
+  }
+
+  const stoppedLockDigest = input.continuation?.stoppedLockDigest;
+  const terminalOnly = input.continuation?.terminalOnly === true;
+  if (input.continuation?.admissionOnly && !terminalOnly) {
+    if (!await unstartedSnapshot()) throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
+    await checkDispatchAdmission({ directory: input.directory, databaseId: input.databaseId, key, stoppedLockDigest });
+    if (!await reconcileUnstarted()) throw new Error(stoppedLockDigest
+      ? 'RECOVERY_OUTCOME_UNVERIFIED' : 'CONTINUATION_EFFECTS_NOT_ABSENT');
+    return [];
+  }
+  if (stoppedLockDigest) {
+    if (!await unstartedSnapshot()) throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
+    await releaseStoppedDispatchOwner({ directory: input.directory, databaseId: input.databaseId, key,
+      preserveLock: true,
+      async authorize(digest) {
+        await input.assertCurrent();
+        if (digest !== stoppedLockDigest) throw new Error('CONTINUATION_LOCK_MISMATCH');
+      },
+      reconcile: reconcileUnstarted,
+    });
+  }
+
+  async function execute(session: { assertOwner(): Promise<void>; assertLockOwner(): Promise<void> }) {
+    if (input.continuation) {
+      const snapshot = await readDispatchRecoverySnapshot(input.db, key);
+      if (terminalOnly) {
+        const previous = snapshot.claim ? JSON.parse(snapshot.claim) : null;
+        if (snapshot.journey?.state !== 'awaiting_editor' || previous?.approval !== approval || !isDeepStrictEqual(previous.attempt, attempt))
+          throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
+      } else if (!await reconcileUnstarted()) {
+        throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
+      }
+    }
     const routing = new RoutePackages(input.db, input.policies, input.intake, {
       machineReleaseProvenance: structuredClone(input.provenance),
       async mode(candidate) {
@@ -116,7 +207,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     });
     const results = await dispatchReadyPair(approval, attempt, {
       db: input.db, databaseId: input.databaseId, sourceSha: input.sourceSha, now: input.now,
-      routing, routedHandoff: true, supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
+      routing, routedHandoff: true, ...(terminalOnly && { terminalOnly: true }), supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
       async verifyAuthority(bytes, supplied, selected, effect) {
         if (bytes !== approval || !isDeepStrictEqual(supplied, attempt) || selected && selected !== key ||
             effect && !effects.includes(effect)) throw new Error('SUPERVISED_HANDOFF_AUTHORITY_SCOPE_INVALID');
@@ -137,29 +228,19 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
         if (!site || !isDeepStrictEqual(bound, entry) ||
             site.siteKey !== route.decision.site.siteKey || site.environment !== route.decision.site.environment)
           throw new Error('SUPERVISED_HANDOFF_PROVIDER_SCOPE_INVALID');
-        const graph = createDispatchGraph(entry, input.dispatchGraph(structuredClone(job)), guard,
-          { transferOrigins: namespace.downloadOrigins, articleName: manifest.article.name,
-            imageName: 'sourceId' in manifest.featured ? manifest.featured.name : undefined });
-        const files = await graph.files(setup.ready.id);
-        async function artifact(expected: { name: string; sha256: string }) {
-          const matches = files.filter(file => file.kind === 'file' && file.name === expected.name);
-          if (matches.length !== 1) throw new Error('SUPERVISED_HANDOFF_ARTIFACT_INVALID');
-          const bytes = await graph.read(matches[0].id, matches[0].size);
-          if (hash(bytes) !== expected.sha256) throw new Error('SUPERVISED_HANDOFF_ARTIFACT_CHANGED');
-          return bytes;
-        }
-        const canonical = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-          .decode(await artifact(manifest.article));
-        const featured = 'sourceId' in manifest.featured ? { ...manifest.featured,
-          bytes: await artifact(manifest.featured) } : undefined;
-        return { ...graph, ...createDispatchWordPressTeams(entry, { canonical, image: featured,
-          webhookSha256: input.webhookSha256 }, input.dispatchWordPressTeams(structuredClone(job)), guard, site, guard) };
+        return bind(guard);
       },
     });
     if (results.some(item => item.status === 'rejected' || item.value.outcome === 'held'))
       throw new HeldDispatchResults(results);
     return results;
-  }).catch(error => {
+  }
+
+  const run = terminalOnly
+    ? execute({ assertOwner: () => input.assertCurrent(), assertLockOwner: () => input.assertCurrent() })
+    : withDispatchOwnership({ directory: input.directory, databaseId: input.databaseId, keys: [key],
+      assertAuthority: () => input.assertCurrent() }, execute);
+  return run.catch(error => {
     if (error instanceof HeldDispatchResults) return error.results;
     throw error;
   });

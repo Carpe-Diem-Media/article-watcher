@@ -26,8 +26,9 @@ import { createRoutedStagingFixture, type Fixture } from './routed-staging-fixtu
 
 export function registerSupervisedScenarios(scenarios: readonly (readonly [string, number])[]) {
   const { state, hash, time: fixtureTime, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
-  vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 160_000 : 30_000 });
+  vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 240_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
+    const continuation = scenario === 'standing authenticated continuation';
     const markerEffects = scenario === 'standing authenticated marker effects';
     const authenticated = scenario.startsWith('standing authenticated');
     const previous = state.fixtures;
@@ -40,6 +41,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
       const time = restart?.time ?? fixtureTime;
       const dbDirectory = restart?.dbDirectory ?? await mkdtemp(join(directory, 'd1-'));
       let allocation = restart ? await openLocalDatabase(dbDirectory, true) : await openFreshRoutedDatabase(dbDirectory);
+      let restoreClock: (() => void) | undefined;
       try {
         state.fixtures = [];
         for (let index = 0; index < count; index++) {
@@ -306,8 +308,13 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
           });
           const run = () => runOfflineStandingOperator(makeBinding());
           if (authenticated) {
+            let fixtureNow = Date.now();
+            if (continuation) {
+              const mockedClock = vi.spyOn(Date, 'now').mockImplementation(() => fixtureNow);
+              restoreClock = () => mockedClock.mockRestore();
+            }
             const validFrom = Date.now() - 1000;
-            const validUntil = Date.now() + 220_000;
+            const validUntil = Date.now() + 300_000;
             const registered = await Promise.all(companies.slice(0, 2).map(async item => {
               const payload = { ...item.standingGrant.payload, issuer: authority.owner.actor, validFrom, validUntil };
               return { ...item, standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
@@ -326,9 +333,22 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
             const handoffMarker = join(directory, 'HANDOFF-' + hash(peer.company));
             const taxonomyReads: { termId: number; slug: string; taxonomy: string; parentId: number }[][] = [];
             let requests: string[] = [];
+            let interrupt = false;
+            let evaluatedAt = validFrom;
             const invoke = async (stopAtReservation = false) => {
               const provider = makeBinding();
               return runStandingStagingOperator(pin, { ...provider,
+                async readCandidate(candidate) {
+                  const result = await provider.readCandidate(candidate);
+                  if (!continuation) return result;
+                  return { ...result, setup: { ...result.setup, evaluatedAt, editor: approved.operator,
+                    decision: approved.owner.reference, inputs: { ...result.setup.inputs,
+                      cta: { ...result.setup.inputs.cta!, authority: approved.owner.reference } } } };
+                },
+                dispatchGraph(job) {
+                  if (interrupt) throw new Error('FIXTURE_BEFORE_DISPATCH_CLAIM');
+                  return provider.dispatchGraph(job);
+                },
                 discoveryGraph: { ...provider.discoveryGraph, async request(input, init) {
                   const path = new URL(String(input)).pathname;
                   requests.push(path);
@@ -354,7 +374,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
                 reserved.push(keys);
               });
             };
-            if (!markerEffects) {
+            if (!markerEffects && !continuation) {
               discoveryMarker = 'STOP';
               await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
               expect(requests).toHaveLength(1);
@@ -381,7 +401,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               };
             }
             let previousPolicy: Awaited<ReturnType<typeof policyEvidence>> | undefined;
-            if (!markerEffects) {
+            if (!markerEffects && !continuation) {
               const intakeMarkers = registered.map(item => join(directory, 'INTAKE-' + hash(item.company)));
               for (const marker of intakeMarkers) await writeFile(marker, '');
               await invoke();
@@ -416,6 +436,147 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               expect(await policyEvidence()).toEqual(previousPolicy);
               expect(candidateReads).toBe(0);
               reserved.length = 0;
+            }
+            if (continuation) {
+              const intakeMarkers = registered.map(item => join(directory, 'INTAKE-' + hash(item.company)));
+              for (const marker of intakeMarkers) await writeFile(marker, '');
+              await invoke();
+              for (const marker of intakeMarkers) await rm(marker);
+              const activationAuthority = { approvalDigest: pin.digest, sourceSha: pin.sourceSha,
+                reference: approved.owner.reference, operator: approved.operator };
+              const preparationRecord = { ...approved, activationAuthority };
+              const preparationBytes = JSON.stringify(preparationRecord);
+              await writeFile(file, preparationBytes, { mode: 0o600 });
+              pin.digest = hash(preparationBytes);
+              interrupt = true;
+              await expect(invoke()).rejects.toThrow('FIXTURE_BEFORE_DISPATCH_CLAIM');
+              interrupt = false;
+              const beforeUploads = uploadSessions;
+              const policyBefore = await policyEvidence();
+              const journals = (await readdir(directory)).filter(name => name.endsWith('.journal'));
+              expect(journals).toHaveLength(3);
+              const journalBytes = () => Promise.all(journals.map(name => readFile(join(directory, name), 'utf8')));
+              const beforeJournals = await journalBytes();
+              const readyBytes = () => packageFixtures.map(fixture => [...fixture.readyBytes.entries()]
+                .map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')]));
+              const beforeReady = readyBytes();
+              const routePins = async () => (await allocation.db.prepare('SELECT * FROM routing_job_pins ORDER BY job_key').all()).results;
+              const beforePins = await routePins();
+              const keys = packageFixtures.map(fixture => keyOf(fixture.setup));
+              for (const key of keys) expect(await readStagingReadyRow(allocation.db, key)).toMatchObject({ state: 'ready' });
+              const claimCount = () => allocation.db.prepare("SELECT count(*) AS count FROM local_article_events WHERE stage = 'dispatch:claimed'").first('count');
+              expect(await claimCount()).toBe(0);
+              expect(drafts.size).toBe(0);
+              const lockName = (await readdir(directory)).find(name => name.startsWith('dispatch-') && name.endsWith('.lock'))!;
+              const lockPath = join(directory, lockName);
+              const liveBytes = await readFile(lockPath, 'utf8');
+              const historicalPath = join(directory, 'historical.json');
+              await writeFile(historicalPath, preparationBytes, { mode: 0o600 });
+              const preparation = { path: historicalPath, digest: pin.digest, sourceSha: pin.sourceSha };
+              fixtureNow = validUntil + 60_000;
+              evaluatedAt = fixtureNow - 1;
+              const renewedUntil = evaluatedAt + 3_600_000;
+              const renewedCompanies = await Promise.all(registered.map(async company => {
+                const payload = { ...company.standingGrant.payload, validFrom: evaluatedAt, validUntil: renewedUntil };
+                return { ...company, standingGrant: { payload, digest: await sha256(canonicalJson(payload)) },
+                  handoff: { ...company.handoff, validFrom: evaluatedAt, validUntil: renewedUntil } };
+              }));
+              const renewed = { ...preparationRecord, sourceSha: 'e'.repeat(40), validFrom: evaluatedAt,
+                validUntil: renewedUntil, companies: renewedCompanies };
+              expect(Date.now()).toBeGreaterThan(preparationRecord.validUntil);
+              expect(renewed.owner.reference).toBe(preparationRecord.owner.reference);
+              pin.sourceSha = renewed.sourceSha;
+              const repin = async (lock: string, predecessor = preparation, overrides = {}) => {
+                const bytes = JSON.stringify({ ...renewed, ...overrides,
+                  continuation: { preparation: predecessor, keys, stoppedWriter: { key: keys[0], digest: lock } } });
+                await writeFile(file, bytes, { mode: 0o600 });
+                pin.digest = hash(bytes);
+              };
+              await repin(hash(liveBytes), { ...preparation, digest: 'f'.repeat(64) });
+              await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+              await repin('f'.repeat(64));
+              await expect(invoke()).rejects.toThrow('CONTINUATION_LOCK_MISMATCH');
+              await repin(hash(liveBytes));
+              await expect(invoke()).rejects.toThrow('PREVIOUS_WRITER_STILL_RUNNING');
+              expect(await readFile(lockPath, 'utf8')).toBe(liveBytes);
+              // Use a real exited subprocess identity for the stopped-writer side of this fixture.
+              await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+                import { readFileSync, writeFileSync } from 'node:fs';
+                const path = process.argv[1];
+                const old = JSON.parse(readFileSync(path, 'utf8'));
+                const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+                const stat = readFileSync('/proc/self/stat', 'utf8');
+                const started = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+                writeFileSync(path, JSON.stringify({ ...old, pid: process.pid, processIdentity: boot + ':' + started }));
+              `, lockPath]);
+              const stoppedBytes = await readFile(lockPath, 'utf8');
+              await repin(hash(stoppedBytes));
+              await repin(hash(stoppedBytes), preparation, { validUntil: Date.now() - 1 });
+              await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+              await repin(hash(stoppedBytes));
+              await writeFile(join(directory, 'WITHDRAWN'), '');
+              await expect(invoke()).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+              await rm(join(directory, 'WITHDRAWN'));
+              const marker = first.readyBytes.get('READY')!;
+              first.readyBytes.set('READY', Buffer.from('changed READY'));
+              await expect(invoke()).rejects.toThrow();
+              first.readyBytes.set('READY', marker);
+              changedInventory = true;
+              await expect(invoke()).rejects.toThrow('CONTINUATION_SOURCE_CHANGED');
+              changedInventory = false;
+              expect(await readFile(lockPath, 'utf8')).toBe(stoppedBytes);
+              expect(await claimCount()).toBe(0);
+              await allocation.db.prepare("INSERT INTO local_article_events (job_key, stage, evidence) VALUES (?, 'dispatch:claimed', '{}')")
+                .bind(keys[0]).run();
+              await expect(invoke()).rejects.toThrow('CONTINUATION_EFFECTS_NOT_ABSENT');
+              expect(await readFile(lockPath, 'utf8')).toBe(stoppedBytes);
+              await allocation.db.prepare("DELETE FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'")
+                .bind(keys[0]).run();
+              drafts.set(keys[0], { postId: 101, category: first.setup.destination.category, attachmentId: null });
+              await expect(invoke()).rejects.toThrow('RECOVERY_OUTCOME_UNVERIFIED');
+              expect(await readFile(lockPath, 'utf8')).toBe(stoppedBytes);
+              expect(await claimCount()).toBe(0);
+              drafts.delete(keys[0]);
+              await expect(readFile(lockPath + '.recovery')).rejects.toMatchObject({ code: 'ENOENT' });
+              await allocation.db.prepare("INSERT INTO local_article_events (job_key, stage, evidence) VALUES (?, 'dispatch:claimed', '{}')")
+                .bind(keys[2]).run();
+              await expect(invoke()).rejects.toThrow('CONTINUATION_EFFECTS_NOT_ABSENT');
+              expect(drafts.size).toBe(0);
+              expect(channel).toHaveLength(0);
+              expect(await claimCount()).toBe(1);
+              expect(await readFile(lockPath, 'utf8')).toBe(stoppedBytes);
+              await allocation.db.prepare("DELETE FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'")
+                .bind(keys[2]).run();
+              const continued = await invoke();
+              for (const key of keys) expect(continued).toContainEqual(expect.objectContaining({ key, state: 'awaiting_editor' }));
+              expect(await readFile(lockPath + '.recovered-' + hash(stoppedBytes), 'utf8')).toBe(stoppedBytes);
+              expect(await claimCount()).toBe(3);
+              const claims = await allocation.db.prepare("SELECT evidence FROM local_article_events WHERE stage = 'dispatch:claimed'").all<{ evidence: string }>();
+              for (const { evidence } of claims.results) {
+                const { attempt, approval } = JSON.parse(evidence);
+                expect(attempt.sourceSha).toBe(renewed.sourceSha);
+                const { setup } = JSON.parse(approval)[0];
+                expect(setup.sourceSha).toBe(preparation.sourceSha);
+                expect(setup.evaluatedAt).toBe(validFrom);
+                const journal = beforeJournals.map(bytes => JSON.parse(bytes)).find(j => j.checkpoint.key === keyOf(setup));
+                expect(hash(JSON.stringify(setup))).toBe(journal.checkpoint.setupDigest);
+              }
+              expect(channel).toHaveLength(3);
+              expect(uploadSessions).toBe(beforeUploads);
+              expect(await journalBytes()).toEqual(beforeJournals);
+              expect(readyBytes()).toEqual(beforeReady);
+              expect(await routePins()).toEqual(beforePins);
+              expect(await policyEvidence()).toEqual(policyBefore);
+              const writes = [...providers.values()].map(provider => provider.writes());
+              await allocation.close();
+              allocation = await openLocalDatabase(dbDirectory, true);
+              await invoke();
+              expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+              expect(channel).toHaveLength(3);
+              await repin(hash(stoppedBytes), preparation, { validUntil: renewedUntil + 1 });
+              await expect(invoke()).rejects.toThrow('CONTINUATION_EFFECTS_NOT_ABSENT');
+              expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
+              return;
             }
             const result = await invoke();
             const expectedTaxonomy = policy.categories.map(({ termId, slug, taxonomy, parentId }) =>
@@ -1084,6 +1245,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         await expect(handoff(last, 'revoked')).rejects.toThrow();
         expect([...providers.values()].map(provider => provider.writes())).toEqual(writes);
       } finally {
+        restoreClock?.();
         state.fixtures = previous;
         await allocation.close();
       }

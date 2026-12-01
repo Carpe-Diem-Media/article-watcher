@@ -106,18 +106,22 @@ export async function runStandingStage(args) {
   const [modulePath, path, digest, databaseId] = args;
   let connection;
   let lock;
+  let failedPhase = 'source';
   try {
     if (args.length !== 4 || !isAbsolute(modulePath) ||
         git('status', '--porcelain', '--untracked-files=no').trim() ||
         git('ls-files', '--others', '--', 'src', 'scripts').trim()) throw Error();
     const pin = { path, digest, databaseId, sourceSha: git('rev-parse', 'HEAD').trim() };
     const assertCurrent = () => readStandingApproval(pin);
+    failedPhase = 'authority';
     const record = await assertCurrent();
+    failedPhase = 'policy';
     const { policy } = record;
     const policySource = git('show', policy.commit + ':' + policy.path);
     if (ownerDigest(policySource) !== policy.sourceDigest) throw Error();
     const parsed = parsePolicy(policySource, policy.site);
     if (parsed.revision !== policy.revision || (await policyIdentity(parsed)).digest !== policy.digest) throw Error();
+    failedPhase = 'binding';
     if (await realpath(modulePath) !== modulePath) throw Error();
     const info = await lstat(modulePath);
     if (!modulePath.endsWith('.mjs') || !info.isFile() || info.nlink !== 1 ||
@@ -126,9 +130,11 @@ export async function runStandingStage(args) {
     if (ownerDigest(source) !== record.bindingDigest) throw Error();
     const directory = dirname(path);
     const lockPath = join(directory, 'standing.lock');
+    failedPhase = 'invocation-lock';
     await mkdir(lockPath, { mode: 0o700 });
     lock = lockPath;
     await assertCurrent();
+    failedPhase = 'binding';
     const moduleUrl = pathToFileURL(modulePath);
     moduleUrl.searchParams.set('binding', record.bindingDigest);
     const hook = registerHooks({
@@ -160,11 +166,13 @@ export async function runStandingStage(args) {
         const admitted = JSON.parse(await readFile(admission, 'utf8'));
         if (keys.some(key => !admitted.includes(key))) throw Error();
       }
-    });
+    }, phase => { failedPhase = phase; });
     return { status: jobs.some(job => job.state !== 'awaiting_editor') ? 'PARTIAL' : 'PASS', stage: standingMode, jobs };
   } catch (error) {
-    const reason = error?.message === 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' ? error.message : undefined;
-    return { status: 'BLOCKED', stage: standingMode, ...(reason ? { reason } : {}) };
+    const reason = ['STANDING_TRIAL_JOB_LIMIT_EXCEEDED', 'CONTINUATION_LOCK_MISMATCH',
+      'CONTINUATION_EFFECTS_NOT_ABSENT', 'RECOVERY_OUTCOME_UNVERIFIED', 'PREVIOUS_WRITER_STILL_RUNNING',
+      'JOURNAL_BINDING_INVALID', 'CONTINUATION_SOURCE_CHANGED'].includes(error?.message) ? error.message : undefined;
+    return { status: 'BLOCKED', stage: standingMode, failedPhase, ...(reason ? { reason } : {}) };
   } finally {
     try { await connection?.close(); }
     finally { if (lock) await rmdir(lock); }
