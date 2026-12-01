@@ -240,8 +240,13 @@ async function runStandingOperator(binding: OfflineStandingOperatorBinding, auth
         !await currentStandingGrant(currentConfig(company, scope), scope, now(), 'admission', issuer))
       throw new StandingGrantDenied();
   }
-  const scan = await discoverRoutedJobs(binding.target, binding.rootId, permitted,
+  const discovered = await discoverRoutedJobs(binding.target, binding.rootId, permitted,
     guardDiscovery(binding.discoveryGraph, currentApproval), staging ? assertIntake : undefined);
+  const scan = continuation?.archiveRecovery ? {
+    ...discovered, unboundCompanies: [],
+    candidates: discovered.candidates.filter(job => continuation.keys.includes(job.key)),
+    held: discovered.held.filter(job => job.key && continuation.keys.includes(job.key)),
+  } : discovered;
   await currentApproval();
   if (staging) {
     if (scan.candidates.length > 3 || companies.some(company =>
@@ -716,7 +721,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     return record?.checkpoint ?? null;
   }
 
-  async function checkReady(job: SupervisedHandoffJob, accepted?: SupervisedHandoffEvidence) {
+  async function checkReady(job: SupervisedHandoffJob, accepted?: SupervisedHandoffEvidence, recoveryPostId?: number) {
     const { setup, namespace, route } = job;
     const key = jobKey(setup);
     if (batch && await hasProducerOwner(binding.producerDirectory, setup))
@@ -752,8 +757,12 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       description: parsed.summary,
     });
     requireScope(sameSite(observed.site, site) && observed.complete);
-    if (batch && observed.matches.length) throw new JobQualificationError('WORDPRESS_JOB_COLLISION');
-    requireScope(observed.matches.length === 0);
+    if (recoveryPostId !== undefined) {
+      requireScope(observed.matches.length === 1 && observed.matches[0].postId === recoveryPostId);
+    } else {
+      if (batch && observed.matches.length) throw new JobQualificationError('WORDPRESS_JOB_COLLISION');
+      requireScope(observed.matches.length === 0);
+    }
     await packages(job).qualify(setup, route, namespace, checkpoint);
     requireScope(isDeepStrictEqual(await readStagingReadyRow(db, key), row) &&
       isDeepStrictEqual(await readCheckpoint(job), checkpoint));
@@ -959,9 +968,10 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     attempt: Omit<SupervisedHandoffInput['attempt'], 'operator'>, admissionOnly = false) {
     const selected = await readStagingReadyRow(db, jobKey(job.setup));
     requireScope(selected?.state === 'ready' || selected?.state === 'awaiting_editor');
+    const recovery = standing?.continuation?.archiveRecovery?.find(item => item.key === jobKey(job.setup));
     if (selected.state === 'ready') {
       await observe('ready', job.setup);
-      await checkReady(job, evidence);
+      await checkReady(job, evidence, recovery?.postId);
     }
     await observe('handoff', job.setup);
     return dispatch(job, evidence, attempt, selected.state === 'awaiting_editor', admissionOnly);
@@ -977,6 +987,7 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
       continuation: historical ? { preparationSourceSha: historical.sourceSha, admissionOnly, terminalOnly: readOnly,
         stoppedLockDigest: !readOnly && standing?.continuation?.stoppedWriter?.key === key
           ? standing.continuation.stoppedWriter.digest : undefined } : undefined,
+      archiveRecovery: standing?.continuation?.archiveRecovery?.find(job => job.key === key),
       teamsCredentialReference: teams.credentialReference, webhookSha256: teams.webhookSha256,
       attempt: { ...attempt, operator }, now: binding.now,
       async assertCurrent(effect) {

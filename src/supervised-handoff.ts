@@ -4,7 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkDispatchAdmission, releaseStoppedDispatchOwner, withDispatchOwnership } from './dispatch-session';
 import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
 import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch-wordpress-teams';
-import { dispatchReadyPair, readDispatchRecoverySnapshot, type Attempt, type Effect, type Entry } from './ready-dispatch';
+import { dispatchReadyPair, dispatchRecoverySnapshotDigest, readDispatchRecoverySnapshot,  type Attempt, type Effect, type Entry } from './ready-dispatch';
+import type { StandingArchiveRecovery } from './standing-approval';
 import type { MachineReleaseProvenance } from './local-article-journey';
 import { HeldDispatchResults } from './dispatch-provider';
 import { RoutePackages, type RoutePackageAuthority, type PackageRoute } from './routing/route-package';
@@ -63,6 +64,7 @@ export interface SupervisedHandoffInput {
   webhookSha256: string;
   attempt: { id: string; operator: string; validFrom: number; expiresAt: number };
   now(): number;
+  archiveRecovery?: StandingArchiveRecovery;
   continuation?: { preparationSourceSha: string; stoppedLockDigest?: string; admissionOnly?: boolean; terminalOnly?: boolean };
 }
 
@@ -89,8 +91,10 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
   const entry: Entry = { setup, manifestDigest: evidence.manifestDigest, rowDigest: evidence.rowDigest,
     ctaDigest: evidence.ctaDigest, teamsCredentialReference: input.teamsCredentialReference };
   const approval = JSON.stringify([entry]);
+  const recovery = input.archiveRecovery;
+  const allowedEffects: Effect[] = recovery ? ['archive'] : effects;
   const attempt: Attempt = { ...input.attempt, sourceSha: input.sourceSha, approvalDigest: hash(approval),
-    keys: [key], effects: [...effects] };
+    keys: [key], effects: [...allowedEffects] };
   const now = input.now();
   if (!Number.isSafeInteger(now) || now < attempt.validFrom || now >= attempt.expiresAt)
     throw new Error('SUPERVISED_HANDOFF_ATTEMPT_INVALID');
@@ -157,9 +161,13 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     return isDeepStrictEqual(await unstartedSnapshot(), snapshot);
   }
 
+  if (recovery && (!input.continuation || recovery.key !== key || recovery.readyId !== setup.ready.id ||
+      recovery.child !== route.decision.child.termId || recovery.parent !== route.decision.parent.termId))
+    throw new Error('ARCHIVE_RECOVERY_SCOPE_INVALID');
+
   const stoppedLockDigest = input.continuation?.stoppedLockDigest;
   const terminalOnly = input.continuation?.terminalOnly === true;
-  if (input.continuation?.admissionOnly && !terminalOnly) {
+  if (!recovery && input.continuation?.admissionOnly && !terminalOnly) {
     if (!await unstartedSnapshot()) throw new Error('CONTINUATION_EFFECTS_NOT_ABSENT');
     await checkDispatchAdmission({ directory: input.directory, databaseId: input.databaseId, key, stoppedLockDigest });
     if (!await reconcileUnstarted()) throw new Error(stoppedLockDigest
@@ -178,8 +186,23 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     });
   }
 
-  async function execute(session: { assertOwner(): Promise<void>; assertLockOwner(): Promise<void> }) {
-    if (input.continuation) {
+  async function execute(session: { assertOwner(): Promise<void>; assertLockOwner(): Promise<void> }, recoveryAdmissionOnly = false) {
+    if (recovery) {
+      const snapshot = await readSnapshot();
+      if (!snapshot.claim || hash(snapshot.claim) !== recovery.claimDigest ||
+          snapshot.job?.wp_post_id !== recovery.postId || snapshot.job.wp_attachment_id !== recovery.attachmentId ||
+          (terminalOnly ? snapshot.job.status !== 'archived' :
+            snapshot.job.status !== 'notification_unknown' || snapshot.job.notification_status !== 'unknown' ||
+            snapshot.job.source_move_status !== 'pending' || snapshot.job.lease_until !== null || snapshot.processed !== null ||
+            snapshot.journey?.state !== 'ready' || await readOwner()))
+        throw new Error('ARCHIVE_RECOVERY_CLAIM_MISMATCH');
+      if (terminalOnly) {
+        const events = snapshot.events.filter(event => event.stage === 'dispatch:recovered');
+        const recorded = events.length === 1 ? JSON.parse(events[0].evidence) : null;
+        if (recorded?.recoveryAttemptId !== attempt.id || recorded.plan?.notificationMessageId !== recovery.messageId)
+          throw new Error('ARCHIVE_RECOVERY_CLAIM_MISMATCH');
+      }
+    } else if (input.continuation) {
       const snapshot = await readDispatchRecoverySnapshot(input.db, key);
       if (terminalOnly) {
         const previous = snapshot.claim ? JSON.parse(snapshot.claim) : null;
@@ -207,10 +230,11 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     });
     const results = await dispatchReadyPair(approval, attempt, {
       db: input.db, databaseId: input.databaseId, sourceSha: input.sourceSha, now: input.now,
-      routing, routedHandoff: true, ...(terminalOnly && { terminalOnly: true }), supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
+      routing, routedHandoff: true, ...(terminalOnly && { terminalOnly: true }),
+      ...(recoveryAdmissionOnly && { recoveryAdmissionOnly: true }), supervisedRelease: structuredClone(input.provenance), assertRouteOwner: session.assertOwner,
       async verifyAuthority(bytes, supplied, selected, effect) {
         if (bytes !== approval || !isDeepStrictEqual(supplied, attempt) || selected && selected !== key ||
-            effect && !effects.includes(effect)) throw new Error('SUPERVISED_HANDOFF_AUTHORITY_SCOPE_INVALID');
+            effect && !allowedEffects.includes(effect)) throw new Error('SUPERVISED_HANDOFF_AUTHORITY_SCOPE_INVALID');
         await session.assertOwner();
         await input.assertCurrent(effect);
         const completed = await input.db.prepare('SELECT status FROM article_jobs WHERE file_id = ?')
@@ -223,6 +247,19 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
           checkpoint: structuredClone(evidence.checkpoint) });
         await session.assertLockOwner();
       },
+      ...(recovery && !terminalOnly && {
+        assertRecoveryOwner: session.assertOwner,
+        async recover({ claim, snapshot }) {
+          if (hash(claim) !== recovery.claimDigest || snapshot.job?.status !== 'notification_unknown' ||
+              snapshot.job.notification_status !== 'unknown' || snapshot.job.media_status !== 'attached' ||
+              snapshot.job.promo_status !== 'written' || snapshot.job.source_move_status !== 'pending' ||
+              snapshot.processed || snapshot.events.some(event => event.stage === 'dispatch:notification_verified'))
+            throw new Error('ARCHIVE_RECOVERY_CLAIM_MISMATCH');
+          return { recoveryAttemptId: attempt.id, observedPostId: recovery.postId,
+            observedAttachmentId: recovery.attachmentId, notificationMessageId: recovery.messageId,
+            promotionVerified: true, remainingEffects: ['archive'] };
+        },
+      }),
       producer: input.journal,
       async bind(bound, guard, site) {
         if (!site || !isDeepStrictEqual(bound, entry) ||
@@ -236,8 +273,29 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     return results;
   }
 
+  const readOnlySession = { assertOwner: () => input.assertCurrent(), assertLockOwner: () => input.assertCurrent() };
+  if (recovery && !terminalOnly) {
+    await checkDispatchAdmission({ directory: input.directory, databaseId: input.databaseId, key,
+      stoppedLockDigest: recovery.lockDigest });
+    const before = dispatchRecoverySnapshotDigest(await readSnapshot());
+    await execute(readOnlySession, true);
+    if (before !== dispatchRecoverySnapshotDigest(await readSnapshot())) throw new Error('ARCHIVE_RECOVERY_CLAIM_MISMATCH');
+    if (input.continuation?.admissionOnly) return [];
+    await releaseStoppedDispatchOwner({ directory: input.directory, databaseId: input.databaseId, key,
+      preserveLock: true,
+      async authorize(digest) {
+        await input.assertCurrent();
+        if (digest !== recovery.lockDigest) throw new Error('CONTINUATION_LOCK_MISMATCH');
+      },
+      async reconcile() {
+        if (before !== dispatchRecoverySnapshotDigest(await readSnapshot())) return false;
+        await execute(readOnlySession, true);
+        return before === dispatchRecoverySnapshotDigest(await readSnapshot());
+      },
+    });
+  }
   const run = terminalOnly
-    ? execute({ assertOwner: () => input.assertCurrent(), assertLockOwner: () => input.assertCurrent() })
+    ? execute(readOnlySession)
     : withDispatchOwnership({ directory: input.directory, databaseId: input.databaseId, keys: [key],
       assertAuthority: () => input.assertCurrent() }, execute);
   return run.catch(error => {

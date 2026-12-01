@@ -28,7 +28,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
   const { state, hash, time: fixtureTime, binding, graphNamespace, download, graphTransport, preparationTransport, withPassStore } = createRoutedStagingFixture();
   vi.setConfig({ hookTimeout: 30_000, testTimeout: scenarios.some(([scenario]) => scenario.startsWith('standing')) ? 240_000 : 30_000 });
   it.each(scenarios)('composes supervised owner approval for %s (%i jobs)', async (scenario, count) => {
-    const continuation = scenario === 'standing authenticated continuation';
+    const archiveRecovery = scenario === 'standing authenticated archive recovery';
+    const continuation = archiveRecovery || scenario === 'standing authenticated continuation';
     const markerEffects = scenario === 'standing authenticated marker effects';
     const authenticated = scenario.startsWith('standing authenticated');
     const previous = state.fixtures;
@@ -83,6 +84,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         const find = (identity: Pick<ReadySetup, 'company' | 'job'>) =>
           state.fixtures.find(fixture => keyOf(fixture.setup) === keyOf(identity))!;
         const channel: NonNullable<Parameters<typeof harness>[2]>['channel'] = [];
+        const deferredCards: typeof channel = [];
         const drafts: NonNullable<Parameters<typeof harness>[2]>['drafts'] = new Map();
         if (restart) {
           channel.push(...restart.channel);
@@ -139,6 +141,7 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
         const losesStaging = scenario === 'lost scanner exclusion' || scenario === 'lost staging containment';
         let uploadSessions = 0;
         let stagingLost = false;
+        let recoveringArchive = false;
         const host: SupervisedOperatorBinding = {
           approval, db, passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory,
           readPolicySource: async () => yaml,
@@ -186,8 +189,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               await gate.release;
             }
           },
-          wordpress: job => ({ inspectDraft: async () => ({ site: job.route.decision.site, complete: true,
-            observedAt: new Date(time).toISOString(), readId: 'fixture-read', readAuthority: 'fixture-reader', matches: [] }) }),
+          wordpress: job => ({ inspectDraft: async () => ({ ...(recoveringArchive ? await providers.get(keyOf(job.setup))!.factory().inspectRoute!() : { site: job.route.decision.site, matches: [] }), complete: true,
+            observedAt: new Date(time).toISOString(), readId: 'fixture-read', readAuthority: 'fixture-reader' }) }),
           dispatchWordPressTeams: job => providers.get(keyOf(job.setup))!.transport,
           dispatchGraph: job => {
             const fixture = find(job.setup);
@@ -301,7 +304,8 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
                   image: { ...manifest.featured, name: manifest.featured.name, bytes: fixture.readyBytes.get(manifest.featured.name)! },
                   webhookSha256: record.teams.webhookSha256 }, { routeSite: site, channel, ...existing,
                   loseTeamsResponse: markerEffects && index === 2,
-                  identities: { postId: 101 + index, attachmentId: 201 + index, messageId: 'standing-fixture-' + index } }));
+                  deferredCards: archiveRecovery && index !== 1 ? deferredCards : undefined,
+                  identities: { postId: 101 + index, attachmentId: 201 + index, messageId: archiveRecovery ? String(800 + index) : 'standing-fixture-' + index } }));
               }
               return { id: 'standing-attempt-' + setup.company, validFrom: clock - 10, expiresAt: clock + 30_000 };
             },
@@ -548,6 +552,61 @@ export function registerSupervisedScenarios(scenarios: readonly (readonly [strin
               await allocation.db.prepare("DELETE FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'")
                 .bind(keys[2]).run();
               const continued = await invoke();
+              if (archiveRecovery) {
+                recoveringArchive = true;
+                channel.push(...deferredCards);
+                const heldKeys = packageFixtures.filter((_, index) => index !== 1).map(fixture => keyOf(fixture.setup));
+                const beforeWrites = [...providers.values()].map(provider => provider.writes());
+                expect(channel).toHaveLength(3);
+                expect(continued.filter(job => job.state === 'awaiting_editor')).toHaveLength(1);
+                const recoverable = [];
+                const stoppedLocks = new Map<string,string>();
+                for (const key of heldKeys) {
+                  const fixture = packageFixtures.find(item => keyOf(item.setup) === key)!;
+                  const index = packageFixtures.indexOf(fixture);
+                  const claim = await allocation.db.prepare("SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'")
+                    .bind(key).first<string>('evidence');
+                  expect(claim).toBeTruthy();
+                  const scope = hash(JSON.stringify({ namespace: 'article-watcher-dispatch-v1',
+                    databaseId: approved.databaseId, company: fixture.setup.company, job: fixture.setup.job }));
+                  const path = join(directory, 'dispatch-' + scope + '.lock');
+                  const stopped = JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')), processIdentity: 'exited-fixture' });
+                  await writeFile(path, stopped, { mode: 0o600 });
+                  stoppedLocks.set(path, stopped);
+                  recoverable.push({ key, claimDigest: hash(claim!), lockDigest: hash(stopped),
+                    postId: 101 + index, attachmentId: 201 + index, messageId: String(800 + index),
+                    readyId: fixture.setup.ready.id, child: fixture.setup.destination.category, parent: 82001 });
+                }
+                const pinRecovery = async (recoveries = recoverable) => {
+                  const bytes = JSON.stringify({ ...renewed, owner: { ...renewed.owner, reference: 'archive-only-owner' },
+                    continuation: { preparation, keys: heldKeys, archiveRecovery: recoveries } });
+                  await writeFile(file, bytes, { mode: 0o600 });
+                  pin.digest = hash(bytes);
+                };
+                await pinRecovery([recoverable[0], { ...recoverable[1], messageId: '999999' }]);
+                await expect(invoke()).rejects.toThrow('Recovery Teams card identity changed');
+                for (const key of heldKeys) expect(await readStagingReadyRow(allocation.db, key)).toMatchObject({ state: 'ready' });
+                for (const [path, bytes] of stoppedLocks) expect(await readFile(path, 'utf8')).toBe(bytes);
+                expect([...providers.values()].map(provider => provider.writes())).toEqual(beforeWrites);
+                await pinRecovery();
+                const recovered = await invoke();
+                for (const key of heldKeys) expect(recovered).toContainEqual(expect.objectContaining({ key, state: 'awaiting_editor' }));
+                expect(await claimCount()).toBe(3);
+                for (const job of recoverable) {
+                  const claim = await allocation.db.prepare("SELECT evidence FROM local_article_events WHERE job_key = ? AND stage = 'dispatch:claimed'")
+                    .bind(job.key).first<string>('evidence');
+                  expect(hash(claim!)).toBe(job.claimDigest);
+                }
+                for (const [path, bytes] of stoppedLocks)
+                  expect(await readFile(path + '.recovered-' + hash(bytes), 'utf8')).toBe(bytes);
+                expect(await journalBytes()).toEqual(beforeJournals);
+                expect(await policyEvidence()).toEqual(policyBefore);
+                expect([...providers.values()].map(provider => provider.writes())).toEqual(beforeWrites);
+                expect(channel).toHaveLength(3);
+                await invoke();
+                expect([...providers.values()].map(provider => provider.writes())).toEqual(beforeWrites);
+                return;
+              }
               for (const key of keys) expect(continued).toContainEqual(expect.objectContaining({ key, state: 'awaiting_editor' }));
               expect(await readFile(lockPath + '.recovered-' + hash(stoppedBytes), 'utf8')).toBe(stoppedBytes);
               expect(await claimCount()).toBe(3);
