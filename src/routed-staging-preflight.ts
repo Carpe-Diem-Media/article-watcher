@@ -795,8 +795,18 @@ function createRoutedVerification(host: RoutedPreflightHost) {
             const canonical = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await artifact(manifest.article));
             const featured = manifest.featured;
             const image = 'name' in featured ? { ...featured, bytes: await artifact(featured) } : undefined;
+            const executionGrant = await assertExecution();
+            const confirmationExpiry = Math.min(attempt.expiresAt, executionGrant.expiresAt, renewed.providerTime + 60_000,
+              ...[job.observationReceipt, renewal.peerReceipt, ...Object.values(job.receipts)]
+                .map(receipt => Number(JSON.parse(receipt.payload).expiresAt)));
             return { ...graph, ...createDispatchWordPressTeams(entry, { canonical, image, webhookSha256 },
-              transports.dispatchWordPressTeams(structuredClone(job)), guard, site, guard) };
+              transports.dispatchWordPressTeams(structuredClone(job)), guard, site, guard, {
+                now: authority.now, expiresAt: confirmationExpiry,
+                async assertCurrent() {
+                  await session.assertOwner();
+                  await assertExecution();
+                },
+              }) };
           },
           ...(continuation && {
             async recover({ snapshot, snapshotDigest, provider }) {

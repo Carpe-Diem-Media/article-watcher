@@ -101,7 +101,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
   await input.assertCurrent();
 
   const manifest = JSON.parse(evidence.checkpoint.manifest) as Manifest;
-  async function bind(guard: (effect: Effect) => Promise<void>) {
+  async function bind(guard: (effect: Effect) => Promise<void>, assertCurrent = () => input.assertCurrent()) {
     const site = route.decision.site;
     const graph = createDispatchGraph(entry, input.dispatchGraph(structuredClone(job)), guard,
       { transferOrigins: namespace.downloadOrigins, articleName: manifest.article.name,
@@ -119,7 +119,8 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
     const featured = 'sourceId' in manifest.featured ? { ...manifest.featured,
       bytes: await artifact(manifest.featured) } : undefined;
     return { ...graph, ...createDispatchWordPressTeams(entry, { canonical, image: featured,
-      webhookSha256: input.webhookSha256 }, input.dispatchWordPressTeams(structuredClone(job)), guard, site, guard) };
+      webhookSha256: input.webhookSha256 }, input.dispatchWordPressTeams(structuredClone(job)), guard, site, guard,
+      { now: input.now, expiresAt: attempt.expiresAt, assertCurrent }) };
   }
 
   const readSnapshot = () => readDispatchRecoverySnapshot(input.db, key);
@@ -265,7 +266,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
         if (!site || !isDeepStrictEqual(bound, entry) ||
             site.siteKey !== route.decision.site.siteKey || site.environment !== route.decision.site.environment)
           throw new Error('SUPERVISED_HANDOFF_PROVIDER_SCOPE_INVALID');
-        return bind(guard);
+        return bind(guard, session.assertOwner);
       },
     });
     if (results.some(item => item.status === 'rejected' || item.value.outcome === 'held'))

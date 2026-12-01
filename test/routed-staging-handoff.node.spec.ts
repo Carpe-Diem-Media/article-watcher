@@ -13,6 +13,13 @@ import { routedStagingReceiptDigest as digest, type RoutedTrust } from '../src/r
 import { createRoutedEditorialHandoff, routedPassScope, type RoutedSingletonRenewal, type RoutedReadyPreflight } from '../src/routed-staging-preflight';
 import { createRoutedStagingFixture, type Fixture, type GraphFault } from './support/routed-staging-fixture';
 
+// The fixture clock is controlled by each scenario. Provider backoff must not
+// consume the test's real-time budget or let a timed-out scenario overlap the next.
+vi.mock('node:timers/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:timers/promises')>(),
+  setTimeout: async () => undefined,
+}));
+
 const { state, hash, time, roles, pairs, acceptanceKeys, keys, receipt, binding, timedJob, timedQualification, journals, graphTransport, preparationTransport, withPassStore, compose, setUpPair } = createRoutedStagingFixture();
 vi.setConfig({ hookTimeout: 30_000, testTimeout: 30_000 });
 beforeAll(() => setUpPair(true));
