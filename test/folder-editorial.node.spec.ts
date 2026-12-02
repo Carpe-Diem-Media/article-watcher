@@ -360,7 +360,7 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
     typeof import('./voelgoed-editorial-holdouts.json');
   const extra = holdouts.cases.map(item => ({
     id: item.id, language: item.language as 'af' | 'en', campaign: item.authority.status,
-    article: item.source.join('\n'), instructions: '',
+    article: item.source.join('\n'), instructions: 'instructions' in item ? item.instructions ?? '' : '',
   }));
   let requestEvidence: ReturnType<typeof evaluationRequestEvidence> | undefined;
   let usage: InferenceUsage | undefined;
@@ -394,7 +394,7 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
       },
     }) };
   }
-  const samples = runtime ? [...evaluationArticles, ...longerEvaluationArticles, ...extra].filter(sample => sample.id === selectedCase) : evaluationArticles;
+  const samples = runtime ? [...evaluationArticles, ...longerEvaluationArticles, ...extra].filter(sample => sample.id === selectedCase) : [...evaluationArticles, ...extra.filter(sample => sample.campaign === 'conflict')];
   expect(samples.length).toBeGreaterThan(0);
   for (const sample of samples) {
     const evaluate = async ({ deps, files, discover }: ReturnType<typeof setup>) => {
