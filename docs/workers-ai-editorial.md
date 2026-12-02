@@ -25,8 +25,9 @@ against the day's conservative reservations. A crashed reservation lock
 defers work for that account and UTC day. Preserve its evidence.
 
 The folder preparation path recognizes pre-inference budget deferral before
-allocating an inference attempt. Reconsider deferred jobs at their next
-eligible scan. The inherited Worker cron and its historical v1 AI path use
+allocating an inference attempt. A confirmed provider quota refusal is
+durable and defers that attempt until the next UTC day. Reconsider deferred
+jobs at their next eligible scan after the allowance renews. The inherited Worker cron and its historical v1 AI path use
 their existing behavior. The supervised path is not installed on cron.
 
 For reviewed releases, pass the same folder preparation instance into the

@@ -415,3 +415,27 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
     else await fixture(sample.language, evaluate);
   }
 }, 110_000);
+
+it('reconsiders an explicit provider quota refusal after UTC renewal, without consuming a retry', async () =>
+  fixture('en', async ({ deps, discover }) => {
+    const { createWorkersAiEditorial } = await import('../src/workers-ai-editorial');
+    const transport = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ errors: [{ code: 3036 }] }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: JSON.stringify(model('en')) }, finish_reason: 'stop' }],
+      }));
+    const adapter = createWorkersAiEditorial({ account: 'a'.repeat(32), token: 'fixture',
+      model: '@cf/openai/gpt-oss-20b', transport, async reserve() {} });
+    const open = () => createFolderEditorialPreparation({ ...deps, ...adapter });
+    const job = await discover();
+    const deferred = { state: 'deferred', code: 'budget_exhausted', retryAt: Date.parse('2026-12-02T00:00:00Z') };
+    expect(await open().prepare(job, { now })).toEqual(deferred);
+    expect(await open().prepare(job, { now: now + 1 })).toEqual(deferred);
+    expect(transport).toHaveBeenCalledOnce();
+    const result = await open().prepare(job, { now: deferred.retryAt });
+    if (result.state !== 'review_required') throw new Error(result.code);
+    expect(result.binding.attempt).toBe(1);
+    await open().review(job, result.binding, 'human-editor', 'approve');
+    expect(await open().loadApproved(job, result.binding, 'human-editor')).toMatchObject({ binding: result.binding });
+    expect(transport).toHaveBeenCalledTimes(2);
+  }));
