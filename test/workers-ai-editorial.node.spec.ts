@@ -25,7 +25,10 @@ it('uses scoped non-streaming chat completions for GPT-OSS', async () => {
   const [url, options] = transport.mock.calls[0];
   expect(String(url)).toBe('https://api.cloudflare.com/client/v4/accounts/' + 'a'.repeat(32) + '/ai/v1/chat/completions');
   expect(options).toMatchObject({ redirect: 'error', signal });
-  expect(JSON.parse(String(options?.body))).toMatchObject({ stream: false, max_completion_tokens: 4096 });
+  const body = JSON.parse(String(options?.body));
+  expect(body).toMatchObject({ stream: false, max_completion_tokens: 4096 });
+  expect(body.messages[0].content).toContain('zero-based indexes into sources');
+  expect(body.messages[0].content).toContain('original quote marks and punctuation');
 });
 
 it('accepts the Gemma JSON-mode result and rejects truncated GPT-OSS output', async () => {

@@ -9,7 +9,7 @@ const models = {
 const outputTokens = 4096;
 const maxBytes = 64 * 1024;
 const deadlineMs = 90_000;
-const promptRevision = 'voelgoed-editorial-1';
+const promptRevision = 'voelgoed-editorial-3';
 const languageProfiles = {
   af: 'Use natural South African Afrikaans for Voelgoed readers. Avoid Dutch forms and literal English translations.',
   en: 'Use accessible South African English with natural phrasing and clear editorial structure.',
@@ -87,7 +87,13 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
       const messages = [
         { role: 'system', content: request.prompt + ' ' + languageProfiles[request.profile.language] +
           ' Rewrite the full article, with a headline, summary, logical subheadings, promotional CTA and SEO. ' +
-          'Keep facts, prices, offers, deadlines and quotes unchanged. Flag material uncertainty.' },
+          'Keep facts, prices, offers, deadlines and quotes unchanged. Flag material uncertainty. ' +
+          'Every refs array must contain unique integer zero-based indexes into sources. The first source is index 0. ' +
+          'Provide at least one reference in the top-level refs and each section refs array. ' +
+          'Each section needs a nonempty heading and at least one nonempty plain-text paragraph. ' +
+          'Cite article or campaign evidence for facts, never instructions alone. Copy protected literals verbatim, ' +
+          'including currency spelling, case, spacing, and the entire quotation with its original quote marks and punctuation. ' +
+          'Keep original prices and quotations in the section paragraphs. Do not add prices, offers, guarantees, or quotations.' },
         { role: 'user', content: JSON.stringify({ profile: request.profile, sources: request.sources }) },
       ];
       const response_format = { type: 'json_schema', json_schema: { name: 'editorial_proposal_v2', strict: true, schema: request.schema } };
