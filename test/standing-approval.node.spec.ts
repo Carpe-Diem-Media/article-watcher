@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { canonicalJson, policyIdentity, sha256 } from '../src/routing/canonical';
-import { readStandingApproval, standingMode, type StandingApproval } from '../src/standing-approval';
+import { machineDraftTestMode, readStandingApproval, standingMode, type StandingApproval } from '../src/standing-approval';
 import { parsePolicy } from '../src/routing/policy';
 import { ownerDigest } from '../src/supervised-approval';
 
@@ -132,6 +132,15 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
       expect(await invoke(record, [1, 1], { [key]: alternate })).toMatchObject({ code: 1, status: 'BLOCKED' });
     }
     expect(await readFile(trace, 'utf8')).not.toContain('orchestrate');
+    const machineRecord: StandingApproval = { ...record, machineDraftTest: {
+      mode: machineDraftTestMode, company: record.companies[0].company, job: 'vaw-58-test-fixture',
+      machineActor: 'fixture-machine', account: 'a'.repeat(32), model: '@cf/openai/gpt-oss-120b',
+      policyDigest: 'b'.repeat(64), budgetDirectory: directory, utcDay: new Date().toISOString().slice(0, 10),
+      dailyNeurons: 1_500, reserveForOtherUsage: 0,
+    } };
+    expect(await invoke(machineRecord, [1, 1], {})).toMatchObject({
+      code: 1, status: 'BLOCKED', failedPhase: 'machine-draft-test',
+    });
     await mkdir(join(directory, 'standing.lock'), { mode: 0o700 });
     expect(await invoke()).toMatchObject({ code: 1, status: 'BLOCKED' });
     await rm(join(directory, 'standing.lock'), { recursive: true });

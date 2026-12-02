@@ -6,6 +6,7 @@ import { currentStandingGrant, type StandingCompany } from './standing-intake';
 import { readProtectedOperatorRecord, validBatchNamespace, type SupervisedApproval } from './supervised-approval';
 
 export const standingMode = 'standing-staging-v1';
+export const machineDraftTestMode = 'standing-machine-draft-test-v1';
 
 export type StandingCompanyConfig = StandingCompany & {
   readyParentId: string;
@@ -44,6 +45,19 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   team: string;
   channel: string;
   activationAuthority?: StandingActivationAuthority;
+  machineDraftTest?: {
+    mode: typeof machineDraftTestMode;
+    company: string;
+    job: string;
+    machineActor: string;
+    policyDigest: string;
+    account: string;
+    model: '@cf/openai/gpt-oss-120b';
+    budgetDirectory: string;
+    utcDay: string;
+    dailyNeurons: number;
+    reserveForOtherUsage: number;
+  };
   continuation?: { preparation: Omit<StandingApprovalPin, 'databaseId'>; keys: string[]; stoppedWriter?: { key: string; digest: string }; archiveRecovery?: StandingArchiveRecovery[] };
   evidence: Record<typeof standingEvidenceDirectories[number], string>;
   companies: [StandingCompanyConfig, StandingCompanyConfig];
@@ -84,6 +98,17 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
     const now = Date.now();
     const activation = record.activationAuthority;
     const continuation = record.continuation;
+    const machine = record.machineDraftTest;
+    if (machine !== undefined) {
+      const chosen = companies.find(company => company.company === machine.company);
+      if (historical || continuation || machine.mode !== machineDraftTestMode || !chosen?.enabled || !chosen.handoff ||
+          !/^vaw-58-test-[a-z0-9-]{1,60}$/.test(machine.job) || !present(machine.machineActor) ||
+          machine.machineActor === owner.actor || !isDigest(machine.policyDigest) ||
+          !/^[a-f0-9]{32}$/.test(machine.account) || machine.model !== '@cf/openai/gpt-oss-120b' ||
+          !isAbsolute(machine.budgetDirectory) || !/^\d{4}-\d{2}-\d{2}$/.test(machine.utcDay) ||
+          ![machine.dailyNeurons, machine.reserveForOtherUsage].every(value =>
+            Number.isSafeInteger(value) && value >= 0 && value <= 10_000)) throw Error();
+    }
     if (continuation && (historical || !activation || !isAbsolute(continuation.preparation.path) ||
         dirname(continuation.preparation.path) !== dirname(pin.path) || continuation.preparation.digest === pin.digest ||
         !isDigest(continuation.preparation.digest) || !sha(continuation.preparation.sourceSha) ||

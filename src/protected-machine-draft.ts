@@ -1,0 +1,183 @@
+import { createOfflineMachineDraft } from './offline-machine-draft';
+import { readStandingApproval, standingWithdrawn, type StandingApprovalPin } from './standing-approval';
+import { ownerDigest } from './supervised-approval';
+import { canonicalJson, sha256 } from './routing/canonical';
+import { sameSite } from './routing/policy';
+import { createWorkersAiBudget } from './workers-ai-budget';
+import { createWorkersAiEditorial } from './workers-ai-editorial';
+import { withDispatchOwnership } from './dispatch-session';
+import type { PreparationStorage, ReadySetup } from './trusted-ready';
+import { readMachineDraftCheckpoint } from './trusted-ready-provider';
+import { preparedArticleKey } from './article-pipeline';
+import type { Attempt } from './ready-dispatch';
+
+type MachineOptions = Parameters<typeof createOfflineMachineDraft>[0];
+
+export interface ProtectedMachineDraftBinding extends Pick<MachineOptions,
+  'readPolicy' | 'readCandidate' | 'policies' | 'authorizeDispatch'> {
+  authenticatedMachineActor: string;
+  editorial: Omit<MachineOptions['editorial'], 'model' | 'directory'>;
+  producer: Omit<MachineOptions['producer'], 'exclusive'>;
+  dispatch: Omit<MachineOptions['dispatch'], 'assertRouteOwner' | 'now' | 'producer'>;
+  verifyStaging(phase: 'initial' | 'dispatch', setups: readonly ReadySetup[]): Promise<void>;
+  workersAi: {
+    token: string;
+    transport: typeof fetch;
+    readAccountUsage: Parameters<typeof createWorkersAiBudget>[0]['readAccountUsage'];
+  };
+}
+
+/** Called only after the standing launcher verifies the private binding bytes and takes its invocation lock. */
+export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding: ProtectedMachineDraftBinding) {
+  const record = await readStandingApproval(pin);
+  const selected = record.machineDraftTest;
+  if (!selected || binding.authenticatedMachineActor !== selected.machineActor ||
+      binding.producer.databaseId !== record.databaseId || binding.dispatch.databaseId !== record.databaseId ||
+      binding.dispatch.db !== binding.producer.db || binding.dispatch.sourceSha !== record.sourceSha)
+    throw new Error('MACHINE_DRAFT_TEST_SCOPE_DENIED');
+  const company = record.companies.find(item => item.company === selected.company)!;
+  const namespace = { ...record.target, rootId: record.rootId, companyId: company.companyId,
+    rawParentId: company.rawParentId, readyParentId: company.readyParentId, archiveParentId: company.archiveParentId };
+  const assertRead = async () => {
+    await readStandingApproval(pin);
+    if (await standingWithdrawn(pin, 'INTAKE-' + ownerDigest(company.company)))
+      throw new Error('MACHINE_DRAFT_TEST_INTAKE_WITHDRAWN');
+  };
+  const assertHandoff = async (attempt?: Attempt) => {
+    await assertRead();
+    const handoff = company.handoff!;
+    const withdrawn = await standingWithdrawn(pin, 'HANDOFF-' + ownerDigest(company.company));
+    const now = Date.now();
+    if (withdrawn || now < handoff.validFrom || now >= handoff.validUntil ||
+        attempt && (attempt.validFrom < handoff.validFrom || attempt.expiresAt > handoff.validUntil ||
+          attempt.operator !== record.operator)) throw new Error('MACHINE_DRAFT_TEST_HANDOFF_DENIED');
+  };
+  await assertRead();
+  await binding.verifyStaging('initial', []);
+  await assertRead();
+  const reserve = createWorkersAiBudget({ directory: selected.budgetDirectory, dailyNeurons: selected.dailyNeurons,
+    reserveForOtherUsage: selected.reserveForOtherUsage,
+    async readAccountUsage(account) {
+      await assertRead();
+      if (account !== selected.account || new Date(Date.now()).toISOString().slice(0, 10) !== selected.utcDay)
+        throw new Error('MACHINE_DRAFT_TEST_BUDGET_DATE_DENIED');
+      return binding.workersAi.readAccountUsage(account);
+    },
+  });
+  const model = createWorkersAiEditorial({ account: selected.account, model: selected.model,
+    token: binding.workersAi.token, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
+      await assertRead();
+      if (new Date(Date.now()).toISOString().slice(0, 10) !== selected.utcDay) throw new Error('MACHINE_DRAFT_TEST_BUDGET_DATE_DENIED');
+    },
+  });
+  const scopedRead = <Args extends unknown[], Result>(read: (...args: Args) => Promise<Result>) =>
+    async (...args: Args) => { await assertRead(); return read(...args); };
+  const underlying = binding.producer.storage;
+  const storage: PreparationStorage = {
+    folder: scopedRead(underlying.folder.bind(underlying)),
+    originals: scopedRead(underlying.originals.bind(underlying)),
+    readOriginal: scopedRead(underlying.readOriginal.bind(underlying)),
+    readyNames: scopedRead(underlying.readyNames.bind(underlying)),
+    readReady: scopedRead(underlying.readReady.bind(underlying)),
+    async createReadyFile(setup, name, bytes, assertOwner) {
+      await assertRead();
+      await underlying.createReadyFile(setup, name, bytes, async () => { await assertRead(); await assertOwner(); });
+    },
+  };
+  let owner: (() => Promise<void>) | undefined;
+  const app = await createOfflineMachineDraft({
+    namespace, issuer: record.owner.actor, machineActor: selected.machineActor, now: Date.now,
+    expectedRouting: record.policy, setupDirectory: record.evidence.passDirectory, producerDirectory: record.evidence.producerDirectory, policies: binding.policies,
+    editorial: { ...binding.editorial, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
+      discover: { target: record.target, rootId: record.rootId, companies: [company],
+        graph: { ...binding.editorial.discover.graph, async request(input, init) {
+          await assertRead();
+          return binding.editorial.discover.graph.request(input, init);
+        } } },
+      downloadOrigins: company.downloadOrigins, async download(input, init) {
+        await assertRead();
+        return binding.editorial.download(input, init);
+      } },
+    async readCompany() {
+      await assertRead();
+      return company;
+    },
+    async readPolicy() {
+      await assertRead();
+      const policy = await binding.readPolicy();
+      if (!policy || await sha256(canonicalJson(policy)) !== selected.policyDigest ||
+          policy.validFrom < record.validFrom || policy.validUntil > record.validUntil) return null;
+      return policy;
+    },
+    async readCandidate(candidate, scope, check) {
+      await assertRead();
+      if (candidate.company !== selected.company || candidate.job !== selected.job)
+        throw new Error('MACHINE_DRAFT_TEST_JOB_DENIED');
+      const read = await binding.readCandidate(candidate, scope, async () => { await check(); await assertRead(); });
+      const site = record.policy.site;
+      const destination = read.setup.destination;
+      if (!sameSite(site, { ...site, origin: destination.wpOrigin, endpoint: destination.wpEndpoint,
+        databaseFingerprint: destination.databaseFingerprint, uploadsFingerprint: destination.uploadsFingerprint }) ||
+        read.setup.databaseId !== record.databaseId || read.setup.sourceSha !== record.sourceSha ||
+        read.setup.operator !== record.operator) throw new Error('MACHINE_DRAFT_TEST_DESTINATION_DENIED');
+      await assertRead();
+      return { ...read, setup: { ...read.setup, decision: record.owner.reference } };
+    },
+    producer: { ...binding.producer, storage, async exclusive() { throw new Error('Protected producer must use its private journal'); } },
+    teamsCredentialReference: record.teams.credentialReference,
+    async authorizeDispatch(entry, approval) {
+      await binding.verifyStaging('dispatch', [entry.setup]);
+      await assertHandoff();
+      const attempt = await binding.authorizeDispatch(entry, approval);
+      await assertHandoff(attempt);
+      if (attempt.id !== ownerDigest(JSON.stringify([pin.digest, company.handoff!.reference, entry.setup])))
+        throw new Error('MACHINE_DRAFT_TEST_HANDOFF_DENIED');
+      return attempt;
+    },
+    withDispatchOwner(key, work) {
+      return withDispatchOwnership({ directory: record.evidence.dispatchDirectory, databaseId: record.databaseId,
+        keys: [key], assertAuthority: assertHandoff }, async session => {
+        owner = session.assertOwner;
+        try { return await work(); } finally { owner = undefined; }
+      });
+    },
+    dispatch: { ...binding.dispatch, now: Date.now,
+      async producer(key) {
+        if (key !== preparedArticleKey(selected.company, selected.job)) return null;
+        await assertRead();
+        return readMachineDraftCheckpoint(record.evidence.producerDirectory, {
+          company: selected.company, job: selected.job, sourceSha: record.sourceSha, databaseId: record.databaseId,
+        });
+      },
+      async assertRouteOwner() {
+        if (!owner) throw new Error('MACHINE_DRAFT_TEST_OWNER_MISSING');
+        await owner();
+      },
+      async verifyAuthority(approval, attempt, key, effect) {
+        await binding.dispatch.verifyAuthority(approval, attempt, key, effect);
+        await assertHandoff(attempt);
+      },
+      async bind(entry, guard, site) {
+        await assertRead();
+        const provider = await binding.dispatch.bind(entry, async effect => {
+          await assertHandoff();
+          await guard(effect);
+        }, site);
+        return { ...provider,
+          folder: scopedRead(provider.folder.bind(provider)), folders: scopedRead(provider.folders.bind(provider)),
+          files: scopedRead(provider.files.bind(provider)), read: scopedRead(provider.read.bind(provider)),
+          wordpress: { findDraft: scopedRead(provider.wordpress.findDraft.bind(provider.wordpress)),
+            verifyDraft: scopedRead(provider.wordpress.verifyDraft.bind(provider.wordpress)) },
+          verifyNotification: scopedRead(provider.verifyNotification.bind(provider)),
+          ...(provider.inspect && { inspect: scopedRead(provider.inspect.bind(provider)) }),
+          ...(provider.inspectRoute && { inspectRoute: scopedRead(provider.inspectRoute.bind(provider)) }),
+          ...(provider.inspectRouteMedia && { inspectRouteMedia: scopedRead(provider.inspectRouteMedia.bind(provider)) }),
+          ...(provider.confirmEditorialCategories && {
+            confirmEditorialCategories: scopedRead(provider.confirmEditorialCategories.bind(provider)),
+          }),
+        };
+      },
+    },
+  }, selected.job);
+  return app.run();
+}

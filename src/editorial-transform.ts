@@ -246,7 +246,7 @@ export function buildTransformRequest(
 type Context = ReturnType<typeof buildTransformRequest>;
 
 export async function proposeWithDeadline<Request>(
-  options: { propose(request: Request, signal: AbortSignal): Promise<unknown>; deadlineMs?: number },
+  options: { propose(request: Request, signal: AbortSignal): Promise<unknown>; deadlineMs?: number; preserveIssues?: boolean },
   request: Request,
 ): Promise<unknown> {
   const controller = new AbortController();
@@ -263,7 +263,7 @@ export async function proposeWithDeadline<Request>(
       Promise.resolve().then(() => options.propose(structuredClone(request), controller.signal)),
     ]);
   } catch (error) {
-    if (error instanceof TransformIssue && controller.signal.aborted) throw error;
+    if (error instanceof TransformIssue && (controller.signal.aborted || options.preserveIssues)) throw error;
     throw new TransformIssue('model_failed', 'The editorial adapter rejected the request.', true);
   } finally {
     clearTimeout(timer);

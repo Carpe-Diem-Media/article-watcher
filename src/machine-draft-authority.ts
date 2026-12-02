@@ -133,13 +133,15 @@ async function assertStandingPolicy(policy: StandingMachineDraftPolicy, readCurr
 /** Compose the existing read-only discovery and proposal loader from protected standing settings. */
 export function createStandingMachineEditorial(
   policy: StandingMachineDraftPolicy, readCurrent: StandingPolicyReader, now: () => number,
-  deps: Omit<FolderEditorialDependencies, 'assertCurrent' | 'authority' | 'authorizeReview' | 'mode' | 'propose'> & {
-    model: { revision: string; propose: FolderEditorialDependencies['propose'] };
+  deps: Omit<FolderEditorialDependencies, 'assertCurrent' | 'authority' | 'authorizeReview' | 'mode' | 'propose' | 'admit'> & {
+    model: { revision: string } & (
+      { propose: NonNullable<FolderEditorialDependencies['propose']>; admit?: never } |
+      { admit: NonNullable<FolderEditorialDependencies['admit']>; propose?: never });
   },
 ) {
   const standing = structuredClone(policy);
   const { target, companies } = deps.discover;
-  const { revision: modelRevision, propose } = deps.model;
+  const { revision: modelRevision, propose, admit } = deps.model;
   if (modelRevision !== standing.modelRevision || standing.validationRevision !== machineEditorialValidationRevision)
     throw new Error('AI_DRAFT_EXECUTION_REVISION_MISMATCH');
   if (deps.discover.rootId !== standing.rootId || companies.length !== 1 ||
@@ -158,11 +160,19 @@ export function createStandingMachineEditorial(
       return { ...structuredClone(standing.editorial), destination: standing.promotionDestination,
         configurationRevision: await sha256(canonicalJson(standing)) };
     },
-    async propose(request, signal) {
+    ...(admit ? { async admit(request) {
+      await assertCurrent(standing.company);
+      const infer = await admit(request);
+      return async (currentRequest, signal) => {
+        await assertCurrent(standing.company);
+        signal.throwIfAborted();
+        return infer(currentRequest, signal);
+      };
+    } } : { async propose(request, signal) {
       await assertCurrent(standing.company);
       signal.throwIfAborted();
-      return propose(request, signal);
-    },
+      return propose!(request, signal);
+    } }),
     authorizeReview: async () => false,
   });
   return { ...editorial, async deriveRelease(setup: ReadySetup, route: PackageRoute, job: DiscoveredJob, binding: Binding) {
