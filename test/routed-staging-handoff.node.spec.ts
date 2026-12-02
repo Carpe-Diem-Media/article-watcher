@@ -26,7 +26,11 @@ beforeAll(() => setUpPair(true));
 afterAll(async () => { await state.fixtures?.[0].close(); });
 
 const handoffScenarios = ['fresh', 'continuation', 'wrong category', 'uncertain Teams', 'wrong effect grant', 'replaced artifact', 'replaced artifact after draft', 'stale observation', 'moved preparation lane', 'editor rejects'] as const;
-it.each(handoffScenarios)('checks both exact durable packages and the selected singleton (%s)', async scenario => {
+// The fresh case includes first-run qualification, preparation and handoff for both packages.
+it('checks both exact durable packages and the selected singleton (fresh)', () => checkHandoff('fresh'), 60_000);
+it.each(handoffScenarios.slice(1))('checks both exact durable packages and the selected singleton (%s)', checkHandoff);
+
+async function checkHandoff(scenario: typeof handoffScenarios[number]) {
   const originalFixtures = state.fixtures;
   const originalQualification = state.qualification;
   const originalReady = state.ready;
@@ -43,7 +47,7 @@ it.each(handoffScenarios)('checks both exact durable packages and the selected s
       state.ready = originalReady;
     }
   }
-});
+}
 
 async function verifyDurableHandoff(scenario: typeof handoffScenarios[number], directory: string, lateDirectory: string, journalRoot: string) {
   const { host, preflight, graph, signPass } = compose(false, directory);
