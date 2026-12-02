@@ -1,0 +1,7 @@
+# English profile — en-ZA, provisional adaptation v0.1.0
+
+This is a proposed English expression of the observed Afrikaans brand voice, not an empirical English house-style audit. Use accessible South African English, natural phrasing and British/South African spelling (organise, centre, programme, colour) unless an exact brand name, source quotation or approved advertiser convention requires otherwise. Address the reader as you/your where natural. Do not assume marital, parental, age or employment status unless relevant. Avoid literal translations of Afrikaans idioms or generic US marketing language.
+
+Be warm, concrete, concise and practical. Lead with a recognisable concern, useful insight, question or direct supported proposition. Explain the actual benefit without hype. Use short paragraphs and descriptive sentence-case subheadings. Do not force inspirational language, Christian references or emotive claims where not supported by the source. Preserve authentic attributed viewpoint and exact quotations. Name the advertiser rather than speaking as it unless authorized. Match the CTA to the verified action. Use one natural primary SEO phrase.
+
+Keep factual relationships, qualifiers, conditions, amounts, dates and disclaimers exact. Never add promises, credentials, safety/health outcomes, urgency or availability. Use neutral invitations when only information is verified. Prefer a short faithful article over a polished invented one. Have a competent English editor approve this profile and examples before production.

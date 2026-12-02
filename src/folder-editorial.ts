@@ -71,7 +71,10 @@ export interface FolderEditorialDependencies {
   downloadOrigins: readonly string[];
   download: typeof fetch;
   authority(job: DiscoveredJob, files: readonly VerifiedFile[]): Promise<EditorialAuthority>;
-  propose(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
+  propose?(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
+  admit?(request: ModelRequest): Promise<NonNullable<FolderEditorialDependencies['propose']>>;
+  modelRevision?: string;
+  strictCommercialClaims?: boolean;
   deadlineMs?: number;
   authorizeReview(decision: Binding & { actor: string; action: 'approve' | 'reject' }): Promise<boolean>;
 }
@@ -130,17 +133,27 @@ const protectedText = (text: string): string[] => text.match(
   /“[^”\n]+”|‘[^’\n]+’|"[^"\n]+"|(?<![\p{L}\p{M}\p{N}])'(?!n\b)(?=\S)(?:[^'\n]|'(?=[\p{L}\p{M}\p{N}]))+(?<=\S)'(?![\p{L}\p{M}\p{N}])|(?:\b(?:ZAR|USD|R)[ \t]*|[$€£][ \t]*|\b)\d+(?:[.,:/-]\d+)*(?:\s*%)?|\b(?:gratis|free|guaranteed|gewaarborg|discount|afslag|limited offer|beperkte aanbod)\b/giu,
 ) ?? [];
 
-function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literals: string[]) {
+function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literals: string[], strictCommercialClaims = false) {
   const evidenceFor = (refs: number[]) => refs.map(ref => sources[ref])
     .filter(source => source.kind !== 'instructions').map(source => source.text).join('\n');
+  const currency = /(?<![\p{L}\p{N}])(?:ZAR|USD|R|[$€£])[ \t]*\d/iu;
   const permits = (output: string, evidence: string) => {
     const allowed = protectedText(evidence);
     demand(protectedText(output).every(value => allowed.includes(value)), 'unsupported_protected_claim');
+    if (strictCommercialClaims && currency.test(output)) {
+      // Check each price-bearing sentence independently, including additional
+      // claims next to a verbatim quotation of the original price sentence.
+      const sentences = (text: string) => text.split(/\n|(?<=[.!?])\s+/u).map(sentence => sentence.trim());
+      const permitted = new Set(sentences(evidence).filter(sentence => /[.!?]$/.test(sentence)));
+      demand(sentences(output).every(sentence => !currency.test(sentence) || permitted.has(sentence)),
+        'unsupported_price_context');
+    }
   };
   const article = rewrite.sections.flatMap(section => [section.heading, ...section.paragraphs]).join('\n');
   for (const section of rewrite.sections)
-    permits([section.heading, ...section.paragraphs].join('\n'), evidenceFor(section.refs));
-  permits([rewrite.headline, rewrite.summary, ...Object.values(rewrite.cta), ...Object.values(rewrite.seo)].join('\n'), evidenceFor(rewrite.refs));
+    for (const field of [section.heading, ...section.paragraphs]) permits(field, evidenceFor(section.refs));
+  for (const field of [rewrite.headline, rewrite.summary, ...Object.values(rewrite.cta), ...Object.values(rewrite.seo)])
+    permits(field, evidenceFor(rewrite.refs));
   const original = sources.filter(source => source.kind === 'article' &&
     !/^\d{1,3}\s*[–-]\s*(?:Opskrif|Samevatting van artikel|Subopskrif|Oproep tot aksie)\b/i.test(source.text) &&
     !/^CTA [^:]+:/i.test(source.text)).map(source => source.text).join('\n');
@@ -163,12 +176,16 @@ type Report = {
 export type FolderEditorialProposal = { state: 'review_required'; candidate: Candidate; report: Report; binding: Binding };
 export type FolderEditorialDecision = { binding: Binding; actor: string; action: 'approve' | 'reject' };
 export type ApprovedFolderEditorial = FolderEditorialProposal & { decision: FolderEditorialDecision };
-type Outcome = FolderEditorialProposal | { state: 'held' | 'pending'; code: string } | { state: 'retryable'; code: string; revision: string };
+type Outcome = FolderEditorialProposal | { state: 'held' | 'pending'; code: string } |
+  { state: 'deferred'; code: string; retryAt?: number } | { state: 'retryable'; code: string; revision: string };
+
+const utcDayMs = 86_400_000;
 
 export function createFolderEditorialPreparation(deps: FolderEditorialDependencies) {
   const store = createRoutedPassStore(deps.directory);
   const deadlineMs = deps.deadlineMs ?? limits.deadlineMs;
-  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > limits.deadlineMs)
+  if ((!deps.propose && !deps.admit) || (deps.admit && !deps.modelRevision) ||
+      !Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > (deps.admit ? 90_000 : limits.deadlineMs))
     throw new Error('Invalid editorial deadline');
   demand(deps.discover.graph.tenant === deps.discover.target.tenant, 'source_namespace_changed');
   const discover = () => discoverRoutedJobs(deps.discover.target, deps.discover.rootId, deps.discover.companies, {
@@ -248,27 +265,39 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       ...file, sha256: await sha256(files.find(item => item.id === file.id)!.bytes),
     })));
     const revision = await sha256(canonicalJson({ version, prompt, schema: folderEditorialSchema,
+      ...(deps.modelRevision ? { modelRevision: deps.modelRevision } : {}),
+      ...(deps.strictCommercialClaims ? { commercialClaims: 'verbatim-sentence-v1' } : {}),
       job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };
+  }
+
+  async function readAttempt(initialScope: string, now: number) {
+    let scope = initialScope;
+    // Follow only durable, explicit quota refusals. An interrupted claim has
+    // no outcome and must never advance to another slot.
+    for (let count = 0; count < 32; count++) {
+      const outcome = await store.readStaged(scope, 'editorialProposal') as Outcome | undefined;
+      if (outcome?.state !== 'deferred' || outcome.retryAt === undefined || now < outcome.retryAt)
+        return { scope, outcome };
+      scope = await sha256(scope + ':budget-renewal:' + outcome.retryAt);
+    }
+    throw new EditorialHold('editorial_budget_history_limit');
   }
 
   async function prepare(job: DiscoveredJob, options: { now: number; retryRevision?: string }): Promise<Outcome> {
     try {
       const pinned = await snapshot(job);
       const { revision, authority, source, instructions, image, originals } = pinned;
-      const firstScope = revision;
-      const nextScope = await sha256(revision + ':retry');
-      async function read(scope: string) {
-        return await store.readStaged(scope, 'editorialProposal') as Outcome | undefined;
-      }
-      const previous = await read(firstScope);
-      const retried = previous?.state === 'retryable' ? await read(nextScope) : undefined;
-      if (retried) return retried;
+      const initial = await readAttempt(revision, options.now);
+      const previous = initial.outcome;
+      const retry = previous?.state === 'retryable'
+        ? await readAttempt(await sha256(revision + ':retry'), options.now) : undefined;
+      if (retry?.outcome) return retry.outcome;
       if (previous && (previous.state !== 'retryable' || options.retryRevision !== revision))
         return previous;
       if (options.retryRevision !== undefined && (!previous || options.retryRevision !== revision))
         return { state: 'held', code: 'retry_revision_mismatch' };
-      const scope = previous ? nextScope : firstScope;
+      const scope = retry?.scope ?? initial.scope;
       const attempt = previous ? 2 : 1;
       const campaign = authority.campaign;
       demand(campaign.status === 'verified', 'campaign_facts_missing');
@@ -286,16 +315,25 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         profile: { language: authority.language, houseStyle: authority.houseStyle }, sources };
       demand(sources.length > 0 && sources.length <= limits.paragraphs &&
         Buffer.byteLength(JSON.stringify(request)) <= limits.requestBytes, 'editorial_request_limit');
+      if (deps.admit) demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
+      let propose = deps.propose;
+      try { if (deps.admit) propose = await deps.admit(request); }
+      catch (error) {
+        if (error instanceof TransformIssue && error.code.startsWith('budget_'))
+          return { state: 'deferred', code: error.code };
+        if (error instanceof TransformIssue) return { state: 'held', code: error.code };
+        throw error;
+      }
       if (!await store.create(scope, 'editorialClaim', { revision, attempt }))
-        return await read(scope) ?? { state: 'pending', code: 'editorial_claim_exists' };
+        return (await readAttempt(scope, options.now)).outcome ?? { state: 'pending', code: 'editorial_claim_exists' };
 
       let outcome: Outcome;
       try {
         // Claim is durable. An interrupted attempt is left for disposition
         // rather than automatically issuing a second model request.
         demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
-        const response = decode(await proposeWithDeadline({ propose: deps.propose, deadlineMs }, request), sources);
-        checkClaims(response, sources, campaign.protectedLiterals);
+        const response = decode(await proposeWithDeadline({ propose: propose!, deadlineMs, preserveIssues: !!deps.admit }, request), sources);
+        checkClaims(response, sources, campaign.protectedLiterals, deps.strictCommercialClaims);
         const text = [
           '1 - Opskrif', response.headline, '2 - Samevatting van artikel', response.summary,
           ...response.sections.flatMap((section, index) => [
@@ -318,9 +356,12 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
         outcome = { state: 'review_required', candidate, report, binding };
       } catch (error) {
-        if (error instanceof TransformIssue && error.failed)
+        if (deps.admit && error instanceof TransformIssue &&
+            (error.code === 'budget_exhausted' || error.code === 'budget_reservation_expired'))
+          outcome = { state: 'deferred', code: error.code, retryAt: (Math.floor(options.now / utcDayMs) + 1) * utcDayMs };
+        else if (error instanceof TransformIssue && error.failed)
           outcome = attempt === 1 ? { state: 'retryable', code: error.code, revision } : { state: 'held', code: error.code };
-        else if (error instanceof EditorialHold || error instanceof InputIssue)
+        else if (error instanceof EditorialHold || error instanceof InputIssue || error instanceof TransformIssue)
           outcome = { state: 'held', code: error.code };
         else throw error;
       }
@@ -337,8 +378,8 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
   async function verifyReview(job: DiscoveredJob, binding: Binding, actor: string, action: 'approve' | 'reject') {
     const { revision } = await snapshot(job);
     demand(revision === binding.revision && (binding.attempt === 1 || binding.attempt === 2), 'stale_editorial_approval');
-    const scope = binding.attempt === 1 ? revision : await sha256(revision + ':retry');
-    const proposal = await store.readStaged(scope, 'editorialProposal') as FolderEditorialProposal | undefined;
+    const initialScope = binding.attempt === 1 ? revision : await sha256(revision + ':retry');
+    const { scope, outcome: proposal } = await readAttempt(initialScope, Infinity);
     demand(proposal?.state === 'review_required' && isDeepStrictEqual(proposal.binding, binding) &&
       binding.candidateHash === await sha256(canonicalJson(proposal.candidate)) &&
       binding.reportHash === await sha256(canonicalJson(proposal.report)), 'stale_editorial_approval');

@@ -229,10 +229,11 @@ export function createRoutedStagingFixture() {
     return { authority, host, preflight: createRoutedStagingPreflight(host), graph, signPass };
   }
 
-  async function setUpPair(freshState = false) {
+  async function setUpPair(freshState = false, firstInput?: Pick<NonNullable<Parameters<typeof createPinnedRouteFixture>[0]>,
+    'instructions' | 'plannedPublishAt' | 'articleInput'>) {
     const directory = freshState ? await mkdtemp(join(tmpdir(), 'routed-operator-test-')) : undefined;
     const allocation = directory ? await openFreshRoutedDatabase(directory) : undefined;
-    const first = await createPinnedRouteFixture({ slot: 'first', testPair: true, db: allocation?.db, initializePolicy: freshState });
+    const first = await createPinnedRouteFixture({ slot: 'first', testPair: true, db: allocation?.db, initializePolicy: freshState, ...firstInput });
     if (allocation && directory) first.close = async () => {
       try { await allocation.close(); }
       finally { await rm(directory, { recursive: true, force: true }); }

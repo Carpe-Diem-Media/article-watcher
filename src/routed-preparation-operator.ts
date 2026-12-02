@@ -9,6 +9,8 @@ import { routedStagingReceiptDigest, type RoutedAdmission } from './routed-stagi
 import { verifyRoutedGraph } from './staging-preflight';
 import { createRoutedStagingPreflight } from './routed-staging-preflight';
 import type { ReviewDecision } from './local-article-journey';
+import { reviewedOriginalRoles } from './reviewed-ready';
+import type { createFolderEditorialPreparation } from './folder-editorial';
 import { parsePromotionCtaLines } from './promo-cta';
 
 const sha256 = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
@@ -24,6 +26,8 @@ export interface RoutedPreparationOperatorOptions {
   requestDecision(candidate: { binding: import('./editorial-transform').Binding; article: string;
     report: string; featured: ReadySetup['featured'] }): Promise<ReviewDecision>;
   loadReviewedEditorial?: import('./trusted-ready').ProducerDependencies['loadReviewedEditorial'];
+  /** Authenticated editorial store for a reviewed preparation stage. */
+  folderEditorial?: Pick<ReturnType<typeof createFolderEditorialPreparation>, 'discover' | 'loadApproved'>;
   signEditor(subject: unknown): Promise<SignedReceipt>;
   signProducer(subject: unknown): Promise<SignedReceipt>;
   signJournal(record: ProducerRecord): Promise<SignedReceipt>;
@@ -132,6 +136,22 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
     await assertCurrent();
   }
 
+  async function loadFromFolder(value: ReadySetup) {
+    if (!isDeepStrictEqual(value, setup) || !setup.reviewedEditorial) throw new Error('ROUTED_EDITOR_BINDING_INVALID');
+    await assertCurrent();
+    const roles = reviewedOriginalRoles(setup);
+    const scan = await options.folderEditorial!.discover();
+    const candidates = scan.candidates.filter(job => job.company === setup.company && job.job === setup.job);
+    const candidate = candidates[0];
+    if (candidates.length !== 1 || candidate.folder.id !== setup.raw.id ||
+        !roles || roles.article.id !== setup.reviewedEditorial.articleSourceId)
+      throw new Error('ROUTED_EDITORIAL_SOURCE_INVALID');
+    const approved = await options.folderEditorial!.loadApproved(candidate, setup.reviewedEditorial.binding, setup.editor);
+    await assertCurrent();
+    return approved;
+  }
+  if (options.folderEditorial && options.loadReviewedEditorial) throw new Error('ROUTED_EDITORIAL_LOADER_AMBIGUOUS');
+
   const dependencies: import('./trusted-ready').ProducerDependencies = {
     db, databaseId: authority.databaseId, storage, exclusive, routing,
     async verifySetup(value) {
@@ -139,7 +159,7 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
       const admitted = await assertCurrent();
       if (!isDeepStrictEqual(admitted.setup, setup)) throw new Error('ROUTED_PREPARATION_BINDING_INVALID');
     },
-    loadReviewedEditorial: options.loadReviewedEditorial,
+    loadReviewedEditorial: options.folderEditorial ? loadFromFolder : options.loadReviewedEditorial,
     async verifyReviewedRelease(decision) {
       if (isDeepStrictEqual(decision, preparedDecision) && editorReceipt) return;
       await attestDecision(decision);

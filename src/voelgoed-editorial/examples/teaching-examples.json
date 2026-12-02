@@ -1,0 +1,562 @@
+{
+  "version": "0.1.1",
+  "status": "provisional",
+  "warning": "Original fictional teaching records. Do not use any example text as authority for a live article. Example-local refs must never appear as current source IDs. Not editor-approved.",
+  "examples": [
+    {
+      "id": "VEI-AF-001",
+      "version": 2,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "af",
+      "content_type": "promotional_article",
+      "shape": "offer_event",
+      "tags": [
+        "price",
+        "scope",
+        "conditions"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "Die fiktiewe Sederateljee bied ’n keramiekdemonstrasie aan."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "Toegang tot die demonstrasie kos R180 per persoon. Materiaal vir eie werk word afsonderlik verkoop."
+        }
+      ],
+      "rejected_excerpt": "Skep jou eie keramiekstuk vir slegs R180, alles ingesluit.",
+      "editorial_lessons": [
+        "Keep the price attached to admission, not materials or participation.",
+        "Short source, short output."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "Kyk hoe keramiekwerk vorm aanneem",
+        "summary": "Sederateljee bied ’n keramiekdemonstrasie aan waar jy die werk kan dophou.",
+        "sections": [
+          {
+            "heading": "Wat sluit toegang in?",
+            "paragraphs": [
+              "Toegang tot die demonstrasie kos R180 per persoon. Materiaal vir eie werk word afsonderlik verkoop."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Meer oor die demonstrasie",
+          "body": "Lees meer oor Sederateljee se keramiekdemonstrasie.",
+          "buttonLabel": "Lees meer",
+          "closingText": "Vind uit wat die demonstrasie behels."
+        },
+        "seo": {
+          "title": "Keramiekdemonstrasie by Sederateljee",
+          "description": "Lees meer oor Sederateljee se keramiekdemonstrasie.",
+          "focusKeyword": "keramiekdemonstrasie"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-AF-002",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "af",
+      "content_type": "promotional_article",
+      "shape": "reader_help",
+      "tags": [
+        "education",
+        "practical",
+        "short"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "Die fiktiewe Leeslig-leerplatform bied leesaktiwiteite vir graad 4-leerders."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "Leerders kan die aktiwiteite teen hul eie tempo deurwerk."
+        }
+      ],
+      "rejected_excerpt": "Verbeter jou kind se punte binne ’n week met ons bekroonde program.",
+      "editorial_lessons": [
+        "Do not invent outcomes, awards or duration.",
+        "Speak to reader; name advertiser, not publisher."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "Gee jou kind tyd om te lees",
+        "summary": "Met Leeslig se leesaktiwiteite kan graad 4-leerders teen hul eie tempo werk.",
+        "sections": [
+          {
+            "heading": "Leer teen jou eie tempo",
+            "paragraphs": [
+              "Leeslig bied leesaktiwiteite vir graad 4-leerders. Jou kind kan die aktiwiteite teen sy of haar eie tempo deurwerk."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Meer oor Leeslig",
+          "body": "Lees meer oor die leesaktiwiteite vir graad 4-leerders.",
+          "buttonLabel": "Lees meer",
+          "closingText": "Vind uit wat Leeslig bied."
+        },
+        "seo": {
+          "title": "Leesaktiwiteite vir graad 4",
+          "description": "Leeslig bied leesaktiwiteite vir graad 4-leerders wat teen hul eie tempo kan werk.",
+          "focusKeyword": "leesaktiwiteite vir graad 4"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-AF-003",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "af",
+      "content_type": "promotional_article",
+      "shape": "human_community",
+      "tags": [
+        "quotation",
+        "attribution",
+        "community"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "Die fiktiewe Kombersekring ontvang gebreide komberse vir verspreiding deur sy vrywilligers."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "“Elke kombers maak saak,” sê koördineerder Sara."
+        }
+      ],
+      "rejected_excerpt": "“Elke kombers red ’n lewe,” sê stigter Sara, wat persoonlik elke kombers aflewer.",
+      "editorial_lessons": [
+        "Keep exact quote and role.",
+        "Do not invent impact or collection/payment capability."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "’n Kombers vir iemand anders",
+        "summary": "Kombersekring ontvang gebreide komberse wat deur vrywilligers versprei word.",
+        "sections": [
+          {
+            "heading": "Vrywilligers help met verspreiding",
+            "paragraphs": [
+              "Die Kombersekring ontvang gebreide komberse vir verspreiding deur sy vrywilligers.",
+              "“Elke kombers maak saak,” sê koördineerder Sara."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Leer ken die projek",
+          "body": "Lees meer oor Kombersekring en die verspreiding van gebreide komberse.",
+          "buttonLabel": "Lees meer",
+          "closingText": "Vind uit hoe die projek werk."
+        },
+        "seo": {
+          "title": "Kombersekring en gebreide komberse",
+          "description": "Kombersekring ontvang gebreide komberse vir verspreiding deur sy vrywilligers.",
+          "focusKeyword": "gebreide komberse"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-AF-004",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "af",
+      "content_type": "promotional_article",
+      "shape": "product_service",
+      "tags": [
+        "finance",
+        "conditions",
+        "disclaimer"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "Die fiktiewe Denneplan bied ’n inligtingsessie oor die ordening van persoonlike dokumente aan."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "Die sessie verduidelik hoe om ’n lys van dokumente saam te stel en waar om dit te bewaar."
+        },
+        {
+          "id": 2,
+          "kind": "article",
+          "text": "Die sessie is algemene inligting, nie regsadvies nie."
+        }
+      ],
+      "rejected_excerpt": "Verseker jou familie se finansiële toekoms met ’n gratis testament en professionele regsadvies.",
+      "editorial_lessons": [
+        "Preserve exact disclaimer; do not invent legal service or guarantee."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "Bring orde in jou persoonlike dokumente",
+        "summary": "Denneplan se inligtingsessie handel oor die ordening en bewaring van persoonlike dokumente.",
+        "sections": [
+          {
+            "heading": "Begin met ’n lys",
+            "paragraphs": [
+              "Die sessie verduidelik hoe om ’n lys van dokumente saam te stel en waar om dit te bewaar."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          },
+          {
+            "heading": "Wat die sessie bied",
+            "paragraphs": [
+              "Die sessie is algemene inligting, nie regsadvies nie."
+            ],
+            "refs": [
+              2
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Meer oor die inligtingsessie",
+          "body": "Lees meer oor Denneplan se sessie oor persoonlike dokumente.",
+          "buttonLabel": "Lees meer",
+          "closingText": "Vind uit wat behandel word."
+        },
+        "seo": {
+          "title": "Persoonlike dokumente orden",
+          "description": "Denneplan se inligtingsessie verduidelik hoe om persoonlike dokumente te lys en te bewaar.",
+          "focusKeyword": "persoonlike dokumente orden"
+        },
+        "refs": [
+          0,
+          1,
+          2
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-EN-001",
+      "version": 2,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "en",
+      "content_type": "promotional_article",
+      "shape": "offer_event",
+      "tags": [
+        "price",
+        "scope",
+        "conditions"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "The fictional Fern Room offers a pottery demonstration."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "Admission to the demonstration costs R160 per person. Clay for personal projects is sold separately."
+        }
+      ],
+      "rejected_excerpt": "Make your own pottery for only R160, with all materials included.",
+      "editorial_lessons": [
+        "Do not turn admission into a workshop package. Preserve the complete commercial statement."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "See how pottery takes shape",
+        "summary": "The Fern Room offers a pottery demonstration where you can see the work being done.",
+        "sections": [
+          {
+            "heading": "What admission covers",
+            "paragraphs": [
+              "Admission to the demonstration costs R160 per person. Clay for personal projects is sold separately."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Learn about the demonstration",
+          "body": "Read more about the Fern Room’s pottery demonstration.",
+          "buttonLabel": "Read more",
+          "closingText": "Find out what the demonstration covers."
+        },
+        "seo": {
+          "title": "Pottery demonstration at the Fern Room",
+          "description": "Read more about the Fern Room’s pottery demonstration.",
+          "focusKeyword": "pottery demonstration"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-EN-002",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "en",
+      "content_type": "promotional_article",
+      "shape": "reader_help",
+      "tags": [
+        "education",
+        "practical",
+        "short"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "The fictional Pagepath platform offers reading activities for Grade 5 learners."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "Learners can work through the activities at their own pace."
+        }
+      ],
+      "rejected_excerpt": "Raise your child’s marks in a week with the leading education app.",
+      "editorial_lessons": [
+        "No marks, rankings or app functionality invented. Keep the article proportionate."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "Make time for reading at your child’s pace",
+        "summary": "Pagepath offers reading activities that Grade 5 learners can work through at their own pace.",
+        "sections": [
+          {
+            "heading": "Reading at a manageable pace",
+            "paragraphs": [
+              "Your child can work through Pagepath’s reading activities for Grade 5 at their own pace."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Learn about Pagepath",
+          "body": "Read more about the reading activities for Grade 5 learners.",
+          "buttonLabel": "Read more",
+          "closingText": "Explore the information about Pagepath."
+        },
+        "seo": {
+          "title": "Reading activities for Grade 5",
+          "description": "Pagepath offers Grade 5 reading activities that learners can work through at their own pace.",
+          "focusKeyword": "Grade 5 reading activities"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-EN-003",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "en",
+      "content_type": "promotional_article",
+      "shape": "human_community",
+      "tags": [
+        "quotation",
+        "attribution",
+        "community"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "The fictional Warm Thread project receives knitted scarves for distribution by volunteers."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "“Every scarf matters,” says coordinator Jo."
+        }
+      ],
+      "rejected_excerpt": "“Every scarf saves a life,” says founder Jo, who delivers each scarf herself.",
+      "editorial_lessons": [
+        "Preserve role and exact quotation. Do not fabricate impact or author experience."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "A scarf for someone else",
+        "summary": "Warm Thread receives knitted scarves that its volunteers distribute.",
+        "sections": [
+          {
+            "heading": "A project supported by volunteers",
+            "paragraphs": [
+              "The Warm Thread project receives knitted scarves for distribution by volunteers.",
+              "“Every scarf matters,” says coordinator Jo."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Learn about Warm Thread",
+          "body": "Read more about the project and the distribution of knitted scarves.",
+          "buttonLabel": "Read more",
+          "closingText": "Find out how the project works."
+        },
+        "seo": {
+          "title": "Warm Thread and knitted scarves",
+          "description": "Warm Thread receives knitted scarves for distribution by volunteers.",
+          "focusKeyword": "knitted scarves"
+        },
+        "refs": [
+          0,
+          1
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    },
+    {
+      "id": "VEI-EN-004",
+      "version": 1,
+      "status": "provisional",
+      "origin": "synthetic_original",
+      "language": "en",
+      "content_type": "promotional_article",
+      "shape": "product_service",
+      "tags": [
+        "finance",
+        "conditions",
+        "disclaimer"
+      ],
+      "destination_capability": "information",
+      "source_items": [
+        {
+          "id": 0,
+          "kind": "article",
+          "text": "The fictional Cedar File offers an information session on organising personal documents."
+        },
+        {
+          "id": 1,
+          "kind": "article",
+          "text": "The session explains how to make a list of documents and where to keep them."
+        },
+        {
+          "id": 2,
+          "kind": "article",
+          "text": "The session provides general information, not legal advice."
+        }
+      ],
+      "rejected_excerpt": "Secure your family’s future with a free will and expert legal advice.",
+      "editorial_lessons": [
+        "No invented will or guarantee. Preserve disclosure verbatim."
+      ],
+      "preferred_proposal": {
+        "version": 2,
+        "headline": "Bring some order to your personal documents",
+        "summary": "Cedar File’s information session explains how to list and store personal documents.",
+        "sections": [
+          {
+            "heading": "Start with a list",
+            "paragraphs": [
+              "The session explains how to make a list of documents and where to keep them."
+            ],
+            "refs": [
+              0,
+              1
+            ]
+          },
+          {
+            "heading": "What the session provides",
+            "paragraphs": [
+              "The session provides general information, not legal advice."
+            ],
+            "refs": [
+              2
+            ]
+          }
+        ],
+        "cta": {
+          "heading": "Learn about the session",
+          "body": "Read more about Cedar File’s information session on personal documents.",
+          "buttonLabel": "Read more",
+          "closingText": "Find out what the session covers."
+        },
+        "seo": {
+          "title": "Organising personal documents",
+          "description": "Cedar File’s information session explains how to make a list of personal documents and where to keep them.",
+          "focusKeyword": "organising personal documents"
+        },
+        "refs": [
+          0,
+          1,
+          2
+        ],
+        "uncertainties": []
+      },
+      "approval": null
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "bundle": "voelgoed-editorial",
+  "version": "0.1.1",
+  "status": "provisional_not_approved",
+  "research_date": "2026-12-02",
+  "source_counts": {
+    "substantial": 24,
+    "excerpt": 14,
+    "index": 12,
+    "brand": 6
+  },
+  "files_sha256": {
+    "README.md": "1ac3761d81ab6a510a9288b38db79b5c3b87d40e3b7b362692e119927f874cf8",
+    "SKILL.md": "fa6606fceec80c75ed19ca5be9f25eaec26af993617fc003f7f14ff92840999c",
+    "brand/factual-rules.md": "6560b915dff43c74cf47aab50112f76e209cd8b8abb4b6ddc17139c1e2f78be1",
+    "brand/voice.md": "b03266e7f5559122a07bfea147d024bb0458563f6c216944ab8b80c5c890c912",
+    "evaluation/holdouts.json": "601e21828ea6311f1862fb67a8a88ab5686e977cdd6255daf6589f59b8016774",
+    "evaluation/rubric.md": "107a561bff11366505f23377692c5358db2719e932d9208121a8b9227127707b",
+    "examples/record-format.json": "31f81c99970c99811f81d68ba055940f124aa0b36273c8f0747f16c7d1cebbf4",
+    "examples/teaching-examples.json": "4e553b2b1822e04cda3c31ac936c565bc17069aa720af0ded0c505f88c9b5540",
+    "language/af.md": "5b23a63a3de1118c1390bd723073ef1c76aede27d2f59050cadb391b2e52706e",
+    "language/en.md": "3f2ba70a06d6d133c34eef8288a7768518231a2f82f955ea1db041ce1e14fb21",
+    "language/terminology.json": "111cc40acef977574334432f6999794baa24ae5669d409f08f69bdd8affc0f5a",
+    "research/PUBLIC_CONTENT_AUDIT.md": "fdf707754193aa1109cbcdd93778172586e7cdb8e7903fa34509961ae5190fc9",
+    "research/source-inventory.csv": "36b027f7d7e0e516d86b7cba039358f43535592c1049593226bf2dd8adad2d05",
+    "runtime-integration.md": "6b3197a8ef60c9b6d67d6892f34fcfc74c437759afb4ac53a0a88f08e9bdc573",
+    "templates/promotional-article.md": "c5daa5a76f36fbfbc40a69cc3ab3b161e330e883c4668a1a6ca3471f3b4a7bed"
+  },
+  "teaching_example_count": 8,
+  "holdout_count": 6,
+  "validation": "JSON parse, schema-shaped output, nonempty refs and range, quote/number presence, CTA bounds, no generated URLs, disjoint IDs checked in pack creation. No actual Article Watcher or live model tests run."
+}
