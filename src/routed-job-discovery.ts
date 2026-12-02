@@ -1,3 +1,5 @@
+import { isClientInstructions } from './editorial-source-revision';
+export { isClientInstructions } from './editorial-source-revision';
 import { preparedArticleKey, validJobSegment } from './article-pipeline';
 import { canonicalJson, sha256 } from './routing/canonical';
 import { isSupportedArticleFile } from './pipeline-utils';
@@ -34,7 +36,7 @@ export type DiscoveredJob = {
   mediaSelection: 'waiver_required' | 'selection_required' | 'ambiguous';
 };
 
-export const isClientInstructions = (name: string) => name.toLowerCase() === 'client instructions.txt';
+
 
 const rawLane = '00-raw-unedited';
 const maxCompanies = 100;

@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
+  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; instructions?: Uint8Array; plannedPublishAt?: string; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
 }) {
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
@@ -122,12 +122,15 @@ export async function createPinnedRouteFixture(options?: {
   const image = { id: 'fixture-image-001' + suffix, name: 'sponsor-image.png', bytes: imageBytes };
   const media = options?.discoveryMediaCount === 0 ? [] : options?.discoveryMediaCount === 2
     ? [image, { ...image, id: image.id + '-extra', name: 'client alternative.png' }] : [image];
-  const originals = [article, ...media].map(file => ({
+  const instructions = options?.instructions && { id: 'fixture-instructions' + suffix,
+    name: 'Client instructions.txt', bytes: options.instructions };
+  const originalFiles = [article, ...media, ...(instructions ? [instructions] : [])];
+  const originals = originalFiles.map(file => ({
     id: file.id, name: file.name, parent: raw.id, etag: 'fixture-source-etag-' + file.id,
     size: file.bytes.length, sha256: hash(file.bytes),
   }));
   const featured = media.length ? { sourceId: image.id } : { waiver: 'Fixture approval without featured media' };
-  const submission = { companyId: company, jobId: job, article, media, featured };
+  const submission = { companyId: company, jobId: job, article, media, featured, plannedPublishAt: options?.plannedPublishAt, ...(instructions && { instructions }) };
   const sourceRevision = canonicalEditorialRevision(submission);
   const companyId = 'fixture-company-folder-' + company;
   const location = {
@@ -225,6 +228,7 @@ export async function createPinnedRouteFixture(options?: {
   const setup: ReadySetup = {
     decision: 'fixture-setup-approval', admissionMode: 'route-aware-v2', sourceSha: 'a'.repeat(40),
     operator: 'fixture-operator', databaseId, company, job, raw, ready, originals, featured,
+    ...(options?.plannedPublishAt && { plannedPublishAt: options.plannedPublishAt }),
     editorialRevision: sourceRevision, evaluatedAt: Date.parse('2026-11-25T00:00:00Z'), editor: 'fixture-editor',
     language: 'en', inputs: { cta: { authority: 'fixture-approved', lines: approvedCtaLines } },
     destination: { tenant, site: spSite, drive, archiveParent, wpOrigin: site.origin, wpEndpoint: site.endpoint,
@@ -245,7 +249,7 @@ export async function createPinnedRouteFixture(options?: {
     },
   };
   const routing = new RoutePackages(db, policies, intake, routeAuthority);
-  const originalBytes = new Map([article, ...media].map(file => [file.id, file.bytes]));
+  const originalBytes = new Map(originalFiles.map(file => [file.id, file.bytes]));
   const readyBytes = new Map<string, Uint8Array>();
   let checkpoint: ProducerCheckpoint | null = null;
   let producerBusy = false;
@@ -469,6 +473,14 @@ export async function createPinnedRouteFixture(options?: {
     dispatch,
     close: async () => { await runtime?.dispose(); },
     producer,
+    pinReviewedEditorial(pin: NonNullable<ReadySetup['reviewedEditorial']>,
+      load: NonNullable<ProducerDependencies['loadReviewedEditorial']>) {
+      setup.reviewedEditorial = structuredClone(pin);
+      approvedSetup.reviewedEditorial = structuredClone(pin);
+      producer.loadReviewedEditorial = load;
+      producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
+      producer.review = async () => { throw new Error('Reviewed proposals must not request a second editorial decision'); };
+    },
     provider,
     readyBytes,
     getCheckpoint: () => checkpoint && structuredClone(checkpoint),

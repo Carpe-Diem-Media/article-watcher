@@ -160,8 +160,10 @@ type Report = {
   originals: (DiscoveredJob['originals'][number] & { sha256: string })[];
   featuredSourceId: string;
 };
-type Proposal = { state: 'review_required'; candidate: Candidate; report: Report; binding: Binding };
-type Outcome = Proposal | { state: 'held' | 'pending'; code: string } | { state: 'retryable'; code: string; revision: string };
+export type FolderEditorialProposal = { state: 'review_required'; candidate: Candidate; report: Report; binding: Binding };
+export type FolderEditorialDecision = { binding: Binding; actor: string; action: 'approve' | 'reject' };
+export type ApprovedFolderEditorial = FolderEditorialProposal & { decision: FolderEditorialDecision };
+type Outcome = FolderEditorialProposal | { state: 'held' | 'pending'; code: string } | { state: 'retryable'; code: string; revision: string };
 
 export function createFolderEditorialPreparation(deps: FolderEditorialDependencies) {
   const store = createRoutedPassStore(deps.directory);
@@ -332,11 +334,11 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
     }
   }
 
-  async function review(job: DiscoveredJob, binding: Binding, actor: string, action: 'approve' | 'reject') {
+  async function verifyReview(job: DiscoveredJob, binding: Binding, actor: string, action: 'approve' | 'reject') {
     const { revision } = await snapshot(job);
     demand(revision === binding.revision && (binding.attempt === 1 || binding.attempt === 2), 'stale_editorial_approval');
     const scope = binding.attempt === 1 ? revision : await sha256(revision + ':retry');
-    const proposal = await store.readStaged(scope, 'editorialProposal') as Proposal | undefined;
+    const proposal = await store.readStaged(scope, 'editorialProposal') as FolderEditorialProposal | undefined;
     demand(proposal?.state === 'review_required' && isDeepStrictEqual(proposal.binding, binding) &&
       binding.candidateHash === await sha256(canonicalJson(proposal.candidate)) &&
       binding.reportHash === await sha256(canonicalJson(proposal.report)), 'stale_editorial_approval');
@@ -344,10 +346,22 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       (action !== 'approve' || proposal.report.response.uncertainties.length === 0) &&
       await deps.authorizeReview({ ...binding, actor, action }), 'editorial_review_denied');
     demand((await snapshot(job)).revision === revision, 'stale_editorial_approval');
+    return { scope, proposal };
+  }
+
+  async function review(job: DiscoveredJob, binding: Binding, actor: string, action: 'approve' | 'reject') {
+    const { scope, proposal } = await verifyReview(job, binding, actor, action);
     const decision = { binding, actor, action };
     if (!await store.create(scope, 'editorialReview', decision))
       demand(isDeepStrictEqual(await store.readStaged(scope, 'editorialReview'), decision), 'editorial_review_conflict');
     return { ...proposal, decision };
   }
-  return { discover, prepare, review };
+  async function loadApproved(job: DiscoveredJob, binding: Binding, actor: string): Promise<ApprovedFolderEditorial> {
+    const { scope, proposal } = await verifyReview(job, binding, actor, 'approve');
+    const decision = await store.readStaged(scope, 'editorialReview') as FolderEditorialDecision | undefined;
+    demand(decision && isDeepStrictEqual(decision, { binding, actor, action: 'approve' }), 'editorial_approval_required');
+    return { ...proposal, decision };
+  }
+
+  return { discover, prepare, review, loadApproved };
 }

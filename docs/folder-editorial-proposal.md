@@ -47,3 +47,27 @@ The fixture entry point performs no READY release or dispatch. A later
 guarded release must carry the full original inventory, including
 instructions, and bind the reviewed SEO alongside the article and CTA.
 Novamira draft, media, ACF and SEO write/readback belong to that next slice.
+
+## Guarded READY handoff
+
+For a routed reviewed release, pin the human proposal binding, original
+article ID and reviewed SEO in `ReadySetup.reviewedEditorial`. Use
+`loadApproved(job, binding, actor)` as the producer's loader. It reads the
+durable decision, rechecks the source and campaign revision and checks
+current reviewer authorization without invoking the model or recording a
+second editorial decision.
+
+The versioned `reviewedEditorial` evidence in the release decision and
+manifest retains the original human decision. The READY binding separately
+hashes the approved article bytes and report bytes and carries the existing
+route pin. The reader reconstructs the reviewed candidate from the exact
+article bytes, SEO and original publication information and checks the
+human's canonical-JSON hash. The checkpoint and manifest continue to bind
+the full original inventory. The optional instructions file is verified as
+an original and is excluded from featured-media selection.
+
+Release evaluates the publication exception at the approved setup time
+without changing the reviewed requested date. The existing guarded draft
+operation writes the reviewed SEO values and checks them in its existing
+readback and recovery path before Teams or archive. Historical packages
+keep their existing SEO defaults and READY contracts.

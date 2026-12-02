@@ -23,6 +23,7 @@ export interface RoutedPreparationOperatorOptions {
   preparationGrant: SignedReceipt;
   requestDecision(candidate: { binding: import('./editorial-transform').Binding; article: string;
     report: string; featured: ReadySetup['featured'] }): Promise<ReviewDecision>;
+  loadReviewedEditorial?: import('./trusted-ready').ProducerDependencies['loadReviewedEditorial'];
   signEditor(subject: unknown): Promise<SignedReceipt>;
   signProducer(subject: unknown): Promise<SignedReceipt>;
   signJournal(record: ProducerRecord): Promise<SignedReceipt>;
@@ -111,6 +112,26 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
       editorIssuedAt = evidence.issuedAt;
     },
   });
+  async function attestDecision(decision: ReviewDecision) {
+    const admitted = await assertCurrent();
+    const currentPass = acceptedPass!;
+    preparationStartedAt ??= authority.now();
+    if (!Number.isSafeInteger(preparationStartedAt) || preparationStartedAt < currentPass.acceptedAt)
+      throw new Error('ROUTED_PREPARATION_CHRONOLOGY_INVALID');
+    if ((decision.action !== 'approve' && decision.action !== 'reject') || decision.actor !== setup.editor || !decision.reason.trim() ||
+        decision.binding.admissionMode !== 'route-aware-v2' || decision.binding.routeDecisionDigest !== admission.route.decisionDigest ||
+        decision.binding.companyId !== setup.company || decision.binding.jobId !== setup.job ||
+        decision.binding.revision !== setup.editorialRevision) throw new Error('ROUTED_EDITOR_BINDING_INVALID');
+    preparedDecision = decision;
+    const subject = { ...admitted.binding, initialPassDigest: currentPass.digest,
+      preparationStartedAt, human: true, decision };
+    editorReceipt = await options.signEditor(subject);
+    const evidence = await authority.authenticate('preparedEditor', editorReceipt, subject);
+    if (evidence.issuedAt < preparationStartedAt) throw new Error('ROUTED_PREPARATION_CHRONOLOGY_INVALID');
+    editorIssuedAt = evidence.issuedAt;
+    await assertCurrent();
+  }
+
   const dependencies: import('./trusted-ready').ProducerDependencies = {
     db, databaseId: authority.databaseId, storage, exclusive, routing,
     async verifySetup(value) {
@@ -118,25 +139,18 @@ export function createRoutedPreparationStage(options: RoutedPreparationOperatorO
       const admitted = await assertCurrent();
       if (!isDeepStrictEqual(admitted.setup, setup)) throw new Error('ROUTED_PREPARATION_BINDING_INVALID');
     },
+    loadReviewedEditorial: options.loadReviewedEditorial,
+    async verifyReviewedRelease(decision) {
+      if (isDeepStrictEqual(decision, preparedDecision) && editorReceipt) return;
+      await attestDecision(decision);
+    },
     async review(candidate) {
-      const admitted = await assertCurrent();
-      const currentPass = acceptedPass!;
+      await assertCurrent();
       preparationStartedAt ??= authority.now();
-      if (!Number.isSafeInteger(preparationStartedAt) || preparationStartedAt < currentPass.acceptedAt)
+      if (preparationStartedAt < acceptedPass!.acceptedAt)
         throw new Error('ROUTED_PREPARATION_CHRONOLOGY_INVALID');
       const decision = structuredClone(await options.requestDecision(structuredClone(candidate)));
-      if ((decision.action !== 'approve' && decision.action !== 'reject') || decision.actor !== setup.editor || !decision.reason.trim() ||
-          decision.binding.admissionMode !== 'route-aware-v2' || decision.binding.routeDecisionDigest !== admission.route.decisionDigest ||
-          decision.binding.companyId !== setup.company || decision.binding.jobId !== setup.job ||
-          decision.binding.revision !== setup.editorialRevision) throw new Error('ROUTED_EDITOR_BINDING_INVALID');
-      preparedDecision = decision;
-      const subject = { ...admitted.binding, initialPassDigest: currentPass.digest,
-        preparationStartedAt, human: true, decision };
-      editorReceipt = await options.signEditor(subject);
-      const evidence = await authority.authenticate('preparedEditor', editorReceipt, subject);
-      if (evidence.issuedAt < preparationStartedAt) throw new Error('ROUTED_PREPARATION_CHRONOLOGY_INVALID');
-      editorIssuedAt = evidence.issuedAt;
-      await assertCurrent();
+      await attestDecision(decision);
       return decision;
     },
   };

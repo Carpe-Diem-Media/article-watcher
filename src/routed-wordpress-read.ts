@@ -19,6 +19,7 @@ export interface RoutedDraftExpectation {
   title: string;
   excerpt: string;
   content: string;
+  seoTitle?: string;
   focusKeyword: string;
   description: string;
   attachmentSourceId?: string;
@@ -57,6 +58,7 @@ export interface RoutedDraftObservation {
     title: string;
     excerpt: string;
     content: string;
+    seoTitle?: string;
     focusKeyword: string;
     description: string;
     attachmentId: number | null;
@@ -201,6 +203,7 @@ export function createRoutedWordPressReader(approvedSite: RoutingSite, transport
           'manifestDigest' => (string) get_post_meta($id, '_article_watcher_source_etag', true), 'status' => $post->post_status,
           'categoryIds' => array_map('intval', wp_get_post_categories($id)), 'title' => $post->post_title,
           'excerpt' => $post->post_excerpt, 'content' => $post->post_content,
+          'seoTitle' => (string) get_post_meta($id, '_yoast_wpseo_title', true),
           'focusKeyword' => (string) get_post_meta($id, '_yoast_wpseo_focuskw', true),
           'description' => (string) get_post_meta($id, '_yoast_wpseo_metadesc', true),
           'promotionVerified' => $promotion_verified, 'attachmentId' => $thumb ?: null, 'attachment' => $attachment ? ['parent' => (int) $attachment->post_parent,
@@ -230,7 +233,8 @@ export function createRoutedWordPressReader(approvedSite: RoutingSite, transport
       const categoryVerified = JSON.stringify([...categories].sort((a: number, b: number) => a - b)) ===
         JSON.stringify([...expected.categoryIds].sort((a, b) => a - b));
       const contentVerified = raw.title === expected.title && raw.excerpt === expected.excerpt && raw.content === expected.content &&
-        raw.focusKeyword === expected.focusKeyword && raw.description === expected.description;
+        raw.focusKeyword === expected.focusKeyword && raw.description === expected.description &&
+        (expected.seoTitle === undefined || raw.seoTitle === expected.seoTitle);
       const attachment = raw.attachment;
       const mediaVerified = raw.attachmentId !== null && expected.attachmentSourceId !== undefined &&
         !!expected.attachmentSourceETag && !!expected.attachmentSha256 && Boolean(
@@ -238,6 +242,7 @@ export function createRoutedWordPressReader(approvedSite: RoutingSite, transport
           attachment.sha256 === expected.attachmentSha256 && attachment.parent === raw.postId);
       return { postId: raw.postId, packageKey: raw.packageKey, manifestDigest: raw.manifestDigest, status: raw.status,
         categoryIds: categories, title: raw.title, excerpt: raw.excerpt, content: raw.content,
+        ...(expected.seoTitle !== undefined && { seoTitle: raw.seoTitle }),
         focusKeyword: raw.focusKeyword, description: raw.description, attachmentId: raw.attachmentId,
         categoryVerified, contentVerified, mediaVerified,
         promotionVerified: !!expected.cta && raw.postId === expected.cta.postId &&

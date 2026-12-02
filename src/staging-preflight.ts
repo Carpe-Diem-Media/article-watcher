@@ -1,3 +1,4 @@
+import { matchesReviewedReadyPin } from './reviewed-ready';
 /** Read-only, injected entry point for the two-company staging pilot. */
 import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
@@ -5,7 +6,7 @@ import { parseAdvertorial } from './article-content';
 import { evaluatePublication } from './editorial-preparation';
 import { sha256, sharePoint, stagingEndpoint, stagingOrigin } from './external-e2e-adapters';
 import { findStagingDraft, preflightWordPress } from './external-e2e-wordpress';
-import { LocalArticleJourney, matchesReleaseActor, type MachineReleaseProvenance } from './local-article-journey';
+import { LocalArticleJourney, manifestApproval, matchesReleaseActor, type MachineReleaseProvenance } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ClientConfig, Env } from './index';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
@@ -529,7 +530,8 @@ async function verifyReady(target: Pick<Target, 'setup' | 'ctaDigest'>, approved
   const { manifest, article, image } = await journey.verifyReleasedPackage('ready', row);
   const decision = journal.decision;
   check(JSON.stringify(manifest) === row.manifest &&
-    isDeepStrictEqual(manifest.approval, { actor: decision.actor, binding: decision.binding }) &&
+    isDeepStrictEqual(manifest.approval, manifestApproval(decision)) &&
+        matchesReviewedReadyPin(setup, decision.reviewedEditorial) &&
     decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
     decision.binding.revision === setup.editorialRevision && decision.binding.reportHash === manifest.report.sha256 &&
     isDeepStrictEqual(manifest.originals, setup.originals.map(({ id, name, etag, sha256 }) => ({ id, name, etag, sha256 }))) &&

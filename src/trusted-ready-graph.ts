@@ -1,3 +1,4 @@
+import { reviewedOriginalRoles } from './reviewed-ready';
 /** Create-only Graph storage for supervised READY preparation. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -103,7 +104,8 @@ export function createRoutedTrustedReadyGraphStorage(
   authorizeRouted: (setup: ReadySetup, phase?: 'mutation') => Promise<void>,
   verifyHierarchy: () => Promise<unknown>,
 ): PreparationStorage {
-  const [article, image] = setup.originals;
+  const roles = setup.reviewedEditorial && reviewedOriginalRoles(setup);
+  const [article, image] = roles ? [roles.article, roles.image] : setup.originals;
   const extension = image?.name.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase();
   requireThat(setup.admissionMode === 'route-aware-v2' && isKey(setup.company) && isKey(setup.job) &&
     typeof authorizeRouted === 'function' && typeof verifyHierarchy === 'function', 'Routed preparation authority is required');
@@ -137,12 +139,12 @@ function bindStorage(setup: ReadySetup, supplied: TrustedReadyGraphTransport, ex
   };
   const ids = [setup.raw.id, setup.raw.parent, setup.ready.id, setup.ready.parent, setup.destination.archiveParent,
     ...setup.originals.map(file => file.id)];
-  requireThat(setup.destination.drive && setup.originals.length === 2 && ids.every(id => id?.trim()) &&
+  requireThat(setup.destination.drive && (setup.originals.length === 2 || authorizeRouted && setup.reviewedEditorial && setup.originals.length === 3) && ids.every(id => id?.trim()) &&
     new Set(ids).size === ids.length &&
     setup.originals.every(file => file.parent === setup.raw.id && file.etag && file.name &&
       !/[\/\\\x00-\x1f]/.test(file.name) && /^[a-f0-9]{64}$/.test(file.sha256) &&
       Number.isSafeInteger(file.size) && file.size > 0 && file.size <= maxBytes) &&
-    new Set(setup.originals.map(file => file.name.toLowerCase())).size === 2 &&
+    new Set(setup.originals.map(file => file.name.toLowerCase())).size === setup.originals.length &&
     transport.transferOrigins.length > 0 && transport.transferOrigins.every(isApprovedGraphTransferOrigin),
     'Invalid Graph preparation binding');
   const readyNames = new Set([`${setup.job}.txt`, `${setup.job}.featured.${extension}`, 'preparation.json', 'manifest.json', 'READY']);

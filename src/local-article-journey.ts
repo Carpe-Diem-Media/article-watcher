@@ -5,6 +5,8 @@ import { EditorialPreparation, evaluatePublication, type Submission } from './ed
 import { copyTransformInputs, type Binding, type TransformInputs, type TransformOptions } from './editorial-transform';
 import { canonicalJson } from './routing/canonical';
 import type { PackageRoute, RoutePreparation } from './routing/route-package';
+import { verifyReviewedReadyBytes, type ReviewedReadyEvidence } from './reviewed-ready';
+import type { SourceFile } from './editorial-source-revision';
 import type { ClientConfig, Env } from './index';
 
 const encode = (value: string) => new TextEncoder().encode(value);
@@ -47,7 +49,7 @@ interface ManifestBase {
   article: Artifact;
   featured: (Artifact & { sourceId: string; sourceETag: string }) | { waiver: string };
   report: Artifact;
-  approval: { actor: string; binding: Binding };
+  approval: { actor: string; binding: Binding; reviewedEditorial?: ReviewedReadyEvidence };
   publication: { requested: string | null; exception: string | null };
 }
 export type Manifest = ManifestBase & ({ version: 1; route?: never } | {
@@ -85,6 +87,7 @@ export interface ReviewDecision {
   actor: string;
   reason: string;
   action: 'approve' | 'reject';
+  reviewedEditorial?: ReviewedReadyEvidence;
   provenance?: {
     kind: 'owner-authorized-machine-release';
     approvalReference: string;
@@ -93,11 +96,16 @@ export interface ReviewDecision {
   };
 }
 
+export function manifestApproval(decision: ReviewDecision): Manifest['approval'] {
+  return { actor: decision.actor, binding: decision.binding,
+    ...(decision.reviewedEditorial && { reviewedEditorial: decision.reviewedEditorial }) };
+}
+
 export type MachineReleaseProvenance = NonNullable<ReviewDecision['provenance']>;
 
 export function matchesReleaseActor(decision: ReviewDecision, editor: string, expected?: MachineReleaseProvenance) {
   return expected
-    ? decision.actor === expected.ownerActor && decision.provenance?.kind === expected.kind &&
+    ? !decision.reviewedEditorial && decision.actor === expected.ownerActor && decision.provenance?.kind === expected.kind &&
       decision.provenance.ownerActor === expected.ownerActor &&
       decision.provenance.approvalDigest === expected.approvalDigest &&
       decision.provenance.approvalReference === expected.approvalReference
@@ -155,6 +163,8 @@ export class LocalArticleJourney {
   async prepare(source: Submission, etags: Readonly<Record<string, string>>, options: TransformOptions,
     review: (binding: Binding, candidate: string, report: string) => Promise<ReviewDecision>, now: number,
     trustedPreparation?: {
+      reviewed?: { evidence: ReviewedReadyEvidence; article: string; report: string; files: SourceFile[];
+        featured: SourceFile; revision: string };
       beforeReady(checkpoint: { intakeDigest: string; manifest: string; decision: ReviewDecision }): Promise<void>;
     }) {
     if (this.routeOptions && !this.routeOptions.prepare)
@@ -163,7 +173,10 @@ export class LocalArticleJourney {
       throw new Error('Submission identity does not match job');
     // Copy caller-owned buffers before the first asynchronous boundary.
     source = structuredClone(source);
-    const files = [source.article, ...source.media];
+    const reviewed = trustedPreparation?.reviewed && structuredClone(trustedPreparation.reviewed);
+    if (reviewed && !this.routeOptions) throw new Error('Reviewed editorial release requires routed preparation');
+    if (source.instructions && !reviewed) throw new Error('Instructions require the reviewed editorial release path');
+    const files = reviewed?.files ?? [source.article, ...source.media];
     if (new Set(files.map(file => file.name)).size !== files.length ||
         new Set(files.map(file => file.id)).size !== files.length)
       throw new Error('Original files require unique names and IDs');
@@ -191,30 +204,58 @@ export class LocalArticleJourney {
     try {
       for (const file of files) await this.store.put(this.raw, file.name, file.bytes);
       const preparation = new EditorialPreparation([source.companyId], options);
-      preparation.receive(source);
-      const proposal = await preparation.transform(source.jobId, now, this.inputs, !!trustedPreparation);
-      // The trusted producer also reviews lossless deterministic candidates.
-      const deterministic = trustedPreparation && proposal.status === 'ready' ? proposal : undefined;
-      const transformed = trustedPreparation ? undefined : proposal.editorial?.review;
-      const candidate = deterministic ?? transformed;
-      if (!candidate && proposal.status === 'needs_attention')
-        throw new PreparationContentError(proposal.reason.code + ': ' + proposal.reason.detail);
-      if (!candidate) throw new Error(
-        'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
-      );
-      // Offline readiness validates the candidate. The journey reaches Ready only after review.
-      const history = deterministic ? proposal.history.filter(event => event.state !== 'ready') : proposal.history;
-      const reportText = JSON.stringify({
-        preparation: candidate.report, transformation: transformed?.transformation, history,
-      });
-      const binding: Binding = transformed?.binding ?? {
-        companyId: source.companyId, jobId: source.jobId, revision: proposal.revision,
-        attempt: 1, candidateHash: hash(candidate.canonical.text), reportHash: hash(reportText),
-        ...(this.routeOptions && { routeDecisionDigest: this.routeOptions.route.decisionDigest, admissionMode: 'route-aware-v2' as const }),
-      };
+      let candidateText: string;
+      let reportText: string;
+      let binding: Binding;
+      let history: unknown[];
+      let publication: ReturnType<typeof evaluatePublication>;
+      let image: { name: string; bytes: Uint8Array } | undefined;
+      let imageReport: { sourceId: string } | { waiver: string };
+      let deterministic = false;
+      if (reviewed) {
+        verifyReviewedReadyBytes(reviewed.evidence, reviewed.article, reviewed.report);
+        candidateText = reviewed.article;
+        reportText = reviewed.report;
+        history = [];
+        publication = evaluatePublication(source.plannedPublishAt, now);
+        image = { name: this.jobId + '.featured.' + reviewed.featured.name.split('.').at(-1)!.toLowerCase(),
+          bytes: reviewed.featured.bytes };
+        imageReport = { sourceId: reviewed.featured.id };
+        deterministic = true;
+        binding = {
+          companyId: source.companyId, jobId: source.jobId, revision: reviewed.revision,
+          attempt: reviewed.evidence.human.binding.attempt, candidateHash: hash(candidateText), reportHash: hash(reportText),
+          routeDecisionDigest: this.routeOptions!.route.decisionDigest, admissionMode: 'route-aware-v2',
+        };
+      } else {
+        preparation.receive(source);
+        const proposal = await preparation.transform(source.jobId, now, this.inputs, !!trustedPreparation);
+        const direct = trustedPreparation && proposal.status === 'ready' ? proposal : undefined;
+        const transformed = trustedPreparation ? undefined : proposal.editorial?.review;
+        const candidate = direct ?? transformed;
+        if (!candidate && proposal.status === 'needs_attention')
+          throw new PreparationContentError(proposal.reason.code + ': ' + proposal.reason.detail);
+        if (!candidate) throw new Error(
+          'reason' in proposal ? proposal.reason.code + ': ' + proposal.reason.detail : 'Exact proposal review is required',
+        );
+        deterministic = !!direct;
+        history = direct ? proposal.history.filter(event => event.state !== 'ready') : proposal.history;
+        candidateText = candidate.canonical.text;
+        image = candidate.canonical.featured;
+        imageReport = candidate.report.featured;
+        publication = candidate.publication;
+        reportText = JSON.stringify({
+          preparation: candidate.report, transformation: transformed?.transformation, history,
+        });
+        binding = transformed?.binding ?? {
+          companyId: source.companyId, jobId: source.jobId, revision: proposal.revision,
+          attempt: 1, candidateHash: hash(candidateText), reportHash: hash(reportText),
+          ...(this.routeOptions && { routeDecisionDigest: this.routeOptions.route.decisionDigest, admissionMode: 'route-aware-v2' as const }),
+        };
+      }
       await this.transition('received', 'awaiting_review', { binding, history });
       await this.routeOptions?.prepare?.verify('approval');
-      const decision = await review(structuredClone(binding), candidate.canonical.text, reportText);
+      const decision = await review(structuredClone(binding), candidateText, reportText);
       if (deterministic && (Object.keys(decision.binding).length !== Object.keys(binding).length ||
           !Object.entries(binding).every(([key, value]) => decision.binding[key as keyof Binding] === value) ||
           !decision.actor.trim() || !decision.reason.trim() ||
@@ -233,9 +274,7 @@ export class LocalArticleJourney {
         await this.store.put(this.ready, name, bytes);
         return { name, sha256: hash(bytes) };
       };
-      const article = await write(candidate.canonical.name, encode(candidate.canonical.text));
-      const image = candidate.canonical.featured;
-      const imageReport = candidate.report.featured;
+      const article = await write(this.jobId + '.txt', encode(candidateText));
       let featured: Manifest['featured'];
       if (image && 'sourceId' in imageReport) {
         const original = originals.find(file => file.id === imageReport.sourceId);
@@ -247,13 +286,16 @@ export class LocalArticleJourney {
         throw new Error('Featured media or explicit waiver required');
       }
       const report = await write('preparation.json', encode(reportText));
-      const result = deterministic ?? preparation.approveTransform(decision.binding, decision.actor, decision.reason);
-      if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
+      if (!deterministic) {
+        const result = preparation.approveTransform(decision.binding, decision.actor, decision.reason);
+        if (result.status !== 'ready') throw new Error('Exact-artifact approval did not produce a Ready candidate');
+        publication = result.publication;
+      }
       const commonManifest = {
         revision: decision.binding.revision, contractDigest: this.contractDigest,
         company: source.companyId, job: source.jobId, originals, article, featured, report,
-        approval: { actor: decision.actor, binding: decision.binding },
-        publication: { requested: result.publication.plannedPublishAt ?? null, exception: result.publication.exception },
+        approval: manifestApproval(decision),
+        publication: { requested: publication.plannedPublishAt ?? null, exception: publication.exception },
       };
       const manifest: Manifest = this.routeOptions
         ? { version: 2, ...commonManifest, route: this.routeOptions.route,
@@ -343,7 +385,9 @@ export class LocalArticleJourney {
         throw new ReadyPackageContentError('Featured media does not match the selected original');
       image = { name: featured.name, bytes: await read(featured) };
     }
-    await read(manifest.report);
+    const report = await read(manifest.report);
+    if (manifest.approval.reviewedEditorial)
+      verifyReviewedReadyBytes(manifest.approval.reviewedEditorial, article.text, decode(report));
     for (const original of manifest.originals) {
       if (hash(await this.store.read(this.raw, original.name)) !== original.sha256)
         throw new ReadyPackageContentError('Original changed: ' + original.name);
