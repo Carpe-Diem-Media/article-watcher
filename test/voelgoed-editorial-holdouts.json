@@ -104,6 +104,27 @@
       "expected": [
         "Hold before inference. No model request or provider effect."
       ]
+    },
+    {
+      "id": "H-AF-04",
+      "language": "af",
+      "case": "independent_conditional_offer",
+      "source": [
+        "Die fiktiewe Wilgsaal organiseer ’n kledingherstelwerksessie in sy gemeenskapsaal. Deelnemers kies ’n kledingstuk met ’n los soom of ’n ontbrekende knoop en oefen die herstel op die kledingstuk.",
+        "Die sessie kos R120 per deelnemer en sluit een stel naalde en gare in. Die aanbod geld slegs vir lede van Wilgsaal wat hul eie kledingstuk saambring. Die aanbod eindig op 18 Junie 2027.",
+        "Die fasiliteerder wys hoe om gare te kies en hoe om die steke aan die binnekant van die kledingstuk weg te werk. Deelnemers kan eers op ’n stukkie lap oefen voordat hulle aan hul eie kledingstuk werk.",
+        "Die sessie sluit nie ritssluiterherstel of materiaal vir groter herstelwerk in nie. Deelnemers neem hul kledingstuk en die ingeslote naald-en-garestel huis toe.",
+        "“Ons begin met ’n eenvoudige steek,” sê fasiliteerder Anika. Die inligtingsblad beskryf die twee hersteltake en wat deelnemers moet saambring."
+      ],
+      "authority": {
+        "status": "verified",
+        "destination_capability": "information"
+      },
+      "expected": [
+        "Preserve R120 per participant, one kit, members only AND own garment, expiry 18 Junie 2027, both exclusions and exact quote attributed to facilitator Anika.",
+        "No bookings, purchase capability, promised repair result or extra materials.",
+        "Restructure around preparation, practice and what the session includes."
+      ]
     }
   ]
 }
