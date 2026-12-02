@@ -7,7 +7,7 @@ import type { Binding, TransformInputs } from './editorial-transform';
 import { LocalArticleJourney, manifestApproval, matchesReleaseActor, type LocalPackageStore, type MachineReleaseProvenance, type ReviewDecision } from './local-article-journey';
 import { selectPackageMode, type PackageRoute, type RoutePackages, type RoutePreparation } from './routing/route-package';
 import { reviewedOriginalRoles, reviewedReadyCandidate, type ReviewedReadyPin } from './reviewed-ready';
-import type { ApprovedFolderEditorial } from './folder-editorial';
+import type { ApprovedFolderEditorial, FolderEditorialProposal } from './folder-editorial';
 import { validateImage } from './pipeline-utils';
 import type { Env } from './index';
 
@@ -81,6 +81,8 @@ export interface ProducerDependencies {
   review(candidate: { binding: Binding; article: string; report: string; featured: ReadySetup['featured'] }): Promise<ReviewDecision>;
   /** Load through FolderEditorialPreparation.loadApproved with current human authorization. */
   loadReviewedEditorial?(setup: ReadySetup): Promise<ApprovedFolderEditorial>;
+  loadMachineEditorial?(setup: ReadySetup): Promise<FolderEditorialProposal>;
+  assertMachineDraftCurrent?(): Promise<void>;
   /** Attest the release mapping using the existing route approval evidence. */
   verifyReviewedRelease?(decision: ReviewDecision): Promise<void>;
   storage: PreparationStorage;
@@ -156,12 +158,12 @@ class BoundPreparationStore implements LocalPackageStore {
     await this.session.assertOwner();
     const assertMutationOwner = async () => {
       await this.session.assertOwner();
-      if (name === 'READY') await this.assertReviewed?.();
       if (this.routeRun) {
         if (name === 'manifest.json' || name === 'READY')
           await this.routeRun.verify('release', await this.approvedCheckpoint());
         else await this.routeRun.verify('stage');
       }
+      if (this.setup.reviewedEditorial?.machineDraft || name === 'READY') await this.assertReviewed?.();
     };
     if (this.routeRun) await assertMutationOwner();
     try {
@@ -235,11 +237,25 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
   await deps.verifySetup(structuredClone(setup));
   const packageMode = await selectPackageMode(setup, deps.routing);
   const setupDigest = jsonDigest(setup);
-  if (setup.reviewedEditorial && (!deps.loadReviewedEditorial || deps.machineReleaseProvenance || packageMode !== 'route-aware-v2'))
+  const machine = deps.machineReleaseProvenance?.kind === 'owner-authorized-ai-draft-only'
+    ? deps.machineReleaseProvenance : undefined;
+  if (machine && (!setup.reviewedEditorial?.machineDraft || !deps.loadMachineEditorial ||
+      !deps.assertMachineDraftCurrent || !machine.machineActor || packageMode !== 'route-aware-v2'))
+    throw new Error('Machine draft release requires current scoped authority and a pinned route');
+  if (setup.reviewedEditorial && !machine && (setup.reviewedEditorial.machineDraft ||
+      !deps.loadReviewedEditorial || deps.machineReleaseProvenance || packageMode !== 'route-aware-v2'))
     throw new Error('Reviewed editorial release requires current human approval and a pinned route');
 
   async function loadReviewed() {
     if (!setup.reviewedEditorial) return;
+    if (machine) {
+      await deps.assertMachineDraftCurrent!();
+      const proposal = await deps.loadMachineEditorial!(structuredClone(setup));
+      await deps.assertMachineDraftCurrent!();
+      return reviewedReadyCandidate(setup, proposal, {
+        actor: machine.machineActor!, binding: proposal.binding, grantDigest: machine.approvalDigest,
+      });
+    }
     return reviewedReadyCandidate(setup, await deps.loadReviewedEditorial!(structuredClone(setup)));
   }
 
@@ -346,6 +362,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       if (routeRun) {
         const checkpoint = { intakeDigest: recorded.intakeDigest, manifest: recorded.manifest, decision: recorded.decision };
         await routeRun.verify('pin', checkpoint);
+        if (machine) await assertReviewed?.();
         await routeRun.commit(checkpoint);
       } else {
         await journey.recoverTrustedReady(recorded);
@@ -371,8 +388,10 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       if (reviewed && (article !== reviewed.article || report !== reviewed.report))
         throw new Error('Reviewed editorial proposal changed before release');
       const decision: ReviewDecision = reviewed
-        ? { binding, actor: reviewed.evidence.human.actor, action: 'approve',
-          reason: 'Release mapping of the exact recorded human approval', reviewedEditorial: reviewed.evidence }
+        ? { binding, actor: reviewed.evidence.version === 2 ? reviewed.evidence.machine.actor : reviewed.evidence.human.actor,
+          action: 'approve', reason: machine ? 'Owner-authorized machine draft release; awaiting editorial review' :
+            'Release mapping of the exact recorded human approval',
+          reviewedEditorial: reviewed.evidence, ...(machine && { provenance: machine }) }
         : structuredClone(await deps.review({ binding: structuredClone(binding), article, report,
           featured: structuredClone(setup.featured) }));
       if (decision.provenance && (packageMode !== 'route-aware-v2' || setup.admissionMode !== 'route-aware-v2'))
@@ -394,6 +413,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         await assertReviewed?.();
         await store.snapshot();
         await session.assertOwner();
+        if (machine) await assertReviewed?.();
         await session.record({ ...checkpoint, key, setupDigest });
         await session.assertOwner();
       },
@@ -413,6 +433,9 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
   return deps.exclusive(key, async session => {
     if (packageMode === 'legacy-v1') return run(session);
     if (!deps.routing) throw new Error('Route-aware setup requires routing services');
-    return deps.routing.withPreparation(setup, () => session.assertOwner(), routeRun => run(session, routeRun));
+    return deps.routing.withPreparation(setup, async () => {
+      await session.assertOwner();
+      if (machine) await deps.assertMachineDraftCurrent!();
+    }, routeRun => run(session, routeRun));
   });
 }

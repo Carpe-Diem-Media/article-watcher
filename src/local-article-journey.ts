@@ -49,7 +49,7 @@ interface ManifestBase {
   article: Artifact;
   featured: (Artifact & { sourceId: string; sourceETag: string }) | { waiver: string };
   report: Artifact;
-  approval: { actor: string; binding: Binding; reviewedEditorial?: ReviewedReadyEvidence };
+  approval: { actor: string; binding: Binding; reviewedEditorial?: ReviewedReadyEvidence; provenance?: MachineReleaseProvenance };
   publication: { requested: string | null; exception: string | null };
 }
 export type Manifest = ManifestBase & ({ version: 1; route?: never } | {
@@ -89,7 +89,8 @@ export interface ReviewDecision {
   action: 'approve' | 'reject';
   reviewedEditorial?: ReviewedReadyEvidence;
   provenance?: {
-    kind: 'owner-authorized-machine-release';
+    kind: 'owner-authorized-machine-release' | 'owner-authorized-ai-draft-only';
+    machineActor?: string;
     approvalReference: string;
     approvalDigest: string;
     ownerActor: string;
@@ -98,18 +99,26 @@ export interface ReviewDecision {
 
 export function manifestApproval(decision: ReviewDecision): Manifest['approval'] {
   return { actor: decision.actor, binding: decision.binding,
-    ...(decision.reviewedEditorial && { reviewedEditorial: decision.reviewedEditorial }) };
+    ...(decision.reviewedEditorial && { reviewedEditorial: decision.reviewedEditorial }),
+    ...(decision.provenance?.kind === 'owner-authorized-ai-draft-only' && { provenance: decision.provenance }) };
 }
 
 export type MachineReleaseProvenance = NonNullable<ReviewDecision['provenance']>;
 
 export function matchesReleaseActor(decision: ReviewDecision, editor: string, expected?: MachineReleaseProvenance) {
   return expected
-    ? !decision.reviewedEditorial && decision.actor === expected.ownerActor && decision.provenance?.kind === expected.kind &&
+    ? (expected.kind === 'owner-authorized-ai-draft-only'
+      ? !!expected.machineActor && expected.machineActor !== expected.ownerActor && expected.machineActor !== editor &&
+        decision.actor === expected.machineActor && decision.reviewedEditorial?.version === 2 &&
+        decision.reviewedEditorial.machine.actor === expected.machineActor &&
+        decision.reviewedEditorial.machine.grantDigest === expected.approvalDigest &&
+        decision.provenance?.machineActor === expected.machineActor
+      : !decision.reviewedEditorial && decision.actor === expected.ownerActor) &&
+      decision.provenance?.kind === expected.kind &&
       decision.provenance.ownerActor === expected.ownerActor &&
       decision.provenance.approvalDigest === expected.approvalDigest &&
       decision.provenance.approvalReference === expected.approvalReference
-    : decision.provenance === undefined && decision.actor === editor;
+    : decision.provenance === undefined && decision.reviewedEditorial?.version !== 2 && decision.actor === editor;
 }
 
 export class LocalArticleJourney {
@@ -224,7 +233,7 @@ export class LocalArticleJourney {
         deterministic = true;
         binding = {
           companyId: source.companyId, jobId: source.jobId, revision: reviewed.revision,
-          attempt: reviewed.evidence.human.binding.attempt, candidateHash: hash(candidateText), reportHash: hash(reportText),
+          attempt: (reviewed.evidence.version === 2 ? reviewed.evidence.machine.binding : reviewed.evidence.human.binding).attempt, candidateHash: hash(candidateText), reportHash: hash(reportText),
           routeDecisionDigest: this.routeOptions!.route.decisionDigest, admissionMode: 'route-aware-v2',
         };
       } else {

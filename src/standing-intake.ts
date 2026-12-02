@@ -1,6 +1,6 @@
 /** Synthetic standing grants for offline intake only. */
 import { preparedArticleKey } from './article-pipeline';
-import { canonicalEditorialRevision } from './editorial-source-revision';
+import { canonicalEditorialRevision, isClientInstructions } from './editorial-source-revision';
 import { verifyIntake, type IntakeBinding, type SourceObservation } from './routing/intake';
 import { ImageValidationError, isSupportedArticleFile, validateImage } from './pipeline-utils';
 import { isDigest } from './routing/policy';
@@ -79,8 +79,10 @@ export async function deriveStandingIntake(
   const { submission, location } = observed;
   if (location.ready.parent !== namespace.readyParentId ||
       location.archive.id !== namespace.archiveParentId || location.archive.parent !== namespace.companyId) return null;
-  const files = new Map([submission.article, ...submission.media].map(file => [file.id, file]));
+  const files = new Map([submission.article, ...submission.media,
+    ...(submission.instructions ? [submission.instructions] : [])].map(file => [file.id, file]));
   if (!isSupportedArticleFile(submission.article.name) ||
+      (submission.instructions && !isClientInstructions(submission.instructions.name)) ||
       observed.campaignId !== campaign?.id || campaign && !grant.payload.campaigns?.some(
         allowed => allowed.id === campaign.id && allowed.reference === campaign.reference)) return null;
 

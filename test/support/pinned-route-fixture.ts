@@ -108,7 +108,7 @@ export async function createPinnedRouteFixture(options?: {
     : ctaLines);
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
-    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...approvedCtaLines,
+    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...(approvedCtaLines.length ? approvedCtaLines : ctaLines),
   ].join('\n'));
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
@@ -480,6 +480,15 @@ export async function createPinnedRouteFixture(options?: {
       producer.loadReviewedEditorial = load;
       producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
       producer.review = async () => { throw new Error('Reviewed proposals must not request a second editorial decision'); };
+    },
+    readObservedSource: intake.readSource,
+    async withDispatchOwner<T>(key: string, work: () => Promise<T>) {
+      if (key !== articleKey || routeBusy) throw new Error('Fixture route owner unavailable');
+      routeBusy = true;
+      try { return await work(); } finally { routeBusy = false; }
+    },
+    assertRouteOwner: async (key: string) => {
+      if (!routeBusy || key !== articleKey) throw new Error('Route owner assertion failed');
     },
     provider,
     readyBytes,
