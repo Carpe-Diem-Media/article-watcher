@@ -1,3 +1,4 @@
+import { assembleEditorialContext, editorialKnowledgeRevision } from './voelgoed-editorial';
 import { TransformIssue } from './editorial-transform';
 import type { FolderEditorialDependencies } from './folder-editorial';
 
@@ -9,22 +10,6 @@ const models = {
 const outputTokens = 4096;
 const maxBytes = 64 * 1024;
 const deadlineMs = 90_000;
-const promptRevision = 'voelgoed-editorial-4';
-const languageProfiles = {
-  af: 'Use natural South African Afrikaans for Voelgoed readers. Avoid Dutch forms and literal English translations.',
-  en: 'Use accessible South African English with natural phrasing and clear editorial structure.',
-};
-const examples = {
-  af: 'Voorbeeld: “Ons maak keramiek,” sê Noor. Die demonstrasie kos R80. ' +
-    'Geskik: Keramiekdemonstrasie. Behou die aanhaling met Noor as spreker en die pryssin onveranderd in die teks. ' +
-    'Gebruik Lees meer en die enkele fokusfrase keramiekdemonstrasie. ' +
-    'Ongeskik: Bespreek nou jou keramiekles vir R80. Die bron bied geen les of bespreking aan nie.',
-  en: 'Example: “I grow herbs,” says Imani. The garden tour costs R70. ' +
-    'Good: A tour of the herb garden. Keep the quotation attributed to Imani and the exact price sentence in the body. ' +
-    'Use Learn more and the single focus phrase herb garden tour. ' +
-    'Bad: Book a gardening lesson for R70. The source offers neither a lesson nor bookings.',
-};
-
 export interface InferenceUsage {
   model: string;
   providerModel?: string;
@@ -93,27 +78,11 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
   const reasoningEffort = model === '@cf/openai/gpt-oss-120b' ? 'medium' : 'low';
   return {
     strictCommercialClaims: true,
-    modelRevision: JSON.stringify({ account, model, adapter: model === '@cf/openai/gpt-oss-20b' ? 2 : 1, promptRevision, languageProfiles, examples, reasoningEffort, outputTokens, deadlineMs }),
+    modelRevision: JSON.stringify({ account, model, adapter: model === '@cf/openai/gpt-oss-20b' ? 2 : 1, editorialKnowledgeRevision, reasoningEffort, outputTokens, deadlineMs }),
     deadlineMs,
     async admit(request) {
-      const messages = [
-        { role: 'system', content: request.prompt + ' ' + languageProfiles[request.profile.language] +
-          ' Write a source-faithful article. Improve style without adding facts. For a short source, use one short ' +
-          'section, a concise headline and summary, a neutral CTA and one SEO focus phrase. Do not pad. ' +
-          'Voelgoed is the publisher. Never use it as the advertiser name or in SEO unless evidence explicitly authorizes it. ' +
-          'Do not invent price scope, service inclusions, qualifications, expertise, guarantees, outcomes, newness, ' +
-          'popularity, staff roles, availability, bookings or urgency. Keep ambiguous commercial wording or flag it. ' +
-          'Put monetary amounts only in complete verbatim evidence sentences. Use a neutral CTA when capabilities are unknown. ' +
-          examples[request.profile.language] + ' ' +
-          'Keep facts, prices, offers, deadlines and quotes unchanged. Flag material uncertainty. ' +
-          'Every refs array must contain unique integer zero-based indexes into sources. The first source is index 0. ' +
-          'Provide at least one reference in the top-level refs and each section refs array. ' +
-          'Each section needs a nonempty heading and at least one nonempty plain-text paragraph. ' +
-          'Cite article or campaign evidence for facts, never instructions alone. Copy protected literals verbatim, ' +
-          'including currency spelling, case, spacing, and the entire quotation with its original quote marks and punctuation. ' +
-          'Keep original prices and quotations in the section paragraphs. Do not add prices, offers, guarantees, or quotations.' },
-        { role: 'user', content: JSON.stringify({ profile: request.profile, sources: request.sources }) },
-      ];
+      const { system, user } = assembleEditorialContext(request);
+      const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
       const response_format = { type: 'json_schema', json_schema: { name: 'editorial_proposal_v2', strict: true, schema: request.schema } };
       const body = JSON.stringify({ messages, response_format, stream: false, ...(rates.gpt
         ? { model, max_completion_tokens: outputTokens, reasoning_effort: reasoningEffort }

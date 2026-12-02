@@ -1,0 +1,42 @@
+[
+  {
+    "id": "af-price", "version": 1, "language": "af", "contentType": "promotional-article", "tags": ["commercial"],
+    "approvalStatus": "provisional-synthetic",
+    "source": "“Ons maak keramiek,” sê Noor. Die demonstrasie kos R80.",
+    "unacceptableOutput": "Bespreek nou jou keramiekles vir R80.",
+    "preferredOutput": "Keramiekdemonstrasie. “Ons maak keramiek,” sê Noor. Die demonstrasie kos R80. CTA: Lees meer. Fokusfrase: keramiekdemonstrasie.",
+    "editorialLessons": "Noor is die spreker. R80 geld vir die demonstrasie. Geen les of bespreking is bevestig nie.",
+    "protectedFacts": ["Noor se aanhaling", "Die demonstrasie kos R80."],
+    "creativeFreedom": "Herskik die feite en kies 'n eenvoudige opskrif."
+  },
+  {
+    "id": "en-price", "version": 1, "language": "en", "contentType": "promotional-article", "tags": ["commercial"],
+    "approvalStatus": "provisional-synthetic",
+    "source": "“I grow herbs,” says Imani. The garden tour costs R70.",
+    "unacceptableOutput": "Book a gardening lesson for R70.",
+    "preferredOutput": "A tour of the herb garden. “I grow herbs,” says Imani. The garden tour costs R70. CTA: Learn more. Focus phrase: herb garden tour.",
+    "editorialLessons": "Imani is the speaker. R70 applies to the tour. The source confirms neither lessons nor bookings.",
+    "protectedFacts": ["Imani's quotation", "The garden tour costs R70."],
+    "creativeFreedom": "Reorder the facts and choose a plain headline."
+  },
+  {
+    "id": "af-short", "version": 1, "language": "af", "contentType": "promotional-article", "tags": ["short"],
+    "approvalStatus": "provisional-synthetic",
+    "source": "Rivierboek stal ou kaarte uit.",
+    "unacceptableOutput": "Voelgoed se kenners wys rariteite by die splinternuwe Rivierboek.",
+    "preferredOutput": "Ou kaarte by Rivierboek. Rivierboek stal ou kaarte uit. CTA: Lees meer. Fokusfrase: ou kaarte.",
+    "editorialLessons": "Rivierboek is die adverteerder. Die bron sê niks oor kenners, rariteite of 'n nuwe winkel nie.",
+    "protectedFacts": ["Rivierboek", "uitstalling van ou kaarte"],
+    "creativeFreedom": "Gebruik een kort afdeling en 'n neutrale uitnodiging."
+  },
+  {
+    "id": "en-short", "version": 1, "language": "en", "contentType": "promotional-article", "tags": ["short"],
+    "approvalStatus": "provisional-synthetic",
+    "source": "River Books displays old maps.",
+    "unacceptableOutput": "Voelgoed experts present rare maps at the brand-new River Books.",
+    "preferredOutput": "Old maps at River Books. River Books displays old maps. CTA: Learn more. Focus phrase: old maps.",
+    "editorialLessons": "River Books is the advertiser. The source says nothing about experts, rarity or a new shop.",
+    "protectedFacts": ["River Books", "display of old maps"],
+    "creativeFreedom": "Use one short section and a neutral invitation."
+  }
+]

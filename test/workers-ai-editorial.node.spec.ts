@@ -28,7 +28,7 @@ it('uses scoped non-streaming chat completions for GPT-OSS', async () => {
   const body = JSON.parse(String(options?.body));
   expect(body).toMatchObject({ stream: false, max_completion_tokens: 4096, reasoning_effort: 'medium' });
   expect(body.messages[0].content).toContain('zero-based indexes into sources');
-  expect(body.messages[0].content).toContain('original quote marks and punctuation');
+  expect(body.messages[0].content).toContain('Preserve exact quotations and their speakers');
 });
 
 it('accepts the Gemma JSON-mode result and rejects truncated GPT-OSS output', async () => {

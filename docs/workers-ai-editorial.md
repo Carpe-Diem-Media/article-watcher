@@ -79,3 +79,23 @@ or production capacity measurements have been collected.
 See the [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/),
 [REST API](https://developers.cloudflare.com/workers-ai/get-started/rest-api/)
 and [OpenAI-compatible endpoints](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/).
+
+## Voelgoed editorial knowledge
+
+The runtime loads the model-independent `guidance.json` and
+`examples.json` files in `src/voelgoed-editorial`. The assembler puts the
+rules and one applicable teaching example in the system message. It sends
+the trusted house style and ordered current sources separately. Source
+references only address the current evidence. The proposal identity pins
+the editorial revisions and a digest of the complete corpus. Changing them
+does not alter stored approval evidence.
+
+The checked-in records are provisional synthetic examples. Use the same
+record format for a future private corpus. Capture the submission,
+unacceptable output, editor-approved article with CTA and SEO, corrections
+and the reason for each correction. Record language, content type, tags,
+protected facts, permitted edits, version and approval status. Keep
+confidential submissions and examples in Voelgoed's private editorial
+storage. An editor must approve changes before any private records enter
+runtime configuration. This implementation loads only the checked-in
+synthetic corpus.
