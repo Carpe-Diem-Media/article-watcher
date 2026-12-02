@@ -108,7 +108,7 @@ export async function createPinnedRouteFixture(options?: {
     : ctaLines);
   const articleBytes = new TextEncoder().encode([
     '1 - Opskrif', 'Fictional sponsor article', '2 - Samevatting van artikel', 'A short fixture summary.',
-    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...approvedCtaLines,
+    '3 - Subopskrif 1', 'A section', 'Fixture article body.', '4 - Oproep tot aksie', ...(approvedCtaLines.length ? approvedCtaLines : ctaLines),
   ].join('\n'));
   const parsedArticle = parseAdvertorial(new TextDecoder().decode(articleBytes));
   const expectedContent = buildArticleHtml(parsedArticle);
@@ -480,6 +480,19 @@ export async function createPinnedRouteFixture(options?: {
       producer.loadReviewedEditorial = load;
       producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
       producer.review = async () => { throw new Error('Reviewed proposals must not request a second editorial decision'); };
+    },
+    pinMachineEditorial(pin: NonNullable<ReadySetup['reviewedEditorial']>, inputs: ReadySetup['inputs'],
+      provenance: NonNullable<ProducerDependencies['machineReleaseProvenance']>,
+      load: NonNullable<ProducerDependencies['loadMachineEditorial']>, assertCurrent: () => Promise<void>) {
+      setup.inputs = structuredClone(inputs);
+      setup.reviewedEditorial = structuredClone(pin);
+      Object.assign(approvedSetup, structuredClone(setup));
+      routeAuthority.machineReleaseProvenance = provenance;
+      producer.machineReleaseProvenance = provenance;
+      producer.loadMachineEditorial = load;
+      producer.assertMachineDraftCurrent = assertCurrent;
+      producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
+      producer.review = async () => { throw new Error('Machine release must not request an editor decision'); };
     },
     provider,
     readyBytes,

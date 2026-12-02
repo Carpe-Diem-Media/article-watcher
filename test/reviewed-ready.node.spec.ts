@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { createFolderEditorialPreparation } from '../src/folder-editorial';
 import { createRoutedTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
+import { parseAdvertorial } from '../src/article-content';
 import { type Manifest } from '../src/local-article-journey';
 import { type Entry } from '../src/ready-dispatch';
 import { createPinnedRouteFixture } from './support/pinned-route-fixture';
@@ -147,3 +148,85 @@ it('holds conflicting SEO readback before media, Teams or archive effects', () =
     expect(provider.writes()).toBe(1);
     expect(propose).toHaveBeenCalledTimes(1);
   }));
+
+it('derives a draft release from standing policy and dispatches without a human decision', async () => {
+  const { bindMachineDraftCopy, createStandingMachineEditorial, deriveMachineDraftRelease } = await import('../src/machine-draft-authority');
+  const { previewRoute } = await import('../src/routing/preview');
+  const staging = createRoutedStagingFixture();
+  await staging.withPassStore(async directory => {
+    const body = 'Bring the items you want to repair.';
+    const fixture = await createPinnedRouteFixture({ slot: 'first',
+      articleInput: { name: 'Article.txt', bytes: encode(body), cta: [] } });
+    try {
+      staging.state.fixtures = [fixture];
+      const { setup } = fixture;
+      const namespace = staging.graphNamespace(setup);
+      const graph = staging.graphTransport(fixture);
+      const propose = vi.fn(async () => JSON.stringify(rewrite));
+      const standing = { reference: 'standing-campaign', ownerActor: 'fixture-owner', machineActor: 'fixture-machine',
+        company: setup.company, rootId: namespace.rootId, companyId: namespace.companyId,
+        rawParentId: setup.raw.parent, destination: setup.destination,
+        promotionDestination: 'https://example.com/range', editorial: { language: 'en' as const, houseStyle: 'Clear English',
+          configurationRevision: 'standing-campaign-v1', campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
+        modelRevision: 'injected-model',
+        validationRevision: 'body-preserved-v1', validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
+        effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
+      let withdrawn = false;
+      const current = async () => withdrawn ? null : standing;
+      const editorial = createStandingMachineEditorial(standing, current, () => setup.evaluatedAt, {
+        directory, discover: { target: setup.destination, rootId: namespace.rootId, graph,
+          companies: [{ company: standing.company, companyId: namespace.companyId, rawParentId: standing.rawParentId }] },
+        downloadOrigins: namespace.downloadOrigins, download: graph.download, propose,
+      });
+      const [job] = (await editorial.discover()).candidates;
+      withdrawn = true;
+      await expect(editorial.prepare(job, { now: setup.evaluatedAt })).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
+      expect(propose).not.toHaveBeenCalled();
+      withdrawn = false;
+      const proposal = await editorial.prepare(job, { now: setup.evaluatedAt });
+      if (proposal.state !== 'review_required') throw Error(proposal.code);
+      const validated = await editorial.loadMachineDraft(job, proposal.binding);
+      const { inputs, seo } = bindMachineDraftCopy(validated, { reference: standing.reference, destination: standing.promotionDestination });
+      const pin = { binding: proposal.binding, seo, articleSourceId: setup.originals[0].id, machineDraft: true as const };
+      const preview = await previewRoute({ company: setup.company, job: setup.job,
+        sourceRevision: setup.editorialRevision }, fixture.policies, fixture.intake);
+      if (preview.kind !== 'resolved') throw Error(preview.code);
+      const { kind: _kind, categoryIds: _categories, ...route } = preview;
+      const releaseSetup = { ...setup, inputs, reviewedEditorial: pin };
+      await expect(deriveMachineDraftRelease(standing, releaseSetup, route, validated, current,
+        () => standing.validUntil)).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
+      await expect(deriveMachineDraftRelease(standing, { ...releaseSetup, reviewedEditorial: { ...pin,
+        seo: { ...seo, title: 'Changed SEO' } } }, route, validated, current,
+        () => setup.evaluatedAt)).rejects.toThrow('AI_DRAFT_COPY_INVALID');
+      const release = await deriveMachineDraftRelease(standing, releaseSetup, route,
+        validated, current, () => setup.evaluatedAt);
+      fixture.pinMachineEditorial(pin, inputs, release.provenance,
+        async () => editorial.loadMachineDraft(job, proposal.binding), release.assertCurrent);
+      const created: string[] = [];
+      fixture.producer.storage = createRoutedTrustedReadyGraphStorage(setup, staging.preparationTransport(fixture, created),
+        fixture.producer.verifySetup, async () => release.assertCurrent());
+      const result = await fixture.prepare();
+      expect(created.at(-1)).toBe('READY');
+      const manifest = JSON.parse(result.manifest) as Manifest;
+      expect(manifest.approval.reviewedEditorial).toMatchObject({ version: 2,
+        machine: { actor: standing.machineActor, grantDigest: release.provenance.approvalDigest } });
+      expect(manifest.approval.reviewedEditorial).not.toHaveProperty('human');
+      expect(manifest.originals.find(original => original.name === 'Article.txt')?.sha256).toBe(hash(body));
+      expect(manifest.featured).toMatchObject({ sourceId: fixture.setup.originals[1].id });
+      expect(parseAdvertorial(proposal.candidate.article).sections[0].paragraphs).toEqual([body]);
+      const { provider, deps } = dispatchReviewed(fixture, result, manifest, proposal.candidate.article, { failEffect: 'draft' });
+      const guarded = { ...deps, supervisedRelease: release.provenance,
+        assertMachineDraftCurrent: release.assertDispatchCurrent };
+      await expect(fixture.dispatch(guarded)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect(provider.submittedSeo()).toEqual({ seoTitle: seo.title, description: seo.description, focusKeyword: seo.focusKeyword });
+      const state = await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state');
+      expect(state).toBe('awaiting_editor');
+      const writes = provider.writes();
+      withdrawn = true;
+      await expect(fixture.dispatch(guarded)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect(provider.writes()).toBe(writes);
+      expect(fixture.effects().archive).toBe(1);
+      expect(propose).toHaveBeenCalledOnce();
+    } finally { await fixture.close(); }
+  });
+}, 30_000);
