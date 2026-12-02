@@ -1,10 +1,12 @@
-import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { createFolderEditorialPreparation, type FolderEditorialDependencies } from '../src/folder-editorial';
 import { parseAdvertorial } from '../src/article-content';
+import { evaluationRequestEvidence, explainSyntheticResponse } from './editorial-evaluation-evidence';
+import type { InferenceUsage } from '../src/workers-ai-editorial';
 import { rawImage } from '../src/synthetic-e2e-fixture';
 
 const now = Date.parse('2026-12-01T10:00:00Z');
@@ -354,6 +356,15 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
   const { evaluationArticles, longerEvaluationArticles } = await import('./workers-ai-evaluation-fixtures');
   const bindingPath = process.env.VAW28_SYNTHETIC_EVALUATION_BINDING;
   const selectedCase = process.env.VAW28_SYNTHETIC_CASE ?? 'en-quote';
+  const holdouts = JSON.parse(await readFile(new URL('./voelgoed-editorial-holdouts.json', import.meta.url), 'utf8')) as
+    typeof import('./voelgoed-editorial-holdouts.json');
+  const extra = holdouts.cases.map(item => ({
+    id: item.id, language: item.language as 'af' | 'en', campaign: item.authority.status,
+    article: item.source.join('\n'), instructions: '',
+  }));
+  let requestEvidence: ReturnType<typeof evaluationRequestEvidence> | undefined;
+  let usage: InferenceUsage | undefined;
+  let raw: string | undefined;
   let runtime: { directory: string; adapter: ReturnType<typeof import('../src/workers-ai-editorial').createWorkersAiEditorial> } | undefined;
   if (bindingPath) {
     if (process.env.CI || !isAbsolute(bindingPath) || await realpath(bindingPath) !== bindingPath)
@@ -367,12 +378,23 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
       };
     const { createWorkersAiBudget } = await import('../src/workers-ai-budget');
     const { createWorkersAiEditorial } = await import('../src/workers-ai-editorial');
+    const reserve = createWorkersAiBudget(budget);
     runtime = { directory: budget.directory, adapter: createWorkersAiEditorial({
       account: inference.account, token: inference.token, model: inference.model, provisionalResearch: true,
-      reserve: createWorkersAiBudget(budget),
+      transport: async (url, init) => {
+        requestEvidence = evaluationRequestEvidence(String(init?.body));
+        return fetch(url, init);
+      },
+      async reserve(account, neurons) {
+        const reservation = await reserve(account, neurons);
+        return { ...reservation, async recordUsage(record) {
+          await reservation.recordUsage(record);
+          usage = record;
+        } };
+      },
     }) };
   }
-  const samples = runtime ? [...evaluationArticles, ...longerEvaluationArticles].filter(sample => sample.id === selectedCase) : evaluationArticles;
+  const samples = runtime ? [...evaluationArticles, ...longerEvaluationArticles, ...extra].filter(sample => sample.id === selectedCase) : evaluationArticles;
   expect(samples.length).toBeGreaterThan(0);
   for (const sample of samples) {
     const evaluate = async ({ deps, files, discover }: ReturnType<typeof setup>) => {
@@ -397,9 +419,35 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
             : { status: 'verified', facts: [], protectedLiterals: sample.id.endsWith('-quote') ? ['R250'] : [] } };
         },
         ...runtime?.adapter,
+        ...(runtime && { async admit(request) {
+          const propose = await runtime.adapter.admit(request);
+          return async (input, signal) => {
+            const response = await propose(input, signal);
+            if (typeof response === 'string') raw = response;
+            return response;
+          };
+        } }),
       });
       const result = await editor.prepare(await discover(), { now: runtime ? Date.now() : now });
       if (runtime) {
+        const stamp = Date.now();
+        const diagnostic = raw && requestEvidence ? explainSyntheticResponse(raw, requestEvidence.sourceCount) : [];
+        const sanitized = raw?.replace(/https?:[^\s"\\]+/gi, '[redacted URL]')
+          .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 64 * 1024);
+        const report = { sample: sample.id, original: sample.article, configuration: runtime.adapter.modelRevision,
+          request: requestEvidence, usage, outcome: result.state,
+          ...('code' in result && { code: result.code }), diagnostic, syntheticResponse: sanitized };
+        const reportName = `evaluation-${sample.id}-${stamp}`;
+        const json = JSON.stringify(report, null, 2);
+        await writeFile(join(runtime.directory, reportName + '.json'), json, { mode: 0o600, flag: 'wx' });
+        const indented = (value: string) => value.split('\n').map(line => '    ' + line).join('\n');
+        await writeFile(join(runtime.directory, reportName + '.md'), [
+          '# Synthetic editorial evaluation ' + sample.id, '', '## Original article', '', indented(sample.article),
+          '', '## Generated response', '', sanitized ? indented(sanitized) : 'No response text was available for this run.',
+          '', '## Validation and inference evidence', '', indented(JSON.stringify({ ...report, original: undefined,
+            syntheticResponse: undefined }, null, 2)), '', '## Editorial review', '',
+          'Factual review, required corrections and weighted editorial score are pending human assessment.', '',
+        ].join('\n'), { mode: 0o600, flag: 'wx' });
         console.log(JSON.stringify({ sample: sample.id, state: result.state,
           ...(result.state === 'review_required' ? { binding: result.binding } : { code: result.code }) }));
       }
@@ -456,3 +504,34 @@ it.each(['headline', 'summary', 'section heading', 'body', 'cta', 'seo'])(
     propose.mockResolvedValue(JSON.stringify(output));
     expect(await open().prepare(await discover(), { now })).toEqual({ state: 'held', code: 'unsupported_price_context' });
   }));
+
+const teachingExamples = JSON.parse(await readFile(
+  new URL('../src/voelgoed-editorial/examples/teaching-examples.json', import.meta.url), 'utf8',
+)) as typeof import('../src/voelgoed-editorial/examples/teaching-examples.json');
+
+it.each(teachingExamples.examples)('validates preferred teaching proposal $id through preparation', example =>
+  fixture(example.language as 'af' | 'en', async ({ deps, files, propose, discover, open }) => {
+    files[0].bytes = encoder.encode(example.source_items.map(item => item.text).join('\n'));
+    const authority = await deps.authority(null!, []);
+    deps.authority = async () => ({ ...authority, campaign: { status: 'verified', facts: [], protectedLiterals: [] } });
+    deps.strictCommercialClaims = true;
+    propose.mockResolvedValue(JSON.stringify(example.preferred_proposal));
+    const outcome = await open().prepare(await discover(), { now });
+    expect(outcome).toMatchObject({ state: 'review_required' });
+    if (outcome.state !== 'review_required') throw Error(example.id + ': ' + outcome.code);
+    expect(outcome.report.response).toEqual(example.preferred_proposal);
+    expect(outcome.report.response.uncertainties).toEqual([]);
+    expect(parseAdvertorial(outcome.candidate.article).promotion).toMatchObject({ kind: 'structured' });
+  }));
+
+it('identifies missing and unexpected fields, invalid types and references in synthetic diagnostics', () => {
+  const raw = JSON.stringify({ ...model('en'), version: '2', refs: [4], summary: 1,
+    cta: { heading: 'Headline', body: 'Read more.', buttonLabel: 'Read', extra: 'Wrong' } });
+  expect(explainSyntheticResponse(raw, 1)).toEqual(expect.arrayContaining([
+    { field: '$.version', expected: '2', returned: 'string' },
+    { field: '$.refs', expected: 'unique zero-based current-source indexes', returned: '[4]' },
+    { field: '$.summary', expected: 'valid nonempty text line', returned: 'number' },
+    { field: '$.cta.closingText', expected: 'required property', returned: 'missing' },
+    { field: '$.cta.extra', expected: 'no extra property', returned: 'unexpected' },
+  ]));
+});

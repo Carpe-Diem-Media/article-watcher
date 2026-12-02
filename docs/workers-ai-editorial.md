@@ -116,3 +116,14 @@ the evaluation rubric and independent holdouts. Those files are reference
 material outside the runtime prompt. English is a provisional adaptation
 of the observed Afrikaans voice. The package needs editorial sign-off
 before production use.
+
+The local synthetic evaluator accepts the package holdout IDs `H-AF-01`
+through `H-AF-03` and `H-EN-01` through `H-EN-03`. These fixtures live
+under `test/` and are never loaded into teaching context. After admission
+and execution, look for `evaluation-<case>-<timestamp>.md` and the matching
+JSON in the private evidence directory. They record the request hash,
+selected teaching example, inference usage when reported, validation
+outcome and bounded sanitized model content. Field diagnostics are advisory.
+The preparation validator makes the acceptance decision. An editor records
+required corrections and quality scores separately. Ordinary article
+processing does not use this capture path.
