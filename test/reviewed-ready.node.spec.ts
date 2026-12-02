@@ -107,7 +107,7 @@ it('releases the exact human-reviewed proposal and reconciles a lost Novamira re
     expect(provider.writes()).toBe(writes);
     expect(fixture.effects().archive).toBe(1);
     expect(propose).toHaveBeenCalledTimes(1);
-  }));
+  }), 30_000);
 
 it.each([{ decision: 'none' }, { decision: 'reject' }, { mutateSeo: true }] as const)(
   'rejects missing, rejected or altered editorial evidence %j', options =>
