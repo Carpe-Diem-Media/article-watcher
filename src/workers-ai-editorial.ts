@@ -1,4 +1,4 @@
-import { assembleEditorialContext, editorialKnowledgeRevision } from './voelgoed-editorial';
+import { assembleEditorialContext, assembleResearchEditorialContext, editorialKnowledgeRevision, researchEditorialRevision } from './voelgoed-editorial';
 import { TransformIssue } from './editorial-transform';
 import type { FolderEditorialDependencies } from './folder-editorial';
 
@@ -30,6 +30,8 @@ export interface WorkersAiOptions {
   token: string;
   model: keyof typeof models;
   transport?: typeof fetch;
+  /** Enable only for the isolated synthetic evaluation. */
+  provisionalResearch?: boolean;
   reserve(account: string, neurons: number): Promise<void | InferenceReservation>;
 }
 
@@ -69,7 +71,7 @@ function parse(value: string): unknown {
 
 export function createWorkersAiEditorial(options: WorkersAiOptions):
   Required<Pick<FolderEditorialDependencies, 'modelRevision' | 'deadlineMs' | 'admit' | 'strictCommercialClaims'>> {
-  const { account, token, model, transport = fetch, reserve } = options;
+  const { account, token, model, transport = fetch, reserve, provisionalResearch = false } = options;
   if (!/^[a-f0-9]{32}$/.test(account) || !token.trim()) fail('model_configuration');
   if (!Object.hasOwn(models, model)) fail('model_unsupported');
   const rates = models[model];
@@ -78,15 +80,20 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
   const reasoningEffort = model === '@cf/openai/gpt-oss-120b' ? 'medium' : 'low';
   return {
     strictCommercialClaims: true,
-    modelRevision: JSON.stringify({ account, model, adapter: model === '@cf/openai/gpt-oss-20b' ? 2 : 1, editorialKnowledgeRevision, reasoningEffort, outputTokens, deadlineMs }),
+    modelRevision: JSON.stringify({ account, model, adapter: model === '@cf/openai/gpt-oss-20b' ? 2 : 1, editorialKnowledgeRevision: provisionalResearch ? researchEditorialRevision : editorialKnowledgeRevision, reasoningEffort, outputTokens, deadlineMs }),
     deadlineMs,
     async admit(request) {
-      const { system, user } = assembleEditorialContext(request);
-      const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+      const research = provisionalResearch ? assembleResearchEditorialContext(request) : undefined;
+      const { system, user } = research ?? assembleEditorialContext(request);
       const response_format = { type: 'json_schema', json_schema: { name: 'editorial_proposal_v2', strict: true, schema: request.schema } };
-      const body = JSON.stringify({ messages, response_format, stream: false, ...(rates.gpt
-        ? { model, max_completion_tokens: outputTokens, reasoning_effort: reasoningEffort }
-        : { max_completion_tokens: outputTokens, chat_template_kwargs: { enable_thinking: false } }) });
+      const serialize = (instructions: string) => JSON.stringify({
+        messages: [{ role: 'system', content: instructions }, { role: 'user', content: user }],
+        response_format, stream: false, ...(rates.gpt
+          ? { model, max_completion_tokens: outputTokens, reasoning_effort: reasoningEffort }
+          : { max_completion_tokens: outputTokens, chat_template_kwargs: { enable_thinking: false } }),
+      });
+      let body = serialize(system);
+      if (research && Buffer.byteLength(body) > maxBytes) body = serialize(research.systemWithoutExample);
       const bytes = Buffer.byteLength(body);
       if (bytes > maxBytes) fail('model_oversized_request');
       // UTF-8 bytes plus framing provide a conservative input estimate. The completion

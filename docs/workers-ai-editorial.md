@@ -99,3 +99,20 @@ confidential submissions and examples in Voelgoed's private editorial
 storage. An editor must approve changes before any private records enter
 runtime configuration. This implementation loads only the checked-in
 synthetic corpus.
+
+### Research package v0.1.0
+
+The local synthetic evaluator opts into the supplied provisional package.
+The normal adapter retains its existing corpus. The research loader verifies
+the manifest hashes of the factual rules, voice guide, language profiles,
+promotional template and teaching records before use. It adds at most one
+relevant fictional teaching example. The request can omit that example if
+the full request would otherwise exceed its byte limit. The source and
+required instructions remain intact.
+
+The proposal identity records the research version, provisional status and
+component digests. The ZIP also contains research notes, the agent workflow,
+the evaluation rubric and independent holdouts. Those files are reference
+material outside the runtime prompt. English is a provisional adaptation
+of the observed Afrikaans voice. The package needs editorial sign-off
+before production use.

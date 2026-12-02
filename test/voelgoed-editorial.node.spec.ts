@@ -27,3 +27,16 @@ it('selects a short-source example and ignores commercial terms in client instru
   expect(context.system).not.toContain('en-price');
   expect(context.user).not.toContain('en-short');
 });
+
+it('loads the provisional research package without injecting holdouts or rejected output', async () => {
+  const { assembleResearchEditorialContext, researchEditorialRevision } = await import('../src/voelgoed-editorial');
+  const context = assembleResearchEditorialContext({ prompt: 'Protocol', profile: { language: 'af', houseStyle: 'Plain' },
+    sources: [{ kind: 'article', text: 'Die kaartjie kos R250.' }] });
+  expect(researchEditorialRevision).toMatch(/0\.1\.0.*[a-f0-9]{64}/);
+  expect(context.system).toContain('VEI-AF-001');
+  expect(context.system).not.toContain('VEI-EN-');
+  expect(context.system).not.toContain('H-AF-');
+  expect(context.system).not.toContain('rejected_excerpt');
+  expect(context.user).not.toContain('Sederateljee');
+  expect(context.systemWithoutExample).not.toContain('VEI-AF-001');
+});

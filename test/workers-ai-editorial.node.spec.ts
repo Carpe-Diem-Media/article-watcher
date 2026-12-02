@@ -109,3 +109,21 @@ it('accepts empty tool metadata from GPT-OSS 20B and rejects actual calls', asyn
   transport.mockResolvedValueOnce(Response.json(response([{ type: 'function' }])));
   await expect((await adapter.admit(request))(request, signal)).rejects.toMatchObject({ code: 'model_invalid_envelope' });
 });
+
+it('opts into the provisional corpus and leaves the ordinary prompt unchanged', async () => {
+  const requestWithPrice = { ...request, sources: [{ kind: 'article' as const, text: 'Die kaartjie kos R250.' }] };
+  const { adapter: ordinary } = fixture('@cf/openai/gpt-oss-120b', {});
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+    choices: [{ message: { content: '{"version":2}' }, finish_reason: 'stop' }],
+  }));
+  const research = createWorkersAiEditorial({ account: 'a'.repeat(32), token: 'fixture',
+    model: '@cf/openai/gpt-oss-120b', provisionalResearch: true, transport, async reserve() {} });
+  expect(ordinary.modelRevision).not.toContain('provisional_not_approved');
+  expect(research.modelRevision).toContain('provisional_not_approved');
+  const run = await research.admit(requestWithPrice);
+  await run(requestWithPrice, new AbortController().signal);
+  const { messages, response_format } = JSON.parse(String(transport.mock.calls[0][1]?.body));
+  expect(messages[0].content).toContain('VEI-AF-001');
+  expect(messages[1].content).not.toContain('Sederateljee');
+  expect(response_format.json_schema.schema).toEqual(folderEditorialSchema);
+});

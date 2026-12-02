@@ -368,7 +368,7 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
     const { createWorkersAiBudget } = await import('../src/workers-ai-budget');
     const { createWorkersAiEditorial } = await import('../src/workers-ai-editorial');
     runtime = { directory: budget.directory, adapter: createWorkersAiEditorial({
-      account: inference.account, token: inference.token, model: inference.model,
+      account: inference.account, token: inference.token, model: inference.model, provisionalResearch: true,
       reserve: createWorkersAiBudget(budget),
     }) };
   }
