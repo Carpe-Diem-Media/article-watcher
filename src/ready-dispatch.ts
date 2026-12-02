@@ -1,3 +1,4 @@
+import { matchesReviewedReadyPin } from './reviewed-ready';
 /** Supervised, injected-provider entry point. No scanner or Worker route calls it. */
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -5,7 +6,7 @@ import { parseAdvertorial } from './article-content';
 import { preparedArticleKey, type ArticleJob, type PipelineDependencies } from './article-pipeline';
 import { evaluatePublication } from './editorial-preparation';
 import type { ClientConfig, Env } from './index';
-import { LocalArticleJourney, matchesReleaseActor, type MachineReleaseProvenance, type LocalWordPress, type Manifest } from './local-article-journey';
+import { LocalArticleJourney, manifestApproval, matchesReleaseActor, type MachineReleaseProvenance, type LocalWordPress, type Manifest } from './local-article-journey';
 import { validateImage } from './pipeline-utils';
 import type { ProducerCheckpoint, ReadySetup } from './trusted-ready';
 import { selectPackageMode, type PinnedPhase, type RoutePackages } from './routing/route-package';
@@ -548,7 +549,8 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
       const { manifest, article, image } = await journey.verifyReleasedPackage(archived ? 'archived' : 'ready', row);
       requireMatch(JSON.stringify(manifest) === row.manifest && decision.action === 'approve' &&
         matchesReleaseActor(decision, setup.editor, deps.supervisedRelease) && decision.reason.trim() &&
-        isDeepStrictEqual(manifest.approval, { actor: decision.actor, binding: decision.binding }) &&
+        isDeepStrictEqual(manifest.approval, manifestApproval(decision)) &&
+        matchesReviewedReadyPin(setup, decision.reviewedEditorial) &&
         decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
         decision.binding.revision === setup.editorialRevision &&
         decision.binding.reportHash === manifest.report.sha256 &&

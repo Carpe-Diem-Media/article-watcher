@@ -11,6 +11,7 @@ export interface Submission {
   companyId: string;
   article: SourceFile;
   media: SourceFile[];
+  instructions?: SourceFile;
   featured?: { sourceId: string } | { waiver: string };
   plannedPublishAt?: string;
 }
@@ -26,5 +27,8 @@ export function canonicalEditorialRevision(source: Submission): string {
     source.jobId, source.companyId, fileIdentity(source.article), media,
     choice && ('sourceId' in choice ? ['source', choice.sourceId] : ['waiver', choice.waiver]),
     source.plannedPublishAt,
+    ...(source.instructions ? [fileIdentity(source.instructions)] : []),
   ]));
 }
+
+export const isClientInstructions = (name: string) => name.toLowerCase() === 'client instructions.txt';

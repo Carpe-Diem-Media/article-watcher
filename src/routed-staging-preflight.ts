@@ -1,3 +1,4 @@
+import { matchesReviewedReadyPin } from './reviewed-ready';
 /** Node-only routed staging verification and supervised editorial handoff. */
 import { HeldDispatchResults } from './dispatch-provider';
 import { createDispatchGraph, type DispatchGraphTransport } from './dispatch-graph';
@@ -5,7 +6,7 @@ import { createDispatchWordPressTeams, type DispatchTransport } from './dispatch
 import { dispatchReadyPair, readDispatchRecoverySnapshot, dispatchRecoverySnapshotDigest,
   type Attempt, type Effect, type Entry } from './ready-dispatch';
 import { withDispatchOwnership } from './dispatch-session';
-import type { Manifest } from './local-article-journey';
+import { manifestApproval, type Manifest } from './local-article-journey';
 import { createHash, type KeyObject } from 'node:crypto';
 import { createRoutedPassStore } from './routed-pass-store';
 import { isDeepStrictEqual } from 'node:util';
@@ -275,7 +276,8 @@ function createRoutedVerification(host: RoutedPreflightHost) {
       decision.binding.revision === setup.editorialRevision && decision.binding.routeDecisionDigest === route.decisionDigest &&
       decision.binding.admissionMode === 'route-aware-v2' &&
       decision.binding.candidateHash === manifest.article.sha256 && decision.binding.reportHash === manifest.report.sha256 &&
-      isDeepStrictEqual(manifest.approval, { actor: decision.actor, binding: decision.binding }),
+      isDeepStrictEqual(manifest.approval, manifestApproval(decision)) &&
+        matchesReviewedReadyPin(setup, decision.reviewedEditorial),
     'ROUTED_EDITOR_BINDING_INVALID');
     const subject = { ...binding, manifestDigest, contractDigest, rowDigest, ctaDigest };
     const preparationStartedAt = evidence.preparationStartedAt;
@@ -351,7 +353,8 @@ function createRoutedVerification(host: RoutedPreflightHost) {
     const observed = await wordpress(structuredClone(job)).inspectDraft({
       site: route.decision.site, packageKey: key, manifestDigest: evidence.manifestDigest,
       categoryIds: [route.decision.child.termId], title: parsed.headline, excerpt: parsed.summary,
-      content: buildArticleHtml(parsed), focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
+      content: buildArticleHtml(parsed), focusKeyword: setup.reviewedEditorial?.seo.focusKeyword ?? parsed.seoKeywords[0] ?? parsed.headline,
+      ...(setup.reviewedEditorial && { seoTitle: setup.reviewedEditorial.seo.title }), description: setup.reviewedEditorial?.seo.description ?? parsed.summary,
     });
     requireRouted(sameSite(observed.site, route.decision.site) && observed.complete &&
       (existingPostId === undefined ? observed.matches.length === 0 :

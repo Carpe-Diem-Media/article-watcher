@@ -63,7 +63,7 @@ function sameLocation(actual: SourceLocation, expected: SourceLocation): boolean
 async function sameOriginals(observed: SourceObservation, binding: IntakeBinding): Promise<boolean> {
   const metadataById = new Map(observed.originals.map(item => [item.id, item]));
   const { article, media } = observed.submission;
-  const files = [article, ...media];
+  const files = [article, ...media, ...(observed.submission.instructions ? [observed.submission.instructions] : [])];
   const byId = new Map(files.map(file => [file.id, file]));
   const approved = binding.originals;
   if (files.length !== approved.length || byId.size !== approved.length ||

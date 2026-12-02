@@ -1,6 +1,7 @@
+import { matchesReviewedReadyPin } from '../reviewed-ready';
 import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from '../article-pipeline';
-import { matchesReleaseActor, type MachineReleaseProvenance, type ReviewDecision } from '../local-article-journey';
+import { manifestApproval, matchesReleaseActor, type MachineReleaseProvenance, type ReviewDecision } from '../local-article-journey';
 import type { ReadySetup } from '../trusted-ready';
 import { canonicalJson, sha256 } from './canonical';
 import { categoryRegistry } from './category-registry';
@@ -358,8 +359,8 @@ export class RoutePackages {
       JSON.stringify(approved) === checkpoint.manifest && approved.version === 2 && isDeepStrictEqual(approved.route, route) &&
       approved.company === setup.company && approved.job === setup.job && approved.revision === setup.editorialRevision &&
       approved.contractDigest === intake?.contractDigest && approved.routeDecisionDigest === route.decisionDigest &&
-      approved.approval?.actor === checkpoint.decision.actor &&
-      isDeepStrictEqual(approved.approval?.binding, checkpoint.decision.binding) &&
+      isDeepStrictEqual(approved.approval, manifestApproval(checkpoint.decision)) &&
+      matchesReviewedReadyPin(setup, checkpoint.decision.reviewedEditorial) &&
       approved.article?.sha256 === checkpoint.decision.binding.candidateHash &&
       approved.report?.sha256 === checkpoint.decision.binding.reportHash &&
       checkpoint.decision.binding.admissionMode === 'route-aware-v2' &&

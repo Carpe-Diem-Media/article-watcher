@@ -753,8 +753,9 @@ async function composeOperator(binding: SupervisedOperatorBinding, record: Super
     const parsed = parseAdvertorial(article.text);
     const observed = await binding.wordpress(job).inspectDraft({
       site, packageKey: key, manifestDigest, categoryIds: [route.decision.child.termId], title: parsed.headline,
-      excerpt: parsed.summary, content: buildArticleHtml(parsed), focusKeyword: parsed.seoKeywords[0] ?? parsed.headline,
-      description: parsed.summary,
+      excerpt: parsed.summary, content: buildArticleHtml(parsed), focusKeyword: setup.reviewedEditorial?.seo.focusKeyword ?? parsed.seoKeywords[0] ?? parsed.headline,
+      ...(setup.reviewedEditorial && { seoTitle: setup.reviewedEditorial.seo.title }),
+      description: setup.reviewedEditorial?.seo.description ?? parsed.summary,
     });
     requireScope(sameSite(observed.site, site) && observed.complete);
     if (recoveryPostId !== undefined) {

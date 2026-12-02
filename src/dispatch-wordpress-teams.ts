@@ -292,6 +292,12 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
     focus_keyword: parsed.seoKeywords[0] ?? parsed.headline,
     editorial_status: 'approved_canonical',
   };
+  const seo = setup.reviewedEditorial?.seo;
+  assert(!seo || supervised, 'Reviewed SEO requires routed dispatch');
+  const expectedSeo = { title: seo?.title, focusKeyword: seo?.focusKeyword ?? article.focus_keyword,
+    description: seo?.description ?? article.excerpt };
+  const matchesSeo = (value: JsonRecord) => value.focusKeyword === expectedSeo.focusKeyword &&
+    value.description === expectedSeo.description && (!seo || value.seoTitle === expectedSeo.title);
   const imageMime = inputs.image && validateImage(inputs.image.bytes, inputs.image.name);
   const expectedOriginal = inputs.image && setup.originals.find(original => original.id === inputs.image!.sourceId);
   if (inputs.image) {
@@ -408,6 +414,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         return ['id' => (int) $post->ID, 'status' => $post->post_status,
           'sourceETag' => (string) get_post_meta($post->ID, '_article_watcher_source_etag', true),
           'title' => $post->post_title, 'excerpt' => $post->post_excerpt, 'content' => $post->post_content,
+          'seoTitle' => (string) get_post_meta($post->ID, '_yoast_wpseo_title', true),
           'focusKeyword' => (string) get_post_meta($post->ID, '_yoast_wpseo_focuskw', true),
           'description' => (string) get_post_meta($post->ID, '_yoast_wpseo_metadesc', true),
           'editorial' => get_post_meta($post->ID, '_article_watcher_editorial_status', true),
@@ -596,7 +603,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       assert(Number.isSafeInteger(postId) && postId > 0 && draftRecord.status === 'draft' &&
         draftRecord.sourceETag === entry.manifestDigest && draftRecord.title === article.title &&
         draftRecord.excerpt === article.excerpt && draftRecord.content === article.content_html &&
-        draftRecord.focusKeyword === article.focus_keyword && draftRecord.description === article.excerpt &&
+        matchesSeo(draftRecord) &&
         Array.isArray(draftRecord.category) && draftRecord.category.length === 1 &&
         Number(draftRecord.category[0]) === destination.category,
       'Existing WordPress draft content or provenance conflicts');
@@ -644,8 +651,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
 
   const exactDraft = (saved: JsonRecord) => saved.status === 'draft' &&
     saved.sourceETag === entry.manifestDigest && saved.title === article.title && saved.excerpt === article.excerpt &&
-    saved.content === article.content_html && saved.focusKeyword === article.focus_keyword &&
-    saved.description === article.excerpt && Array.isArray(saved.category) && saved.category.length === 1 &&
+    saved.content === article.content_html && matchesSeo(saved) && Array.isArray(saved.category) && saved.category.length === 1 &&
     saved.category[0] === destination.category && (!supervised || saved.editorial === 'approved_canonical');
 
   const exactMedia = (saved: JsonRecord, postId: number) => Boolean(inputs.image &&
@@ -750,7 +756,8 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       await stagingCheck();
       if (await findDraftDetails(sourceId, sourceETag)) throw new Error('Existing draft requires explicit recovery');
       const payload = { title: formatted.title, content: formatted.content_html, excerpt: formatted.excerpt,
-        focusKeyword: formatted.focus_keyword, sourceId, sourceETag, category: destination.category };
+        focusKeyword: seo?.focusKeyword ?? formatted.focus_keyword, seoDescription: expectedSeo.description,
+        ...(seo && { seoTitle: seo.title }), sourceId, sourceETag, category: destination.category };
       const create = () => ability(`
         $p = ${phpValue(payload)};
         $existing = get_posts(['post_type' => 'post', 'post_status' => array_values(get_post_stati()),
@@ -766,7 +773,8 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
         $post = wp_insert_post(${supervised ? 'wp_slash($data)' : '$data'}, true);
         if (is_wp_error($post)) return ['error' => 'WordPress draft insert failed'];
         update_post_meta($post, '_yoast_wpseo_focuskw', ${supervised ? "wp_slash($p['focusKeyword'])" : "$p['focusKeyword']"});
-        update_post_meta($post, '_yoast_wpseo_metadesc', ${supervised ? "wp_slash($p['excerpt'])" : "$p['excerpt']"});
+        update_post_meta($post, '_yoast_wpseo_metadesc', ${supervised ? "wp_slash($p['seoDescription'])" : "$p['seoDescription']"});
+        if (array_key_exists('seoTitle', $p)) update_post_meta($post, '_yoast_wpseo_title', wp_slash($p['seoTitle']));
         return ['post_id' => (int) $post];
       `, 'draft');
       if (supervised) return verifySaved('draft', create, 'post_id', async () => {
@@ -782,8 +790,7 @@ export function createDispatchWordPressTeams(entry: Entry, inputs: DispatchInput
       const saved = await findDraftDetails(key, entry.manifestDigest);
       assert(saved && Number(saved.id) === postId && saved.status === 'draft' &&
         saved.sourceETag === entry.manifestDigest && saved.title === article.title && saved.excerpt === article.excerpt &&
-        saved.content === article.content_html && saved.focusKeyword === article.focus_keyword &&
-        saved.description === article.excerpt && Array.isArray(saved.category) && saved.category.length === 1 &&
+        saved.content === article.content_html && matchesSeo(saved) && Array.isArray(saved.category) && saved.category.length === 1 &&
         Number(saved.category[0]) === destination.category && Number(saved.thumbnail) === 0,
       'New WordPress draft failed immediate read-back');
       return postId;

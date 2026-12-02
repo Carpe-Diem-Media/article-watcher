@@ -16,6 +16,7 @@ function response(data: unknown, headers?: Record<string, string>) {
 export function harness(entry: Entry, inputs: DispatchInputs, options: {
   existingDraft?: boolean; existingMedia?: boolean; existingPromo?: boolean; cards?: unknown[][]; failEffect?: string;
   wrongDraftCategory?: boolean;
+  wrongReviewedSeo?: boolean;
   identities?: { postId: number; attachmentId: number; messageId: string };
   channel?: Array<{ id: string; attachments: unknown[] }>;
   drafts?: Map<string, { postId: number; category: number; attachmentId: number | null }>;
@@ -30,6 +31,7 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
   const { postId, attachmentId, messageId } = options.identities ?? {
     postId: 101, attachmentId: 201, messageId: 'sent-message-id',
   };
+  let submittedSeo: { seoTitle?: string; focusKeyword: string; description: string } | undefined;
   let submittedCategory = entry.setup.destination.category;
   let writes = 0;
   let guards = 0;
@@ -65,7 +67,8 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
           const exists = options.drafts ? Boolean(storedDraft) : draftPresent;
           data = { matches: exists && ++draftReads > (options.delayedDraftReads ?? 0) ? [{ id: postId, status: 'draft', sourceETag: entry.manifestDigest,
             title: parsed.headline, excerpt: parsed.summary, content: buildArticleHtml(parsed),
-            focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary,
+            ...(submittedSeo ?? { focusKeyword: parsed.seoKeywords[0] ?? parsed.headline, description: parsed.summary }),
+            ...(options.wrongReviewedSeo && { seoTitle: 'Changed SEO title' }),
             editorial: 'approved_canonical', rawThumbnail: thumbnail ? [String(thumbnail)] : [],
             category: [(storedDraft?.category ?? submittedCategory) + (options.wrongDraftCategory ? 1 : 0)], thumbnail }] : [] };
         } else if (code.includes("'matches' => $ids") && code.includes('_article_watcher_media_package')) {
@@ -85,6 +88,15 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
           expect(draft.sourceETag).toBe(entry.manifestDigest);
           expect(draft.category).toBe(entry.setup.destination.category);
           submittedCategory = draft.category;
+          if (entry.setup.reviewedEditorial) {
+            const parsed = parseAdvertorial(inputs.canonical);
+            expect(draft).toMatchObject({ title: parsed.headline, excerpt: parsed.summary, content: buildArticleHtml(parsed) });
+            expect(code).toContain('_yoast_wpseo_title');
+            submittedSeo = { seoTitle: draft.seoTitle, focusKeyword: draft.focusKeyword, description: draft.seoDescription };
+            expect(submittedSeo).toEqual({ seoTitle: entry.setup.reviewedEditorial.seo.title,
+              focusKeyword: entry.setup.reviewedEditorial.seo.focusKeyword,
+              description: entry.setup.reviewedEditorial.seo.description });
+          }
           options.drafts?.set(draft.sourceId, { postId, category: submittedCategory, attachmentId: null });
           writes++; draftPresent = true; data = { post_id: postId };
           if (options.failEffect === 'draft') throw new Error('lost provider response');
@@ -137,21 +149,22 @@ export function harness(entry: Entry, inputs: DispatchInputs, options: {
       throw new Error('Unexpected transport URL');
     },
   };
-  const factory = (guard?: Parameters<typeof createDispatchWordPressTeams>[3]) =>
+  const factory = (guard?: Parameters<typeof createDispatchWordPressTeams>[3],
+    authorizeHandoff?: Parameters<typeof createDispatchWordPressTeams>[5]) =>
     createDispatchWordPressTeams(entry, inputs, transport, guard ?? (async () => {
     guards++;
     if (options.guardFailsAt === guards) throw new Error('expired authorization');
   }), options.routeSite ?? (entry.setup.admissionMode === 'route-aware-v2' ? {
     siteKey: 'fixture', environment: 'staging', origin, endpoint: entry.setup.destination.wpEndpoint,
     databaseFingerprint: entry.setup.destination.databaseFingerprint, uploadsFingerprint: entry.setup.destination.uploadsFingerprint,
-  } : undefined));
+  } : undefined), authorizeHandoff);
   const client = {} as ClientConfig;
   const env = {} as Env;
   const formatted: FormattedArticle = { title: 'Company title', excerpt: 'Approved summary', content_html: 'Approved body',
     focus_keyword: 'company', suggested_publish_iso: 'No approved publication date', editorial_status: 'approved_canonical' };
   const job = { file_id: `package:${entry.setup.company}:${entry.setup.job}`, source_etag: entry.manifestDigest,
     wp_post_id: postId, wp_attachment_id: attachmentId } as ArticleJob;
-  return { factory, transport, calls, guards: () => guards, writes: () => writes, client, env, formatted, job };
+  return { submittedSeo: () => submittedSeo, factory, transport, calls, guards: () => guards, writes: () => writes, client, env, formatted, job };
 }
 
 export function providerKey(entry: Entry) { return `package:${entry.setup.company}:${entry.setup.job}`; }

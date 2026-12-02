@@ -4,8 +4,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { preparedArticleKey } from './article-pipeline';
 import { canonicalEditorialRevision, type Submission } from './editorial-preparation';
 import type { Binding, TransformInputs } from './editorial-transform';
-import { LocalArticleJourney, matchesReleaseActor, type LocalPackageStore, type MachineReleaseProvenance, type ReviewDecision } from './local-article-journey';
+import { LocalArticleJourney, manifestApproval, matchesReleaseActor, type LocalPackageStore, type MachineReleaseProvenance, type ReviewDecision } from './local-article-journey';
 import { selectPackageMode, type PackageRoute, type RoutePackages, type RoutePreparation } from './routing/route-package';
+import { reviewedOriginalRoles, reviewedReadyCandidate, type ReviewedReadyPin } from './reviewed-ready';
+import type { ApprovedFolderEditorial } from './folder-editorial';
+import { validateImage } from './pipeline-utils';
 import type { Env } from './index';
 
 const hash = (input: string | Uint8Array) => createHash('sha256').update(input).digest('hex');
@@ -28,6 +31,7 @@ export interface ReadySetup {
   ready: FolderIdentity;
   /** Ordered article first, followed by original media. */
   originals: Original[];
+  reviewedEditorial?: ReviewedReadyPin;
   featured: NonNullable<Submission['featured']>;
   plannedPublishAt?: string;
   editorialRevision: string;
@@ -75,6 +79,10 @@ export interface ProducerDependencies {
   /** Authenticate setup, exact allowlist, permissions and editor against operator-owned authority. Throw on mismatch. */
   verifySetup(setup: ReadySetup): Promise<void>;
   review(candidate: { binding: Binding; article: string; report: string; featured: ReadySetup['featured'] }): Promise<ReviewDecision>;
+  /** Load through FolderEditorialPreparation.loadApproved with current human authorization. */
+  loadReviewedEditorial?(setup: ReadySetup): Promise<ApprovedFolderEditorial>;
+  /** Attest the release mapping using the existing route approval evidence. */
+  verifyReviewedRelease?(decision: ReviewDecision): Promise<void>;
   storage: PreparationStorage;
   /** A durable scoped lock and journal. No expiry takeover while an earlier owner can still write. */
   exclusive<T>(key: string, work: (session: ProducerSession) => Promise<T>): Promise<T>;
@@ -86,7 +94,8 @@ class BoundPreparationStore implements LocalPackageStore {
   constructor(private readonly setup: ReadySetup, private readonly storage: PreparationStorage,
     private readonly session: ProducerSession,
     private readonly approvedCheckpoint: () => Promise<ProducerCheckpoint>,
-    private readonly routeRun?: RoutePreparation) {}
+    private readonly routeRun?: RoutePreparation,
+    private readonly assertReviewed?: () => Promise<void>) {}
 
   private async folder(expected: FolderIdentity) {
     const current = await this.storage.folder(this.setup, expected.id);
@@ -147,6 +156,7 @@ class BoundPreparationStore implements LocalPackageStore {
     await this.session.assertOwner();
     const assertMutationOwner = async () => {
       await this.session.assertOwner();
+      if (name === 'READY') await this.assertReviewed?.();
       if (this.routeRun) {
         if (name === 'manifest.json' || name === 'READY')
           await this.routeRun.verify('release', await this.approvedCheckpoint());
@@ -225,6 +235,13 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
   await deps.verifySetup(structuredClone(setup));
   const packageMode = await selectPackageMode(setup, deps.routing);
   const setupDigest = jsonDigest(setup);
+  if (setup.reviewedEditorial && (!deps.loadReviewedEditorial || deps.machineReleaseProvenance || packageMode !== 'route-aware-v2'))
+    throw new Error('Reviewed editorial release requires current human approval and a pinned route');
+
+  async function loadReviewed() {
+    if (!setup.reviewedEditorial) return;
+    return reviewedReadyCandidate(setup, await deps.loadReviewedEditorial!(structuredClone(setup)));
+  }
 
   const run = async (session: ProducerSession, routeRun?: RoutePreparation) => {
     const readRow = () => deps.db.prepare('SELECT * FROM local_article_journeys WHERE job_key = ?').bind(key)
@@ -244,10 +261,21 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       if (!checkpoint) throw new Error('Missing producer evidence');
       return checkpoint;
     };
-    const store = new BoundPreparationStore(setup, deps.storage, session, approvedCheckpoint, routeRun);
-    const [article, ...media] = await store.snapshot();
+    const reviewed = await loadReviewed();
+    const assertReviewed = reviewed && (async () => {
+      if (!isDeepStrictEqual(await loadReviewed(), reviewed))
+        throw new Error('Reviewed editorial proposal changed before READY release');
+    });
+    const store = new BoundPreparationStore(setup, deps.storage, session, approvedCheckpoint, routeRun, assertReviewed);
+    const files = await store.snapshot();
+    const roles = reviewed && reviewedOriginalRoles(setup);
+    const article = roles ? files.find(file => file.id === roles.article.id)! : files[0];
+    const media = roles ? files.filter(file => file.id === roles.image.id) : files.slice(1);
+    if (roles) validateImage(media[0].bytes, media[0].name.replace(/\.(jpe?g|png|webp)$/i, '.featured.$1'));
     const source = { companyId: setup.company, jobId: setup.job, article, media,
-      featured: setup.featured, plannedPublishAt: setup.plannedPublishAt };
+      featured: setup.featured, plannedPublishAt: setup.plannedPublishAt,
+      ...(roles?.instructions[0] && { instructions: files.find(file => file.id === roles.instructions[0].id)! }),
+    };
     if (canonicalEditorialRevision(source) !== setup.editorialRevision) throw new Error('Editorial source revision changed');
 
     let existing = await readRow();
@@ -284,16 +312,18 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         company: string; job: string; revision: string; originals: Original[];
         article: { name: string; sha256: string }; report: { name: string; sha256: string };
         featured: { name?: string; sha256?: string; sourceId?: string; sourceETag?: string; waiver?: string };
-        approval: { actor: string; binding: ReviewDecision['binding'] };
+        approval: ReturnType<typeof manifestApproval>;
       };
       const decision = recorded.decision;
       const approvedNames = [manifest.article.name, manifest.report.name];
       if (manifest.featured.name) approvedNames.push(manifest.featured.name);
       const setupOriginals = setup.originals.map(({ id, name, etag, sha256 }) => ({ id, name, etag, sha256 }));
+      if (reviewed) await deps.verifyReviewedRelease?.(structuredClone(decision));
       const validActor = matchesReleaseActor(decision, setup.editor, deps.machineReleaseProvenance) &&
         (!deps.machineReleaseProvenance || packageMode === 'route-aware-v2' && setup.admissionMode === 'route-aware-v2');
       const validDecision = decision.action === 'approve' && validActor && !!decision.reason.trim() &&
-        isDeepStrictEqual(decision.binding, manifest.approval.binding) &&
+        isDeepStrictEqual(manifestApproval(decision), manifest.approval) &&
+        isDeepStrictEqual(decision.reviewedEditorial, reviewed?.evidence) &&
         decision.binding.companyId === setup.company && decision.binding.jobId === setup.job &&
         decision.binding.revision === setup.editorialRevision &&
         decision.binding.candidateHash === manifest.article.sha256 &&
@@ -337,8 +367,14 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       authorize: ({ actor, action, ...binding }) => approved?.actor === actor && approved.action === action &&
         isDeepStrictEqual(approved.binding, binding),
     }, async (binding, article, report) => {
-      const decision = structuredClone(await deps.review({ binding: structuredClone(binding), article, report,
-        featured: structuredClone(setup.featured) }));
+      await assertReviewed?.();
+      if (reviewed && (article !== reviewed.article || report !== reviewed.report))
+        throw new Error('Reviewed editorial proposal changed before release');
+      const decision: ReviewDecision = reviewed
+        ? { binding, actor: reviewed.evidence.human.actor, action: 'approve',
+          reason: 'Release mapping of the exact recorded human approval', reviewedEditorial: reviewed.evidence }
+        : structuredClone(await deps.review({ binding: structuredClone(binding), article, report,
+          featured: structuredClone(setup.featured) }));
       if (decision.provenance && (packageMode !== 'route-aware-v2' || setup.admissionMode !== 'route-aware-v2'))
         throw new Error('OWNER_PROVENANCE_REQUIRES_ROUTED_MODE');
       const validActor = matchesReleaseActor(decision, setup.editor, deps.machineReleaseProvenance) &&
@@ -349,10 +385,13 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         throw new Error('Editor decision conflicts with the reviewed package');
       await store.snapshot();
       await session.assertOwner();
+      if (reviewed) await deps.verifyReviewedRelease?.(structuredClone(decision));
       approved = decision;
       return decision;
     }, setup.evaluatedAt, {
+      ...(reviewed && { reviewed: { ...reviewed, files, featured: media[0], revision: setup.editorialRevision } }),
       async beforeReady(checkpoint) {
+        await assertReviewed?.();
         await store.snapshot();
         await session.assertOwner();
         await session.record({ ...checkpoint, key, setupDigest });
