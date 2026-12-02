@@ -34,6 +34,8 @@ export type DiscoveredJob = {
   mediaSelection: 'waiver_required' | 'selection_required' | 'ambiguous';
 };
 
+export const isClientInstructions = (name: string) => name.toLowerCase() === 'client instructions.txt';
+
 const rawLane = '00-raw-unedited';
 const maxCompanies = 100;
 const maxCandidates = 1000;
@@ -41,8 +43,12 @@ const validId = (id: unknown): id is string => typeof id === 'string' && /^[A-Za
 const validTag = (tag: unknown): tag is string => typeof tag === 'string' && tag.length <= 1024 &&
   !!tag.trim() && !/[\x00-\x1f\x7f]/.test(tag);
 
+export class DiscoveryNamespaceError extends Error {
+  constructor() { super('DISCOVERY_NAMESPACE_MISMATCH'); }
+}
+
 function requireNamespace(value: unknown): asserts value {
-  if (!value) throw new Error('DISCOVERY_NAMESPACE_MISMATCH');
+  if (!value) throw new DiscoveryNamespaceError();
 }
 
 export function matchesDiscoveredSource(candidate: DiscoveredJob, setup: ReadySetup) {
@@ -78,21 +84,14 @@ export function bindDiscoveryCompanies(tenant: string, rootId: string, approved:
   return structuredClone([...companies.values()]);
 }
 
-export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
-  rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>) {
-  const companyNames = new Set(configured.map(item => item.company));
-  const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
-  const graph = new GraphRead(source.request);
+export function createRoutedNamespaceRead(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
+  rootId: string, graph: GraphRead) {
   const drive = '/v1.0/drives/' + encodeURIComponent(target.drive);
   const path = (id: string) => drive + '/items/' + encodeURIComponent(id);
   const children = (id: string, reader = graph) => reader.list<Item>(path(id) + '/children');
   const belongs = (item: Item, parent: string) =>
     item.parentReference?.id === parent && item.parentReference.driveId === target.drive;
   const isFolder = (item: Item) => item.folder && !item.file;
-  const entry = (item: Item, parent: string): Entry => ({
-    id: item.id, name: item.name, etag: item.eTag, parent, drive: target.drive,
-  });
   const exact = (item: Item, id: string, name: string, parent: string) =>
     item.id === id && item.name === name && validTag(item.eTag) && belongs(item, parent) && isFolder(item);
   async function boundFolder(items: Item[], id: string, name: string, parent: string, reader: GraphRead) {
@@ -102,12 +101,35 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
     requireNamespace(exact(observed, id, name, parent) && observed.eTag === matches[0].eTag);
   }
 
-  requireNamespace((await graph.object<{ id: string }>('/v1.0/sites/' + encodeURIComponent(target.site) + '/drive')).id === target.drive);
-  const root = await graph.object<Item>(drive + '/root:/automated-workflow/promosie-artikels');
-  requireNamespace(root.id === rootId && root.name === 'promosie-artikels' && isFolder(root) &&
-    validTag(root.eTag) && root.parentReference?.driveId === target.drive);
-  const rootChildren = await children(rootId);
-  requireNamespace(rootChildren.every(item => belongs(item, rootId) && validId(item.id) && typeof item.name === 'string'));
+  async function readRoot() {
+    requireNamespace((await graph.object<{ id: string }>('/v1.0/sites/' + encodeURIComponent(target.site) + '/drive')).id === target.drive);
+    const root = await graph.object<Item>(drive + '/root:/automated-workflow/promosie-artikels');
+    requireNamespace(root.id === rootId && root.name === 'promosie-artikels' && isFolder(root) &&
+      validTag(root.eTag) && root.parentReference?.driveId === target.drive);
+    const rootChildren = await children(rootId);
+    requireNamespace(rootChildren.every(item => belongs(item, rootId) && validId(item.id) && typeof item.name === 'string'));
+    return rootChildren;
+  }
+
+  async function verifyCompany(rootChildren: Item[], { company, companyId, rawParentId }: DiscoveryCompany, reader = graph) {
+    await boundFolder(rootChildren, companyId, company, rootId, reader);
+    await boundFolder(await children(companyId, reader), rawParentId, rawLane, companyId, reader);
+  }
+
+  return { path, children, belongs, isFolder, exact, readRoot, verifyCompany };
+}
+
+export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
+  rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal') {
+  const companyNames = new Set(configured.map(item => item.company));
+  const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
+  const graph = new GraphRead(source.request);
+  const { path, children, belongs, isFolder, exact, readRoot, verifyCompany } = createRoutedNamespaceRead(target, rootId, graph);
+  const entry = (item: Item, parent: string): Entry => ({
+    id: item.id, name: item.name, etag: item.eTag, parent, drive: target.drive,
+  });
+  const rootChildren = await readRoot();
 
   const unboundCompanies = rootChildren.filter(item => isFolder(item) && !companyNames.has(item.name.toLowerCase()))
     .map(item => entry(item, rootId));
@@ -121,8 +143,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
     }) : graph;
     const start = candidates.length;
     try {
-      await boundFolder(rootChildren, companyId, company, rootId, reader);
-      await boundFolder(await children(companyId, reader), rawParentId, rawLane, companyId, reader);
+      await verifyCompany(rootChildren, { company, companyId, rawParentId }, reader);
       const childrenInRaw = await children(rawParentId, reader);
       const folders = childrenInRaw.filter(item => item.folder || !item.file);
       requireNamespace(candidates.length + held.size + folders.length <= maxCandidates);
@@ -152,13 +173,15 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
           hold('DISCOVERY_JOB_FOLDER_CHANGED');
           continue;
         }
+        const isInstructions = (name: string) => mode === 'editorial-proposal' && isClientInstructions(name);
+        const content = files.filter(file => typeof file.name !== 'string' || !isInstructions(file.name));
         if (files.length < 1 || files.length > 16 || files.some(item => !validId(item.id) || configuredIds.has(item.id) ||
             !item.file || item.folder || !belongs(item, folder.id) || !validTag(item.eTag) ||
             typeof item.name !== 'string' || !item.name || /[\\/\x00-\x1f]/.test(item.name) ||
             !Number.isSafeInteger(item.size) || item.size! <= 0 || item.size! > 4 * 1024 * 1024) ||
             new Set(files.map(item => item.name.toLowerCase())).size !== files.length ||
-            files.filter(item => isSupportedArticleFile(item.name)).length !== 1 ||
-            files.some(item => !isSupportedArticleFile(item.name) && !/\.(jpe?g|png|webp)$/i.test(item.name))) {
+            content.filter(item => isSupportedArticleFile(item.name)).length !== 1 ||
+            content.some(item => !isSupportedArticleFile(item.name) && !/\.(jpe?g|png|webp)$/i.test(item.name))) {
           hold('DISCOVERY_RAW_INVENTORY_INVALID');
           continue;
         }
@@ -169,7 +192,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
           observedIds.add(id);
         }
         const observed = { company, job, key: preparedArticleKey(company, job), folder: entry(folder, rawParentId), originals };
-        const mediaSelection = files.length === 1 ? 'waiver_required' : files.length === 2 ? 'selection_required' : 'ambiguous';
+        const mediaSelection = content.length === 1 ? 'waiver_required' : content.length === 2 ? 'selection_required' : 'ambiguous';
         candidates.push({ ...observed, state: 'discovered', mediaSelection, inventoryRevision: await sha256(canonicalJson(observed)) });
       }
     } catch (error) {

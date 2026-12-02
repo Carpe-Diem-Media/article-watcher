@@ -77,7 +77,7 @@ type Result = Snapshot & (
   | ({ status: 'ready' } & Candidate)
 );
 
-class InputIssue extends Error {
+export class InputIssue extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
   }
@@ -126,7 +126,7 @@ function prepareMedia(source: Submission) {
   };
 }
 
-function extract(file: SourceFile) {
+export function extractEditorialText(file: SourceFile) {
   if (!/\.(txt|md|rtf)$/i.test(file.name)) throw new InputIssue('unsupported_file', 'Supply UTF-8 TXT, Markdown or supported RTF.');
   if (!file.bytes.length || file.bytes.length > 400_000) {
     throw new InputIssue('invalid_text', 'Article is empty or exceeds the offline text limit.');
@@ -212,7 +212,7 @@ function validateTrailingMetadata(blocks: CanonicalBlock[], parsedKeywords: stri
   }
 }
 
-function validateCanonical(text: string) {
+export function validateCanonical(text: string) {
   let article;
   try {
     article = parseAdvertorial(text);
@@ -384,7 +384,7 @@ export class EditorialPreparation {
         }
       }
       const docx = job.extraction?.outcome === 'complete' ? job.extraction : undefined;
-      const extracted = docx?.text ?? extract(source.article);
+      const extracted = docx?.text ?? extractEditorialText(source.article);
       validateTransformMarkers(extracted, docx);
       const deterministic = this.#finish(job, now, extracted, false);
       if (deterministic.status === 'ready') {
@@ -463,7 +463,7 @@ export class EditorialPreparation {
       const { canonical, report, transformation, publication: publicationState, ingestion } = review;
       const source = current.original;
       const docx = current.extraction?.outcome === 'complete' ? current.extraction : undefined;
-      const extracted = docx?.text ?? extract(source.article);
+      const extracted = docx?.text ?? extractEditorialText(source.article);
       const pinned = this.#attemptInputs.get(jobId);
       if (pinned?.revision !== current.revision) throw new Error('Authoritative inputs changed.');
       const context = buildTransformRequest(transformation.identity, sha256(source.article.bytes), sha256(extracted),
@@ -539,7 +539,7 @@ export class EditorialPreparation {
       const featured = prepareMedia(source);
       if (extracted === undefined) {
         job = next(job, 'extracting');
-        extracted = extract(source.article);
+        extracted = extractEditorialText(source.article);
       }
       job = next(next(job, 'editing'), 'canonical_validating');
       const candidate = this.#candidate(source, now, extracted, undefined, featured);

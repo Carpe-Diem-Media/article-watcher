@@ -6,10 +6,13 @@ import { canonicalJson } from './routing/canonical';
 import type { SignedReceipt } from './trusted-ready-provider';
 import { requireRouted } from './routed-staging-authority';
 
+type PassPhase = 'initialPass' | 'finalPass' | 'discoveryHold';
+type EvidencePhase = PassPhase | 'editorialClaim' | 'editorialProposal' | 'editorialReview';
+
 const maxBytes = 2 * 1024 * 1024;
 
 export function createRoutedPassStore(directory: string) {
-  function path(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold') {
+  function path(scope: string, phase: EvidencePhase) {
     requireRouted(/^[a-f0-9]{64}$/.test(scope), 'ROUTED_PASS_SCOPE_INVALID');
     requireRouted(isAbsolute(directory) && realpathSync(directory) === directory, 'ROUTED_PASS_DIRECTORY_INVALID');
     const info = lstatSync(directory);
@@ -55,7 +58,7 @@ export function createRoutedPassStore(directory: string) {
       return { value, acceptance };
     },
 
-    readStaged(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold') {
+    readStaged(scope: string, phase: EvidencePhase) {
       return readFile(path(scope, phase));
     },
 
@@ -72,7 +75,7 @@ export function createRoutedPassStore(directory: string) {
       try { fsyncSync(parent); } finally { closeSync(parent); }
     },
 
-    async create(scope: string, phase: 'initialPass' | 'finalPass' | 'discoveryHold', value: unknown) {
+    async create(scope: string, phase: EvidencePhase, value: unknown) {
       const bytes = canonicalJson(value);
       requireRouted(Buffer.byteLength(bytes) <= maxBytes, 'ROUTED_PASS_FILE_INVALID');
       const location = path(scope, phase);
