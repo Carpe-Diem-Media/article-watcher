@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { createWorkersAiEditorial } from '../src/workers-ai-editorial';
 import { createFolderEditorialPreparation } from '../src/folder-editorial';
 import { createRoutedTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
 import { type Manifest } from '../src/local-article-journey';
@@ -40,7 +41,11 @@ async function setUp(fixture: Awaited<ReturnType<typeof createPinnedRouteFixture
   const { setup } = fixture;
   const namespace = staging.graphNamespace(setup);
   const graph = staging.graphTransport(fixture);
-  const propose = vi.fn(async () => JSON.stringify(rewrite));
+  const propose = vi.fn<typeof fetch>(async () => Response.json({
+    choices: [{ message: { content: JSON.stringify(rewrite) }, finish_reason: 'stop' }],
+  }));
+  const adapter = createWorkersAiEditorial({ account: 'a'.repeat(32), token: 'fixture',
+    model: '@cf/openai/gpt-oss-20b', transport: propose, async reserve() {} });
   const editorial = createFolderEditorialPreparation({
     directory, discover: { target: setup.destination, rootId: namespace.rootId, graph,
       companies: [{ company: setup.company, companyId: namespace.companyId, rawParentId: setup.raw.parent }] },
@@ -48,7 +53,7 @@ async function setUp(fixture: Awaited<ReturnType<typeof createPinnedRouteFixture
     assertCurrent: async () => {},
     authority: async () => ({ language: 'en', houseStyle: 'Clear English', configurationRevision: 'fixture-v1',
       destination: 'https://example.com/range', requestedPublication: setup.plannedPublishAt, campaign: { status: 'verified', facts: [], protectedLiterals: [] } }),
-    propose, authorizeReview: async input => input.actor === setup.editor,
+    ...adapter, authorizeReview: async input => input.actor === setup.editor,
   });
   const [job] = (await editorial.discover()).candidates;
   const proposal = await editorial.prepare(job, { now: setup.evaluatedAt - 86_400_000 });

@@ -71,7 +71,9 @@ export interface FolderEditorialDependencies {
   downloadOrigins: readonly string[];
   download: typeof fetch;
   authority(job: DiscoveredJob, files: readonly VerifiedFile[]): Promise<EditorialAuthority>;
-  propose(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
+  propose?(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
+  admit?(request: ModelRequest): Promise<NonNullable<FolderEditorialDependencies['propose']>>;
+  modelRevision?: string;
   deadlineMs?: number;
   authorizeReview(decision: Binding & { actor: string; action: 'approve' | 'reject' }): Promise<boolean>;
 }
@@ -163,12 +165,13 @@ type Report = {
 export type FolderEditorialProposal = { state: 'review_required'; candidate: Candidate; report: Report; binding: Binding };
 export type FolderEditorialDecision = { binding: Binding; actor: string; action: 'approve' | 'reject' };
 export type ApprovedFolderEditorial = FolderEditorialProposal & { decision: FolderEditorialDecision };
-type Outcome = FolderEditorialProposal | { state: 'held' | 'pending'; code: string } | { state: 'retryable'; code: string; revision: string };
+type Outcome = FolderEditorialProposal | { state: 'held' | 'pending' | 'deferred'; code: string } | { state: 'retryable'; code: string; revision: string };
 
 export function createFolderEditorialPreparation(deps: FolderEditorialDependencies) {
   const store = createRoutedPassStore(deps.directory);
   const deadlineMs = deps.deadlineMs ?? limits.deadlineMs;
-  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > limits.deadlineMs)
+  if ((!deps.propose && !deps.admit) || (deps.admit && !deps.modelRevision) ||
+      !Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > (deps.admit ? 90_000 : limits.deadlineMs))
     throw new Error('Invalid editorial deadline');
   demand(deps.discover.graph.tenant === deps.discover.target.tenant, 'source_namespace_changed');
   const discover = () => discoverRoutedJobs(deps.discover.target, deps.discover.rootId, deps.discover.companies, {
@@ -248,6 +251,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       ...file, sha256: await sha256(files.find(item => item.id === file.id)!.bytes),
     })));
     const revision = await sha256(canonicalJson({ version, prompt, schema: folderEditorialSchema,
+      ...(deps.modelRevision ? { modelRevision: deps.modelRevision } : {}),
       job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };
   }
@@ -286,6 +290,15 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         profile: { language: authority.language, houseStyle: authority.houseStyle }, sources };
       demand(sources.length > 0 && sources.length <= limits.paragraphs &&
         Buffer.byteLength(JSON.stringify(request)) <= limits.requestBytes, 'editorial_request_limit');
+      if (deps.admit) demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
+      let propose = deps.propose;
+      try { if (deps.admit) propose = await deps.admit(request); }
+      catch (error) {
+        if (error instanceof TransformIssue && error.code.startsWith('budget_'))
+          return { state: 'deferred', code: error.code };
+        if (error instanceof TransformIssue) return { state: 'held', code: error.code };
+        throw error;
+      }
       if (!await store.create(scope, 'editorialClaim', { revision, attempt }))
         return await read(scope) ?? { state: 'pending', code: 'editorial_claim_exists' };
 
@@ -294,7 +307,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         // Claim is durable. An interrupted attempt is left for disposition
         // rather than automatically issuing a second model request.
         demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
-        const response = decode(await proposeWithDeadline({ propose: deps.propose, deadlineMs }, request), sources);
+        const response = decode(await proposeWithDeadline({ propose: propose!, deadlineMs, preserveIssues: !!deps.admit }, request), sources);
         checkClaims(response, sources, campaign.protectedLiterals);
         const text = [
           '1 - Opskrif', response.headline, '2 - Samevatting van artikel', response.summary,
@@ -320,7 +333,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       } catch (error) {
         if (error instanceof TransformIssue && error.failed)
           outcome = attempt === 1 ? { state: 'retryable', code: error.code, revision } : { state: 'held', code: error.code };
-        else if (error instanceof EditorialHold || error instanceof InputIssue)
+        else if (error instanceof EditorialHold || error instanceof InputIssue || error instanceof TransformIssue)
           outcome = { state: 'held', code: error.code };
         else throw error;
       }

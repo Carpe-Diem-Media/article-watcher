@@ -301,3 +301,87 @@ it('holds a changed site drive before reading any article bytes', () =>
     expect(reads).toHaveBeenCalledTimes(1);
     expect(propose).not.toHaveBeenCalled();
   }));
+
+it.each(['af', 'en'] as const)('uses the Workers AI adapter and durable review loader for %s', async language => {
+  const { createWorkersAiEditorial } = await import('../src/workers-ai-editorial');
+  await fixture(language, async ({ deps, discover }) => {
+    const job = await discover();
+    const transport = vi.fn<typeof fetch>(async () => Response.json({
+      choices: [{ message: { content: JSON.stringify(model(language)) }, finish_reason: 'stop' }],
+    }));
+    const reservation = vi.fn(async () => {});
+    const adapter = createWorkersAiEditorial({ model: '@cf/openai/gpt-oss-20b',
+      account: 'a'.repeat(32), token: 'fixture', transport, reserve: reservation });
+    const open = () => createFolderEditorialPreparation({ ...deps, ...adapter });
+    const run = open();
+    const proposal = await run.prepare(job, { now });
+    if (proposal.state !== 'review_required') throw new Error(proposal.code);
+    await run.review(job, proposal.binding, 'human-editor', 'approve');
+    expect(await open().loadApproved(job, proposal.binding, 'human-editor')).toMatchObject({ binding: proposal.binding });
+    expect(await open().prepare(job, { now })).toEqual(proposal);
+    expect(transport).toHaveBeenCalledOnce();
+    expect(reservation).toHaveBeenCalledOnce();
+    const body = JSON.parse(String(transport.mock.calls[0][1]?.body));
+    expect(body.messages[0].content).toContain(language === 'af' ? 'South African Afrikaans' : 'South African English');
+    expect(body.messages[1].content).toContain(source[language]);
+    await expect(createFolderEditorialPreparation({ ...deps, ...adapter, modelRevision: 'changed' })
+      .loadApproved(job, proposal.binding, 'human-editor')).rejects.toThrow('stale_editorial_approval');
+  });
+});
+
+it('reconsiders a locally budget-deferred proposal without spending the provider retry', async () =>
+  fixture('en', async ({ deps, discover }) => {
+    const { TransformIssue } = await import('../src/editorial-transform');
+    let allowanceAvailable = false;
+    const propose = vi.fn(async () => JSON.stringify(model('en')));
+    const run = createFolderEditorialPreparation({ ...deps, modelRevision: 'fixture-v2',
+      async admit() {
+        if (!allowanceAvailable) throw new TransformIssue('budget_exhausted', 'Deferred');
+        return propose;
+      } });
+    const job = await discover();
+    expect(await run.prepare(job, { now })).toEqual({ state: 'deferred', code: 'budget_exhausted' });
+    expect(propose).not.toHaveBeenCalled();
+    allowanceAvailable = true;
+    expect(await run.prepare(job, { now: now + 86_400_000 })).toMatchObject({
+      state: 'review_required', binding: { attempt: 1 },
+    });
+    expect(propose).toHaveBeenCalledOnce();
+  }));
+
+it('uses the same six synthetic evaluation fixtures and stops authoritative conflicts before inference', async () => {
+  const { evaluationArticles } = await import('./workers-ai-evaluation-fixtures');
+  for (const sample of evaluationArticles) {
+    await fixture(sample.language, async ({ deps, files, discover }) => {
+      files[0].bytes = encoder.encode(sample.article);
+      if (sample.instructions) files.push({
+        id: 'instructions', name: 'Client instructions.txt', bytes: encoder.encode(sample.instructions), eTag: 'v1',
+      });
+      const resolve = deps.authority;
+      const propose = vi.fn(async () => JSON.stringify(model(sample.language)));
+      const editor = createFolderEditorialPreparation({
+        ...deps, propose: sample.id.endsWith('-short') ? async () => {
+          await propose();
+          return JSON.stringify({ ...model(sample.language), sections: [{
+            heading: sample.language === 'af' ? 'Gaan jou remme na' : 'Check your brakes',
+            paragraphs: [sample.language === 'af' ? 'Leer by die werkswinkel hoe om jou fietsremme na te gaan.'
+              : 'Learn to check your bicycle brakes at the workshop.'], refs: [0],
+          }] });
+        } : propose,
+        authority: async (...args) => {
+          const established = await resolve(...args);
+          return { ...established, campaign: sample.campaign === 'conflict' ? { status: 'conflict' }
+            : { status: 'verified', facts: [], protectedLiterals: sample.id.endsWith('-quote') ? ['R250'] : [] } };
+        },
+      });
+      const result = await editor.prepare(await discover(), { now });
+      if (sample.campaign === 'conflict') {
+        expect(result).toMatchObject({ state: 'held', code: 'campaign_facts_conflict' });
+        expect(propose).not.toHaveBeenCalled();
+      } else {
+        if (result.state !== 'review_required') throw new Error(sample.id + ' ' + result.code);
+        expect(propose).toHaveBeenCalledOnce();
+      }
+    });
+  }
+});
