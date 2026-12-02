@@ -1,7 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, sign } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { createWorkersAiEditorial } from '../src/workers-ai-editorial';
 import { createFolderEditorialPreparation } from '../src/folder-editorial';
+import { createRoutedPreparationStage } from '../src/routed-preparation-operator';
+import { routedPassScope } from '../src/routed-staging-preflight';
 import { createRoutedTrustedReadyGraphStorage } from '../src/trusted-ready-graph';
 import { type Manifest } from '../src/local-article-journey';
 import { type Entry } from '../src/ready-dispatch';
@@ -69,7 +71,7 @@ async function setUp(fixture: Awaited<ReturnType<typeof createPinnedRouteFixture
   const created: string[] = [];
   fixture.producer.storage = createRoutedTrustedReadyGraphStorage(setup, staging.preparationTransport(fixture, created),
     fixture.producer.verifySetup, async () => {});
-  return { fixture, approved, proposal, propose, instructions, created };
+  return { fixture, approved, proposal, propose, instructions, created, editorial };
 }
 
 function dispatchReviewed(fixture: Awaited<ReturnType<typeof createPinnedRouteFixture>>,
@@ -152,3 +154,53 @@ it('holds conflicting SEO readback before media, Teams or archive effects', () =
     expect(provider.writes()).toBe(1);
     expect(propose).toHaveBeenCalledTimes(1);
   }));
+
+it('loads an approved Workers AI proposal through the signed routed preparation stage', async () => {
+  const staging = createRoutedStagingFixture();
+  const instructions = encode('Use the approved campaign link.');
+  await staging.setUpPair(false, { instructions, plannedPublishAt: '2026-11-24T23:00:00Z',
+    articleInput: { name: 'Article.txt', bytes: encode('Bring your items to the repair workshop.'),
+      cta: ['CTA opskrif: Shop', 'CTA teks: See the range.', 'CTA bestemming: https://example.com/range',
+        'CTA knoppie: Browse', 'CTA slot: Visit the shop.', 'CTA beeld: featured'] } });
+  const fixtures = staging.state.fixtures;
+  const [fixture] = fixtures;
+  try {
+    await staging.withPassStore(directory => staging.withPassStore(async journalDirectory => {
+      const { propose, approved, editorial } = await setUp(fixture, staging, directory, instructions, {});
+      staging.state.fixtures = fixtures;
+      const prior = staging.state.qualification.jobs[0];
+      prior.setup = fixture.setup;
+      staging.signNamespace(prior);
+      const initial = staging.timedQualification();
+      const scope = routedPassScope(initial.jobs);
+      const { host, preflight } = staging.compose(false, directory);
+      const pass = await preflight.recordQualification(initial);
+      if (pass.status !== 'PASS') throw new Error(pass.code);
+      staging.state.now = staging.time + 75;
+      const admission = initial.jobs[0];
+      const subject = { ...staging.binding(admission), scope, initialPassDigest: pass.evidenceDigest };
+      const created: string[] = [];
+      const signAction = (kind: string, role: 'editor' | 'producer') => async (value: unknown) =>
+        staging.receipt(kind, value, role, staging.state.now + 30_000, 1, staging.state.now);
+      const run = createRoutedPreparationStage({
+        admission, scope, host, directory: journalDirectory, folderEditorial: editorial,
+        preparationGrant: staging.receipt('preparationExecution', subject, 'owner',
+          staging.state.now + 30_000, 2, staging.state.now),
+        transport: staging.preparationTransport(fixture, created),
+        requestDecision: async () => { throw new Error('Unexpected second decision'); },
+        signEditor: signAction('preparedEditor', 'editor'), signProducer: signAction('preparedProducer', 'producer'),
+        signJournal: async record => {
+          const payload = JSON.stringify(record);
+          return { payload, signature: sign(null, Buffer.from(payload), staging.pairs.get('producer')!.privateKey).toString('base64') };
+        },
+        producerKey: staging.keys.producer,
+      });
+      const result = await run();
+      const manifest = JSON.parse(result.manifest) as Manifest;
+      expect(manifest.approval.reviewedEditorial?.human).toEqual(approved?.decision);
+      expect(manifest.originals.some(file => file.sha256 === hash(instructions))).toBe(true);
+      expect(created.at(-1)).toBe('READY');
+      expect(propose).toHaveBeenCalledOnce();
+    }));
+  } finally { await fixture.close(); }
+}, 30_000);
