@@ -74,6 +74,7 @@ export interface FolderEditorialDependencies {
   propose?(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
   admit?(request: ModelRequest): Promise<NonNullable<FolderEditorialDependencies['propose']>>;
   modelRevision?: string;
+  strictCommercialClaims?: boolean;
   deadlineMs?: number;
   authorizeReview(decision: Binding & { actor: string; action: 'approve' | 'reject' }): Promise<boolean>;
 }
@@ -132,17 +133,27 @@ const protectedText = (text: string): string[] => text.match(
   /“[^”\n]+”|‘[^’\n]+’|"[^"\n]+"|(?<![\p{L}\p{M}\p{N}])'(?!n\b)(?=\S)(?:[^'\n]|'(?=[\p{L}\p{M}\p{N}]))+(?<=\S)'(?![\p{L}\p{M}\p{N}])|(?:\b(?:ZAR|USD|R)[ \t]*|[$€£][ \t]*|\b)\d+(?:[.,:/-]\d+)*(?:\s*%)?|\b(?:gratis|free|guaranteed|gewaarborg|discount|afslag|limited offer|beperkte aanbod)\b/giu,
 ) ?? [];
 
-function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literals: string[]) {
+function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literals: string[], strictCommercialClaims = false) {
   const evidenceFor = (refs: number[]) => refs.map(ref => sources[ref])
     .filter(source => source.kind !== 'instructions').map(source => source.text).join('\n');
+  const currency = /(?<![\p{L}\p{N}])(?:ZAR|USD|R|[$€£])[ \t]*\d/iu;
   const permits = (output: string, evidence: string) => {
     const allowed = protectedText(evidence);
     demand(protectedText(output).every(value => allowed.includes(value)), 'unsupported_protected_claim');
+    if (strictCommercialClaims && currency.test(output)) {
+      // Check each price-bearing sentence independently, including additional
+      // claims next to a verbatim quotation of the original price sentence.
+      const sentences = (text: string) => text.split(/\n|(?<=[.!?])\s+/u).map(sentence => sentence.trim());
+      const permitted = new Set(sentences(evidence).filter(sentence => /[.!?]$/.test(sentence)));
+      demand(sentences(output).every(sentence => !currency.test(sentence) || permitted.has(sentence)),
+        'unsupported_price_context');
+    }
   };
   const article = rewrite.sections.flatMap(section => [section.heading, ...section.paragraphs]).join('\n');
   for (const section of rewrite.sections)
-    permits([section.heading, ...section.paragraphs].join('\n'), evidenceFor(section.refs));
-  permits([rewrite.headline, rewrite.summary, ...Object.values(rewrite.cta), ...Object.values(rewrite.seo)].join('\n'), evidenceFor(rewrite.refs));
+    for (const field of [section.heading, ...section.paragraphs]) permits(field, evidenceFor(section.refs));
+  for (const field of [rewrite.headline, rewrite.summary, ...Object.values(rewrite.cta), ...Object.values(rewrite.seo)])
+    permits(field, evidenceFor(rewrite.refs));
   const original = sources.filter(source => source.kind === 'article' &&
     !/^\d{1,3}\s*[–-]\s*(?:Opskrif|Samevatting van artikel|Subopskrif|Oproep tot aksie)\b/i.test(source.text) &&
     !/^CTA [^:]+:/i.test(source.text)).map(source => source.text).join('\n');
@@ -255,6 +266,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
     })));
     const revision = await sha256(canonicalJson({ version, prompt, schema: folderEditorialSchema,
       ...(deps.modelRevision ? { modelRevision: deps.modelRevision } : {}),
+      ...(deps.strictCommercialClaims ? { commercialClaims: 'verbatim-sentence-v1' } : {}),
       job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };
   }
@@ -321,7 +333,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         // rather than automatically issuing a second model request.
         demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
         const response = decode(await proposeWithDeadline({ propose: propose!, deadlineMs, preserveIssues: !!deps.admit }, request), sources);
-        checkClaims(response, sources, campaign.protectedLiterals);
+        checkClaims(response, sources, campaign.protectedLiterals, deps.strictCommercialClaims);
         const text = [
           '1 - Opskrif', response.headline, '2 - Samevatting van artikel', response.summary,
           ...response.sections.flatMap((section, index) => [

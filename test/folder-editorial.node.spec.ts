@@ -18,8 +18,8 @@ function model(language: 'af' | 'en') {
   return { version: 2, headline: language === 'af' ? 'Kry jou fiets weer op die pad' : 'Get your bicycle back on the road',
     summary: language === 'af' ? 'Leer hoe fietsherstel werk.' : 'Learn how bicycle repairs work.',
     sections: [{ heading: language === 'af' ? 'Kom leer saam' : 'Learn with us',
-      paragraphs: [language === 'af' ? 'Vir R250 kan jy by die werkswinkel aansluit. Mia sê: “Bring jou fiets,”'
-        : 'Join the bicycle workshop for R250. Mia says: “Bring your bike,”'], refs: [0] }],
+      paragraphs: [language === 'af' ? 'Die werkswinkel kos R250. Mia sê: “Bring jou fiets,”'
+        : 'The workshop costs R250. Mia says: “Bring your bike,”'], refs: [0] }],
     cta: language === 'af' ? { heading: 'Maak jou fiets reg', body: 'Lees meer oor die werkswinkel.',
       buttonLabel: 'Lees meer', closingText: 'Sien jou daar.' }
       : { heading: 'Fix your bicycle', body: 'Find out about the workshop.', buttonLabel: 'Learn more', closingText: 'See you there.' },
@@ -351,7 +351,7 @@ it('reconsiders a locally budget-deferred proposal without spending the provider
   }));
 
 it('uses the same six synthetic evaluation fixtures and stops authoritative conflicts before inference', async () => {
-  const { evaluationArticles } = await import('./workers-ai-evaluation-fixtures');
+  const { evaluationArticles, longerEvaluationArticles } = await import('./workers-ai-evaluation-fixtures');
   const bindingPath = process.env.VAW28_SYNTHETIC_EVALUATION_BINDING;
   const selectedCase = process.env.VAW28_SYNTHETIC_CASE ?? 'en-quote';
   let runtime: { directory: string; adapter: ReturnType<typeof import('../src/workers-ai-editorial').createWorkersAiEditorial> } | undefined;
@@ -372,7 +372,7 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
       reserve: createWorkersAiBudget(budget),
     }) };
   }
-  const samples = runtime ? evaluationArticles.filter(sample => sample.id === selectedCase) : evaluationArticles;
+  const samples = runtime ? [...evaluationArticles, ...longerEvaluationArticles].filter(sample => sample.id === selectedCase) : evaluationArticles;
   expect(samples.length).toBeGreaterThan(0);
   for (const sample of samples) {
     const evaluate = async ({ deps, files, discover }: ReturnType<typeof setup>) => {
@@ -438,4 +438,21 @@ it('reconsiders an explicit provider quota refusal after UTC renewal, without co
     await open().review(job, result.binding, 'human-editor', 'approve');
     expect(await open().loadApproved(job, result.binding, 'human-editor')).toMatchObject({ binding: result.binding });
     expect(transport).toHaveBeenCalledTimes(2);
+  }));
+
+it.each(['headline', 'summary', 'section heading', 'body', 'cta', 'seo'])(
+  'holds a contradictory price in %s even when the original sentence survives',
+  field => fixture('af', async ({ deps, propose, discover, open }) => {
+    Object.assign(deps, { strictCommercialClaims: true });
+    const output = model('af');
+    output.sections[0].paragraphs = [source.af];
+    const claim = 'Ons vra R250 vir volledige diens.';
+    if (field === 'headline') output.headline = claim;
+    if (field === 'summary') output.summary = claim;
+    if (field === 'section heading') output.sections[0].heading = claim;
+    if (field === 'body') output.sections[0].paragraphs.push(claim);
+    if (field === 'cta') output.cta.body = claim;
+    if (field === 'seo') output.seo.description = claim;
+    propose.mockResolvedValue(JSON.stringify(output));
+    expect(await open().prepare(await discover(), { now })).toEqual({ state: 'held', code: 'unsupported_price_context' });
   }));

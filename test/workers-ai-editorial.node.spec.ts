@@ -26,7 +26,7 @@ it('uses scoped non-streaming chat completions for GPT-OSS', async () => {
   expect(String(url)).toBe('https://api.cloudflare.com/client/v4/accounts/' + 'a'.repeat(32) + '/ai/v1/chat/completions');
   expect(options).toMatchObject({ redirect: 'error', signal });
   const body = JSON.parse(String(options?.body));
-  expect(body).toMatchObject({ stream: false, max_completion_tokens: 4096 });
+  expect(body).toMatchObject({ stream: false, max_completion_tokens: 4096, reasoning_effort: 'medium' });
   expect(body.messages[0].content).toContain('zero-based indexes into sources');
   expect(body.messages[0].content).toContain('original quote marks and punctuation');
 });
