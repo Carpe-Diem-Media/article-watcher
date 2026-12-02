@@ -158,12 +158,12 @@ class BoundPreparationStore implements LocalPackageStore {
     await this.session.assertOwner();
     const assertMutationOwner = async () => {
       await this.session.assertOwner();
-      if (name === 'READY') await this.assertReviewed?.();
       if (this.routeRun) {
         if (name === 'manifest.json' || name === 'READY')
           await this.routeRun.verify('release', await this.approvedCheckpoint());
         else await this.routeRun.verify('stage');
       }
+      if (this.setup.reviewedEditorial?.machineDraft || name === 'READY') await this.assertReviewed?.();
     };
     if (this.routeRun) await assertMutationOwner();
     try {
@@ -362,6 +362,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
       if (routeRun) {
         const checkpoint = { intakeDigest: recorded.intakeDigest, manifest: recorded.manifest, decision: recorded.decision };
         await routeRun.verify('pin', checkpoint);
+        if (machine) await assertReviewed?.();
         await routeRun.commit(checkpoint);
       } else {
         await journey.recoverTrustedReady(recorded);
@@ -412,6 +413,7 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
         await assertReviewed?.();
         await store.snapshot();
         await session.assertOwner();
+        if (machine) await assertReviewed?.();
         await session.record({ ...checkpoint, key, setupDigest });
         await session.assertOwner();
       },
@@ -431,6 +433,9 @@ export async function prepareTrustedReady(approvedSetup: ReadySetup, deps: Produ
   return deps.exclusive(key, async session => {
     if (packageMode === 'legacy-v1') return run(session);
     if (!deps.routing) throw new Error('Route-aware setup requires routing services');
-    return deps.routing.withPreparation(setup, () => session.assertOwner(), routeRun => run(session, routeRun));
+    return deps.routing.withPreparation(setup, async () => {
+      await session.assertOwner();
+      if (machine) await deps.assertMachineDraftCurrent!();
+    }, routeRun => run(session, routeRun));
   });
 }

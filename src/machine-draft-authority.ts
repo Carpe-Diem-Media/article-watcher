@@ -3,9 +3,12 @@ import { canonicalJson, sha256 } from './routing/canonical';
 import { parseAdvertorial } from './article-content';
 import { copyTransformInputs } from './editorial-transform';
 import { isCanonicalPromotionUrl, parsePromotionCtaLines } from './promo-cta';
-import { createFolderEditorialPreparation, type FolderEditorialDependencies, type FolderEditorialProposal } from './folder-editorial';
+import { createFolderEditorialPreparation, machineEditorialValidationRevision, type FolderEditorialDependencies, type FolderEditorialProposal } from './folder-editorial';
 import { reviewedReadyCandidate } from './reviewed-ready';
 import type { PackageRoute } from './routing/route-package';
+import type { MachineReleaseProvenance } from './local-article-journey';
+import type { Binding } from './editorial-transform';
+import type { DiscoveredJob } from './routed-job-discovery';
 import type { ReadySetup } from './trusted-ready';
 
 const draftEffects = ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const;
@@ -130,10 +133,15 @@ async function assertStandingPolicy(policy: StandingMachineDraftPolicy, readCurr
 /** Compose the existing read-only discovery and proposal loader from protected standing settings. */
 export function createStandingMachineEditorial(
   policy: StandingMachineDraftPolicy, readCurrent: StandingPolicyReader, now: () => number,
-  deps: Omit<FolderEditorialDependencies, 'assertCurrent' | 'authority' | 'authorizeReview' | 'mode'>,
+  deps: Omit<FolderEditorialDependencies, 'assertCurrent' | 'authority' | 'authorizeReview' | 'mode' | 'propose'> & {
+    model: { revision: string; propose: FolderEditorialDependencies['propose'] };
+  },
 ) {
   const standing = structuredClone(policy);
   const { target, companies } = deps.discover;
+  const { revision: modelRevision, propose } = deps.model;
+  if (modelRevision !== standing.modelRevision || standing.validationRevision !== machineEditorialValidationRevision)
+    throw new Error('AI_DRAFT_EXECUTION_REVISION_MISMATCH');
   if (deps.discover.rootId !== standing.rootId || companies.length !== 1 ||
       companies[0].company !== standing.company || companies[0].companyId !== standing.companyId ||
       companies[0].rawParentId !== standing.rawParentId || target.tenant !== standing.destination.tenant ||
@@ -143,8 +151,8 @@ export function createStandingMachineEditorial(
     if (company !== standing.company) throw new Error('AI_DRAFT_AUTHORITY_DENIED');
     await assertStandingPolicy(standing, readCurrent, now, 'prepare');
   };
-  return createFolderEditorialPreparation({
-    ...deps, assertCurrent, mode: 'body-preserved-machine-draft-v1',
+  const editorial = createFolderEditorialPreparation({
+    ...deps, assertCurrent, mode: machineEditorialValidationRevision,
     async authority(job) {
       await assertCurrent(job.company);
       return { ...structuredClone(standing.editorial), destination: standing.promotionDestination,
@@ -153,14 +161,18 @@ export function createStandingMachineEditorial(
     async propose(request, signal) {
       await assertCurrent(standing.company);
       signal.throwIfAborted();
-      return deps.propose(request, signal);
+      return propose(request, signal);
     },
     authorizeReview: async () => false,
   });
+  return { ...editorial, async deriveRelease(setup: ReadySetup, route: PackageRoute, job: DiscoveredJob, binding: Binding) {
+    const proposal = await editorial.loadMachineDraft(job, binding, setup.evaluatedAt);
+    return deriveMachineDraftRelease(standing, setup, route, proposal, readCurrent, now);
+  } };
 }
 
 /** Derives job evidence from an authenticated standing policy, never an owner decision. */
-export async function deriveMachineDraftRelease(
+async function deriveMachineDraftRelease(
   policy: StandingMachineDraftPolicy,
   setup: ReadySetup,
   route: PackageRoute,
@@ -191,10 +203,13 @@ export async function deriveMachineDraftRelease(
   };
   await assertCurrent();
   reviewedReadyCandidate(setup, proposal, { binding: proposal.binding, actor: machineActor, grantDigest: approvalDigest });
-  return { provenance: { kind: grant.kind, ownerActor, machineActor, approvalReference: reference, approvalDigest },
+  const provenance: MachineReleaseProvenance = { kind: grant.kind, ownerActor, machineActor, approvalReference: reference, approvalDigest };
+  const pinnedRoute = structuredClone(route);
+  return { provenance,
     assertCurrent,
-    async assertDispatchCurrent(actual: ReadySetup, effect?: string) {
-      if (!isDeepStrictEqual(actual, pinnedSetup)) throw new Error('AI_DRAFT_BINDING_INVALID');
+    async assertDispatchCurrent(actual: ReadySetup, actualRoute: PackageRoute, persisted: MachineReleaseProvenance, effect?: string) {
+      if (!isDeepStrictEqual(actual, pinnedSetup) || !isDeepStrictEqual(actualRoute, pinnedRoute) ||
+          !isDeepStrictEqual(persisted, provenance)) throw new Error('AI_DRAFT_BINDING_INVALID');
       await assertCurrent(effect);
     },
   };

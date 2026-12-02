@@ -149,84 +149,176 @@ it('holds conflicting SEO readback before media, Teams or archive effects', () =
     expect(propose).toHaveBeenCalledTimes(1);
   }));
 
-it('derives a draft release from standing policy and dispatches without a human decision', async () => {
-  const { bindMachineDraftCopy, createStandingMachineEditorial, deriveMachineDraftRelease } = await import('../src/machine-draft-authority');
-  const { previewRoute } = await import('../src/routing/preview');
+it.each(['artifact', 'proposal', 'checkpoint', 'outstanding effect'])(
+  'runs the machine draft application through authenticated standing intake (%s)', async boundary => {
+  const { createOfflineMachineDraft } = await import('../src/offline-machine-draft');
+  const { canonicalJson, sha256 } = await import('../src/routing/canonical');
   const staging = createRoutedStagingFixture();
   await staging.withPassStore(async directory => {
     const body = 'Bring the items you want to repair.';
-    const fixture = await createPinnedRouteFixture({ slot: 'first',
+    const instructions = boundary === 'checkpoint' ? encode('Use the approved destination.') : undefined;
+    const fixture = await createPinnedRouteFixture({ slot: 'first', instructions,
+      ...(boundary === 'checkpoint' ? { plannedPublishAt: '2026-11-26T12:00:00Z' } : {}),
       articleInput: { name: 'Article.txt', bytes: encode(body), cta: [] } });
     try {
       staging.state.fixtures = [fixture];
       const { setup } = fixture;
-      const namespace = staging.graphNamespace(setup);
+      const graphScope = staging.graphNamespace(setup);
       const graph = staging.graphTransport(fixture);
-      const propose = vi.fn(async () => JSON.stringify(rewrite));
-      const standing = { reference: 'standing-campaign', ownerActor: 'fixture-owner', machineActor: 'fixture-machine',
-        company: setup.company, rootId: namespace.rootId, companyId: namespace.companyId,
-        rawParentId: setup.raw.parent, destination: setup.destination,
-        promotionDestination: 'https://example.com/range', editorial: { language: 'en' as const, houseStyle: 'Clear English',
-          configurationRevision: 'standing-campaign-v1', campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
-        modelRevision: 'injected-model',
-        validationRevision: 'body-preserved-v1', validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
+      const namespace = { tenant: setup.destination.tenant, site: setup.destination.site, drive: setup.destination.drive,
+        rootId: graphScope.rootId, companyId: graphScope.companyId, rawParentId: setup.raw.parent,
+        readyParentId: setup.ready.parent, archiveParentId: setup.destination.archiveParent };
+      const issuer = 'article-watcher-offline-fixture';
+      const payload = { issuer, reference: 'standing-campaign', revision: 'fixture-standing-v1', company: setup.company,
+        namespace, validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
+        stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
+        destinations: { wordpress: setup.destination.wpOrigin, team: setup.destination.team, channel: setup.destination.channel } };
+      const digest = await sha256(canonicalJson(payload));
+      const company = { company: setup.company, companyId: namespace.companyId, rawParentId: namespace.rawParentId,
+        enabled: true, standingGrant: { payload, digest } };
+      const policy = { reference: payload.reference, ownerActor: issuer, machineActor: 'fixture-machine',
+        parentGrantDigest: digest, company: setup.company, rootId: namespace.rootId, companyId: namespace.companyId,
+        rawParentId: namespace.rawParentId, destination: setup.destination, promotionDestination: 'https://example.com/range',
+        editorial: { language: 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1', requestedPublication: setup.plannedPublishAt,
+          campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
+        modelRevision: 'injected-model', validationRevision: 'body-preserved-machine-draft-v1',
+        validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
         effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
+      const propose = vi.fn(async () => JSON.stringify(rewrite));
       let withdrawn = false;
-      const current = async () => withdrawn ? null : standing;
-      const editorial = createStandingMachineEditorial(standing, current, () => setup.evaluatedAt, {
-        directory, discover: { target: setup.destination, rootId: namespace.rootId, graph,
-          companies: [{ company: standing.company, companyId: namespace.companyId, rawParentId: standing.rawParentId }] },
-        downloadOrigins: namespace.downloadOrigins, download: graph.download, propose,
-      });
-      const [job] = (await editorial.discover()).candidates;
-      withdrawn = true;
-      await expect(editorial.prepare(job, { now: setup.evaluatedAt })).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
-      expect(propose).not.toHaveBeenCalled();
-      withdrawn = false;
-      const proposal = await editorial.prepare(job, { now: setup.evaluatedAt });
-      if (proposal.state !== 'review_required') throw Error(proposal.code);
-      const validated = await editorial.loadMachineDraft(job, proposal.binding);
-      const { inputs, seo } = bindMachineDraftCopy(validated, { reference: standing.reference, destination: standing.promotionDestination });
-      const pin = { binding: proposal.binding, seo, articleSourceId: setup.originals[0].id, machineDraft: true as const };
-      const preview = await previewRoute({ company: setup.company, job: setup.job,
-        sourceRevision: setup.editorialRevision }, fixture.policies, fixture.intake);
-      if (preview.kind !== 'resolved') throw Error(preview.code);
-      const { kind: _kind, categoryIds: _categories, ...route } = preview;
-      const releaseSetup = { ...setup, inputs, reviewedEditorial: pin };
-      await expect(deriveMachineDraftRelease(standing, releaseSetup, route, validated, current,
-        () => standing.validUntil)).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
-      await expect(deriveMachineDraftRelease(standing, { ...releaseSetup, reviewedEditorial: { ...pin,
-        seo: { ...seo, title: 'Changed SEO' } } }, route, validated, current,
-        () => setup.evaluatedAt)).rejects.toThrow('AI_DRAFT_COPY_INVALID');
-      const release = await deriveMachineDraftRelease(standing, releaseSetup, route,
-        validated, current, () => setup.evaluatedAt);
-      fixture.pinMachineEditorial(pin, inputs, release.provenance,
-        async () => editorial.loadMachineDraft(job, proposal.binding), release.assertCurrent);
-      const created: string[] = [];
-      fixture.producer.storage = createRoutedTrustedReadyGraphStorage(setup, staging.preparationTransport(fixture, created),
-        fixture.producer.verifySetup, async () => release.assertCurrent());
-      const result = await fixture.prepare();
-      expect(created.at(-1)).toBe('READY');
-      const manifest = JSON.parse(result.manifest) as Manifest;
-      expect(manifest.approval.reviewedEditorial).toMatchObject({ version: 2,
-        machine: { actor: standing.machineActor, grantDigest: release.provenance.approvalDigest } });
+      let clock = setup.evaluatedAt;
+      let currentPolicy = policy;
+      let approvedBytes = '';
+      let wp: ReturnType<typeof harness> | undefined;
+      const { readFile, writeFile } = await import('node:fs/promises');
+      const { join } = await import('node:path');
+      const checkpointFile = join(directory, 'machine-producer-checkpoint.json');
+      const readCheckpoint = async () => {
+        try { return JSON.parse(await readFile(checkpointFile, 'utf8')); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw error;
+        }
+      };
+      const options: Parameters<typeof createOfflineMachineDraft>[0] = {
+        namespace, issuer, machineActor: policy.machineActor, readCompany: async () => ({ ...company, standingGrant: { ...company.standingGrant, withdrawn } }),
+        readPolicy: async () => currentPolicy, now: () => clock, policies: fixture.policies,
+        editorial: { directory, discover: { target: setup.destination, rootId: namespace.rootId, graph, companies: [company] },
+          downloadOrigins: graphScope.downloadOrigins, download: graph.download, model: { revision: policy.modelRevision, propose } },
+        async readCandidate(candidate, scope, assertCurrent) {
+          await assertCurrent();
+          expect(candidate.folder.id).toBe(setup.raw.id);
+          expect(scope).toEqual(namespace);
+          return { observed: await fixture.readObservedSource(), setup, namespace: graphScope };
+        },
+        producer: { ...fixture.producer, exclusive: (key, work) => fixture.producer.exclusive(key, session => work({
+          ...session, read: readCheckpoint,
+          record: async checkpoint => {
+            await session.assertOwner();
+            await writeFile(checkpointFile, JSON.stringify(checkpoint), { flag: 'wx', mode: 0o600, flush: true });
+          },
+        })) },
+        teamsCredentialReference: 'fixture-teams-credential-ref',
+        withDispatchOwner: fixture.withDispatchOwner,
+        async authorizeDispatch(entry, approval) {
+          approvedBytes = approval;
+          return { id: 'fixture-machine-dispatch', operator: setup.operator, sourceSha: setup.sourceSha,
+            approvalDigest: hash(approval), keys: [`package:${entry.setup.company}:${entry.setup.job}`],
+            validFrom: 0, expiresAt: Number.MAX_SAFE_INTEGER, effects: ['draft', 'media', 'promotion', 'teams', 'archive'] };
+        },
+        dispatch: { db: fixture.db, databaseId: setup.databaseId, sourceSha: setup.sourceSha,
+          now: () => setup.evaluatedAt, assertRouteOwner: fixture.assertRouteOwner,
+          verifyAuthority: async (approval, attempt) => {
+            expect(approval).toBe(approvedBytes);
+            expect(attempt.approvalDigest).toBe(hash(approval));
+          },
+          producer: readCheckpoint,
+          async bind(entry, guard, site) {
+            const manifest = JSON.parse((await readCheckpoint()).manifest) as Manifest;
+            const featured = manifest.featured;
+            if (!('sourceId' in featured)) throw new Error('Missing fixture image');
+            wp ??= harness(entry, { canonical: new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)),
+              webhookSha256: hash(fixtureWebhook), image: { ...featured, bytes: fixture.readyBytes.get(featured.name)! } },
+            { routeSite: site, failEffect: 'draft', beforeWrite: effect => {
+              if (boundary === 'outstanding effect' && effect === 'draft') withdrawn = true;
+            } });
+            return { ...fixture.provider, ...wp.factory(guard, guard) };
+          },
+        },
+      };
+      const app = await createOfflineMachineDraft(options, setup.job);
+      if (boundary === 'proposal') {
+        const { readdir } = await import('node:fs/promises');
+        const name = (await readdir(directory)).find(file => file.endsWith('.editorialProposal.json'))!;
+        const savedPath = join(directory, name);
+        const saved = JSON.parse(await readFile(savedPath, 'utf8'));
+        saved.report.sources[0].text = 'An invented source paragraph.';
+        saved.binding.reportHash = await sha256(canonicalJson(saved.report));
+        await writeFile(savedPath, canonicalJson(saved));
+        await expect(createOfflineMachineDraft(options, setup.job)).rejects.toThrow('stale_editorial_approval');
+        expect(fixture.readyBytes.size).toBe(0);
+        expect(propose).toHaveBeenCalledOnce();
+        return;
+      }
+      if (boundary === 'artifact') {
+        fixture.hooks.beforeReadyCreate = () => { withdrawn = true; };
+        await expect(app.prepare()).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
+        expect(fixture.readyBytes.size).toBe(0);
+        expect(await readCheckpoint()).toBeNull();
+        return;
+      }
+      fixture.hooks.beforeReadyCreate = name => { if (name === 'READY') clock = policy.validUntil; };
+      await expect(app.prepare()).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
+      expect(fixture.readyBytes.has('READY')).toBe(false);
+      const checkpoint = await readCheckpoint();
+      expect(checkpoint?.decision.provenance?.kind).toBe('owner-authorized-ai-draft-only');
+      clock = setup.evaluatedAt;
+      delete fixture.hooks.beforeReadyCreate;
+      currentPolicy = { ...policy, editorial: { ...policy.editorial, houseStyle: 'A changed version' } };
+      await expect(createOfflineMachineDraft(options, setup.job)).rejects.toThrow('stale_editorial_approval');
+      currentPolicy = policy;
+      await expect(createOfflineMachineDraft({ ...options, editorial: { ...options.editorial,
+        model: { revision: 'other-adapter', propose } } }, setup.job)).rejects.toThrow('AI_DRAFT_EXECUTION_REVISION_MISMATCH');
+      const restarted = await createOfflineMachineDraft(options, setup.job);
+      const prepared = await restarted.prepare();
+      expect(await readCheckpoint()).toEqual(checkpoint);
+      const manifest = JSON.parse(prepared.manifest) as Manifest;
+      expect(manifest.approval.reviewedEditorial).toMatchObject({ version: 2, machine: { actor: policy.machineActor } });
       expect(manifest.approval.reviewedEditorial).not.toHaveProperty('human');
       expect(manifest.originals.find(original => original.name === 'Article.txt')?.sha256).toBe(hash(body));
       expect(manifest.featured).toMatchObject({ sourceId: fixture.setup.originals[1].id });
-      expect(parseAdvertorial(proposal.candidate.article).sections[0].paragraphs).toEqual([body]);
-      const { provider, deps } = dispatchReviewed(fixture, result, manifest, proposal.candidate.article, { failEffect: 'draft' });
-      const guarded = { ...deps, supervisedRelease: release.provenance,
-        assertMachineDraftCurrent: release.assertDispatchCurrent };
-      await expect(fixture.dispatch(guarded)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
-      expect(provider.submittedSeo()).toEqual({ seoTitle: seo.title, description: seo.description, focusKeyword: seo.focusKeyword });
-      const state = await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state');
-      expect(state).toBe('awaiting_editor');
-      const writes = provider.writes();
+      if (instructions) {
+        expect(manifest.originals.find(original => original.name === 'Client instructions.txt')?.sha256)
+          .toBe(hash(instructions));
+        expect(manifest.publication).toEqual({ requested: setup.plannedPublishAt, exception: null });
+      }
+      expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name))).sections[0].paragraphs)
+        .toEqual([body]);
       withdrawn = true;
-      await expect(fixture.dispatch(guarded)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
-      expect(provider.writes()).toBe(writes);
+      await expect(restarted.dispatch(prepared)).rejects.toThrow('AI_DRAFT_AUTHORITY_DENIED');
+      expect(wp?.writes() ?? 0).toBe(0);
+      withdrawn = false;
+      if (boundary === 'outstanding effect') {
+        const outcome = await restarted.dispatch(prepared).catch(() => null);
+        expect(outcome).not.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        expect(wp?.writes()).toBe(1);
+        expect(fixture.effects().archive).toBe(0);
+        withdrawn = false;
+        await expect(restarted.dispatch(prepared)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+        expect(wp?.writes()).toBe(1);
+        return;
+      }
+      await expect(restarted.dispatch(prepared)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect(wp!.submittedSeo()).toEqual({ seoTitle: rewrite.seo.title, description: rewrite.seo.description,
+        focusKeyword: rewrite.seo.focusKeyword });
+      expect(await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('awaiting_editor');
+      const writes = wp!.writes();
+      withdrawn = true;
+      await expect(restarted.dispatch(prepared)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+      expect(wp!.writes()).toBe(writes);
       expect(fixture.effects().archive).toBe(1);
+      expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);
       expect(propose).toHaveBeenCalledOnce();
     } finally { await fixture.close(); }
   });
-}, 30_000);
+}, 60_000);

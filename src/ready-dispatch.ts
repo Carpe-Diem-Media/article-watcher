@@ -139,7 +139,8 @@ export interface Dependencies {
   terminalOnly?: true;
   recoveryAdmissionOnly?: true;
   supervisedRelease?: MachineReleaseProvenance;
-  assertMachineDraftCurrent?(setup: ReadySetup, effect?: Effect): Promise<void>;
+  assertMachineDraftCurrent?(setup: ReadySetup, route: NonNullable<Awaited<ReturnType<RoutePackages['readPinned']>>>,
+    provenance: MachineReleaseProvenance, effect?: Effect): Promise<void>;
   /** Check the externally fenced dispatch owner of this approved v2 job. */
   assertRouteOwner?(key: string): Promise<void>;
 }
@@ -214,7 +215,14 @@ export async function dispatchReadyPair(approval: string, authorization: Attempt
     await deps.verifyAuthority(approval, structuredClone(attempt), key, effect);
     if (!readOnly && deps.supervisedRelease?.kind === 'owner-authorized-ai-draft-only') {
       requireMatch(singleton && !!deps.assertMachineDraftCurrent, 'Current machine draft authority required');
-      await deps.assertMachineDraftCurrent!(structuredClone(entries[0].setup), effect);
+      const { setup, manifestDigest } = entries[0];
+      const journal = await deps.producer(keys[0]);
+      const persisted = journal?.decision.provenance;
+      requireMatch(journal && hash(journal.manifest) === manifestDigest &&
+        persisted && isDeepStrictEqual(persisted, deps.supervisedRelease), 'Machine draft provenance changed');
+      const pinned = await routing!.readPinned(setup, manifestDigest);
+      requireMatch(pinned, 'Missing machine draft route');
+      await deps.assertMachineDraftCurrent!(structuredClone(setup), pinned, persisted, effect);
     }
     if (effect) requireMatch(attempt.effects.includes(effect), 'Operation is outside execution approval');
     if (!readOnly && (singleton || effect || !key)) checkAttemptWindow();

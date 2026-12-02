@@ -69,17 +69,28 @@ export function reviewedReadyCandidate(setup: ReadySetup, proposal: FolderEditor
   return { evidence, article: candidate.article, report: canonicalJson(report) };
 }
 
+function validEvidenceShape(evidence: ReviewedReadyEvidence) {
+  if (!evidence || typeof evidence !== 'object') return false;
+  if (evidence.version === 1)
+    return !('machine' in evidence) && !!evidence.human?.binding && evidence.human.action === 'approve';
+  if (evidence.version === 2)
+    return !('human' in evidence) && !!evidence.machine?.binding &&
+      typeof evidence.machine.actor === 'string' && !!evidence.machine.actor.trim() &&
+      /^[a-f0-9]{64}$/.test(evidence.machine.grantDigest);
+  return false;
+}
+
 export function verifyReviewedReadyBytes(evidence: ReviewedReadyEvidence, article: string, report: string) {
+  if (!validEvidenceShape(evidence)) throw new Error('Invalid reviewed editorial evidence');
   const binding = evidence.version === 2 ? evidence.machine.binding : evidence.human.binding;
-  if ((evidence.version === 1 && evidence.human.action !== 'approve') ||
-      binding.candidateHash !== digest(canonicalJson({ article, seo: evidence.seo, publication: evidence.publication })) ||
+  if (binding.candidateHash !== digest(canonicalJson({ article, seo: evidence.seo, publication: evidence.publication })) ||
       binding.reportHash !== digest(report))
     throw new Error('Reviewed editorial byte evidence changed');
 }
 
 export function matchesReviewedReadyPin(setup: ReadySetup, evidence: ReviewedReadyEvidence | undefined) {
   if (!setup.reviewedEditorial) return evidence === undefined;
-  if (!evidence || (setup.reviewedEditorial.machineDraft ? evidence.version !== 2 :
+  if (!evidence || !validEvidenceShape(evidence) || (setup.reviewedEditorial.machineDraft ? evidence.version !== 2 :
       evidence.version !== 1 || evidence.human?.action !== 'approve' || evidence.human.actor !== setup.editor)) return false;
   const binding = evidence.version === 2 ? evidence.machine.binding : evidence.human.binding;
   return isDeepStrictEqual(binding, setup.reviewedEditorial.binding) &&

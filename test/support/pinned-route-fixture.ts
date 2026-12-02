@@ -481,18 +481,14 @@ export async function createPinnedRouteFixture(options?: {
       producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
       producer.review = async () => { throw new Error('Reviewed proposals must not request a second editorial decision'); };
     },
-    pinMachineEditorial(pin: NonNullable<ReadySetup['reviewedEditorial']>, inputs: ReadySetup['inputs'],
-      provenance: NonNullable<ProducerDependencies['machineReleaseProvenance']>,
-      load: NonNullable<ProducerDependencies['loadMachineEditorial']>, assertCurrent: () => Promise<void>) {
-      setup.inputs = structuredClone(inputs);
-      setup.reviewedEditorial = structuredClone(pin);
-      Object.assign(approvedSetup, structuredClone(setup));
-      routeAuthority.machineReleaseProvenance = provenance;
-      producer.machineReleaseProvenance = provenance;
-      producer.loadMachineEditorial = load;
-      producer.assertMachineDraftCurrent = assertCurrent;
-      producer.verifyReviewedRelease = async decision => { candidateDecision = structuredClone(decision); };
-      producer.review = async () => { throw new Error('Machine release must not request an editor decision'); };
+    readObservedSource: intake.readSource,
+    async withDispatchOwner<T>(key: string, work: () => Promise<T>) {
+      if (key !== articleKey || routeBusy) throw new Error('Fixture route owner unavailable');
+      routeBusy = true;
+      try { return await work(); } finally { routeBusy = false; }
+    },
+    assertRouteOwner: async (key: string) => {
+      if (!routeBusy || key !== articleKey) throw new Error('Route owner assertion failed');
     },
     provider,
     readyBytes,
