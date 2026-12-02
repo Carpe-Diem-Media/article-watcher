@@ -1,6 +1,7 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { createFolderEditorialPreparation, type FolderEditorialDependencies } from '../src/folder-editorial';
 import { parseAdvertorial } from '../src/article-content';
@@ -351,8 +352,30 @@ it('reconsiders a locally budget-deferred proposal without spending the provider
 
 it('uses the same six synthetic evaluation fixtures and stops authoritative conflicts before inference', async () => {
   const { evaluationArticles } = await import('./workers-ai-evaluation-fixtures');
-  for (const sample of evaluationArticles) {
-    await fixture(sample.language, async ({ deps, files, discover }) => {
+  const bindingPath = process.env.VAW28_SYNTHETIC_EVALUATION_BINDING;
+  const selectedCase = process.env.VAW28_SYNTHETIC_CASE ?? 'en-quote';
+  let runtime: { directory: string; adapter: ReturnType<typeof import('../src/workers-ai-editorial').createWorkersAiEditorial> } | undefined;
+  if (bindingPath) {
+    if (process.env.CI || !isAbsolute(bindingPath) || await realpath(bindingPath) !== bindingPath)
+      throw new Error('Synthetic inference requires an explicit private local binding');
+    const info = await lstat(bindingPath);
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600)
+      throw new Error('Synthetic inference requires a mode-0600 binding owned by the operator');
+    const { budget, ...inference } = (await import(/* @vite-ignore */ pathToFileURL(bindingPath).href)).default as
+      Omit<import('../src/workers-ai-editorial').WorkersAiOptions, 'reserve' | 'transport'> & {
+        budget: Parameters<typeof import('../src/workers-ai-budget').createWorkersAiBudget>[0];
+      };
+    const { createWorkersAiBudget } = await import('../src/workers-ai-budget');
+    const { createWorkersAiEditorial } = await import('../src/workers-ai-editorial');
+    runtime = { directory: budget.directory, adapter: createWorkersAiEditorial({
+      account: inference.account, token: inference.token, model: inference.model,
+      reserve: createWorkersAiBudget(budget),
+    }) };
+  }
+  const samples = runtime ? evaluationArticles.filter(sample => sample.id === selectedCase) : evaluationArticles;
+  expect(samples.length).toBeGreaterThan(0);
+  for (const sample of samples) {
+    const evaluate = async ({ deps, files, discover }: ReturnType<typeof setup>) => {
       files[0].bytes = encoder.encode(sample.article);
       if (sample.instructions) files.push({
         id: 'instructions', name: 'Client instructions.txt', bytes: encoder.encode(sample.instructions), eTag: 'v1',
@@ -373,15 +396,22 @@ it('uses the same six synthetic evaluation fixtures and stops authoritative conf
           return { ...established, campaign: sample.campaign === 'conflict' ? { status: 'conflict' }
             : { status: 'verified', facts: [], protectedLiterals: sample.id.endsWith('-quote') ? ['R250'] : [] } };
         },
+        ...runtime?.adapter,
       });
-      const result = await editor.prepare(await discover(), { now });
+      const result = await editor.prepare(await discover(), { now: runtime ? Date.now() : now });
+      if (runtime) {
+        console.log(JSON.stringify({ sample: sample.id, state: result.state,
+          ...(result.state === 'review_required' ? { binding: result.binding } : { code: result.code }) }));
+      }
       if (sample.campaign === 'conflict') {
         expect(result).toMatchObject({ state: 'held', code: 'campaign_facts_conflict' });
         expect(propose).not.toHaveBeenCalled();
       } else {
         if (result.state !== 'review_required') throw new Error(sample.id + ' ' + result.code);
-        expect(propose).toHaveBeenCalledOnce();
+        expect(propose).toHaveBeenCalledTimes(runtime ? 0 : 1);
       }
-    });
+    };
+    if (runtime) await evaluate(setup(runtime.directory, sample.language));
+    else await fixture(sample.language, evaluate);
   }
-});
+}, 110_000);

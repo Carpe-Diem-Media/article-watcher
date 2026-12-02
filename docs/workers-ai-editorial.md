@@ -47,7 +47,18 @@ npm run test:offline -- --run test/folder-editorial.node.spec.ts -t 'six synthet
 
 Start a live compatibility run only after the plan, model rights and fresh
 account-wide metering are verified. Reuse the same durable proposal directory
-and synthetic fixture inputs. Record the exact model, proposal binding,
+and synthetic fixture inputs. For one authorized live compatibility check, set
+`VAW28_SYNTHETIC_EVALUATION_BINDING` to an absolute, canonical path to an
+operator-owned mode-0600 .mjs file. The module exports a default object with
+`account`, `token`, `model` and `budget`. The budget object supplies
+`directory`, `dailyNeurons`, `reserveForOtherUsage` and the verified
+`readAccountUsage` callback. The harness refuses this binding in CI. Set
+`VAW28_SYNTHETIC_CASE` to one fixture ID. The default is `en-quote`.
+Run the same command above. The harness admits only the selected synthetic
+article, reports its binding and stores the proposal and metering evidence
+in the private directory. A repeat with unchanged inputs reuses the proposal.
+
+Record the exact model, proposal binding,
 elapsed time, reported tokens and Neuron estimate. The two authoritative
 conflicts should hold without inference. Blind the four remaining outputs for
 editorial review. Reject changed facts or protected quotes, invalid schemas,
