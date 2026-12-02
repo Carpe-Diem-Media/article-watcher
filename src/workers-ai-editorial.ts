@@ -81,7 +81,7 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
   const base = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/ai';
   const url = base + (rates.gpt ? '/v1/chat/completions' : '/run/' + model);
   return {
-    modelRevision: JSON.stringify({ account, model, adapter: 1, promptRevision, languageProfiles, outputTokens, deadlineMs }),
+    modelRevision: JSON.stringify({ account, model, adapter: model === '@cf/openai/gpt-oss-20b' ? 2 : 1, promptRevision, languageProfiles, outputTokens, deadlineMs }),
     deadlineMs,
     async admit(request) {
       const messages = [
@@ -147,7 +147,9 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
         const choice = object(result.choices[0]);
         if (choice.finish_reason === 'length') fail('model_truncated');
         const message = object(choice.message);
-        if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' || message.tool_calls || message.function_call || message.refusal)
+        const tools = message.tool_calls;
+        if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' ||
+            (tools != null && (!Array.isArray(tools) || tools.length > 0)) || message.function_call || message.refusal)
           fail('model_invalid_envelope');
         object(parse(message.content));
         if (reservation) {

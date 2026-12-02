@@ -98,3 +98,14 @@ it('aborts a timed-out inference and makes no fallback request', async () => {
   expect(aborted).toHaveBeenCalledOnce();
   expect(transport).toHaveBeenCalledOnce();
 });
+
+it('accepts empty tool metadata from GPT-OSS 20B and rejects actual calls', async () => {
+  const response = (tool_calls: unknown[]) => ({
+    choices: [{ message: { content: '{"version":2}', tool_calls, function_call: null, refusal: null }, finish_reason: 'stop' }],
+  });
+  const { adapter, transport } = fixture('@cf/openai/gpt-oss-20b', response([]));
+  const signal = new AbortController().signal;
+  await expect((await adapter.admit(request))(request, signal)).resolves.toBe('{"version":2}');
+  transport.mockResolvedValueOnce(Response.json(response([{ type: 'function' }])));
+  await expect((await adapter.admit(request))(request, signal)).rejects.toMatchObject({ code: 'model_invalid_envelope' });
+});
