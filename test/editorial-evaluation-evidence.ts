@@ -13,7 +13,7 @@ export function evaluationRequestEvidence(body: string) {
   const example = lastLine?.startsWith('{"id":"VEI-') ? JSON.parse(lastLine) : undefined;
   const selection = assembleResearchEditorialContext({ prompt: '', profile: data.profile, sources: data.sources });
   return { requestSha256: digest(body), model: request.model, reasoning: request.reasoning_effort,
-    language: data.profile.language, template: 'promotional-article', templateVersion: '0.1.0',
+    language: data.profile.language, template: 'promotional-article', templateVersion: '0.1.1',
     example: example ? { id: example.id, version: example.version, renderedSha256: digest(lastLine!) } : null,
     exampleIncluded: !!example, exampleOmittedForSize: !example && selection.system !== selection.systemWithoutExample, sourceCount: data.sources.length };
 }

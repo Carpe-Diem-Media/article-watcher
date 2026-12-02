@@ -1,4 +1,6 @@
-# Promotional article template — v0.1.0
+# Promotional article template — v0.1.1
+
+Experimental v0.1.1: Use descriptive headline, summary, CTA and SEO, including the focus keyword. Keep prices, discounts, free-admission and commercial eligibility claims in the body only. Retain their complete source clauses verbatim. For informational destinations invite readers to learn more; do not imply bookings, sales, walk-ins or registration.
 
 Choose ONE primary editorial shape; do not force all shapes into every article.
 

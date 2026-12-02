@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "status": "provisional",
   "warning": "Original fictional teaching records. Do not use any example text as authority for a live article. Example-local refs must never appear as current source IDs. Not editor-approved.",
   "examples": [
     {
       "id": "VEI-AF-001",
-      "version": 1,
+      "version": 2,
       "status": "provisional",
       "origin": "synthetic_original",
       "language": "af",
@@ -58,7 +58,7 @@
         },
         "seo": {
           "title": "Keramiekdemonstrasie by Sederateljee",
-          "description": "Lees meer oor Sederateljee se keramiekdemonstrasie. Toegang tot die demonstrasie kos R180 per persoon.",
+          "description": "Lees meer oor Sederateljee se keramiekdemonstrasie.",
           "focusKeyword": "keramiekdemonstrasie"
         },
         "refs": [
@@ -284,7 +284,7 @@
     },
     {
       "id": "VEI-EN-001",
-      "version": 1,
+      "version": 2,
       "status": "provisional",
       "origin": "synthetic_original",
       "language": "en",
@@ -336,7 +336,7 @@
         },
         "seo": {
           "title": "Pottery demonstration at the Fern Room",
-          "description": "Read more about the Fern Room’s pottery demonstration. Admission to the demonstration costs R160 per person.",
+          "description": "Read more about the Fern Room’s pottery demonstration.",
           "focusKeyword": "pottery demonstration"
         },
         "refs": [

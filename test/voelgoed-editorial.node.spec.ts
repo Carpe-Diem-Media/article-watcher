@@ -32,11 +32,24 @@ it('loads the provisional research package without injecting holdouts or rejecte
   const { assembleResearchEditorialContext, researchEditorialRevision } = await import('../src/voelgoed-editorial');
   const context = assembleResearchEditorialContext({ prompt: 'Protocol', profile: { language: 'af', houseStyle: 'Plain' },
     sources: [{ kind: 'article', text: 'Die kaartjie kos R250.' }] });
-  expect(researchEditorialRevision).toMatch(/0\.1\.0.*[a-f0-9]{64}/);
+  expect(researchEditorialRevision).toMatch(/0\.1\.1.*[a-f0-9]{64}/);
   expect(context.system).toContain('VEI-AF-001');
   expect(context.system).not.toContain('VEI-EN-');
   expect(context.system).not.toContain('H-AF-');
   expect(context.system).not.toContain('rejected_excerpt');
   expect(context.user).not.toContain('Sederateljee');
   expect(context.systemWithoutExample).not.toContain('VEI-AF-001');
+});
+
+it.each(['af', 'en'] as const)('uses body-only price guidance and a matching %s example', async language => {
+  const { assembleResearchEditorialContext } = await import('../src/voelgoed-editorial');
+  const context = assembleResearchEditorialContext({ prompt: 'Protocol', profile: { language, houseStyle: 'Plain' },
+    sources: [{ kind: 'article', text: 'R250' }] });
+  expect(context.systemWithoutExample).toContain('commercial eligibility claims in the body only');
+  const example = JSON.parse(context.system.split('\n').at(-1)!);
+  expect(example.id).toBe('VEI-' + language.toUpperCase() + '-001');
+  expect(example.version).toBe(2);
+  const { sections, ...fields } = example.preferred_proposal;
+  expect(JSON.stringify(sections)).toMatch(/R\d/);
+  expect(JSON.stringify(fields)).not.toMatch(/R\d/);
 });
