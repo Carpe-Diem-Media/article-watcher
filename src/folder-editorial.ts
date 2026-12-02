@@ -68,6 +68,8 @@ export const machineEditorialValidationRevision = 'body-preserved-machine-draft-
 
 export interface FolderEditorialDependencies {
   directory: string;
+  selectedJob?: string;
+  expectedSourceDigest?: string;
   mode?: typeof machineEditorialValidationRevision;
   discover: { target: Discovery[0]; rootId: Discovery[1]; companies: Discovery[2]; graph: Discovery[3] };
   assertCurrent(company: string): Promise<void>;
@@ -75,7 +77,7 @@ export interface FolderEditorialDependencies {
   download: typeof fetch;
   authority(job: DiscoveredJob, files: readonly VerifiedFile[]): Promise<EditorialAuthority>;
   propose?(request: ModelRequest, signal: AbortSignal): Promise<unknown>;
-  admit?(request: ModelRequest): Promise<NonNullable<FolderEditorialDependencies['propose']>>;
+  admit?(request: ModelRequest, context: { company: string; job: string; revision: string; claim: string }): Promise<NonNullable<FolderEditorialDependencies['propose']>>;
   deadlineMs?: number;
   authorizeReview(decision: Binding & { actor: string; action: 'approve' | 'reject' }): Promise<boolean>;
 }
@@ -188,7 +190,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       if (init?.method && init.method !== 'GET') throw new Error('Editorial discovery is read-only');
       return deps.discover.graph.request(input, init);
     },
-  }, deps.assertCurrent, 'editorial-proposal');
+  }, deps.assertCurrent, 'editorial-proposal', deps.selectedJob);
 
   async function snapshot(job: DiscoveredJob) {
     const { target, companies, graph, rootId } = deps.discover;
@@ -258,6 +260,10 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
     const originals = await Promise.all(job.originals.map(async file => ({
       ...file, sha256: await sha256(files.find(item => item.id === file.id)!.bytes),
     })));
+    if (deps.expectedSourceDigest)
+      demand(await sha256(canonicalJson({ folder: job.folder.id,
+        originals: originals.map(({ id, name, sha256 }) => ({ id, name, sha256 })).sort((a, b) => a.id.localeCompare(b.id)),
+      })) === deps.expectedSourceDigest, 'synthetic_source_mismatch');
     const revision = await sha256(canonicalJson({ version, prompt: requestPrompt, schema: folderEditorialSchema,
       job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };
@@ -327,7 +333,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
         if (await store.readStaged(scope, 'editorialClaim'))
           return await read(scope) ?? { state: 'held', code: 'editorial_claim_exists' };
         demand((await snapshot(job)).revision === revision, 'editorial_input_changed');
-        try { propose = await deps.admit(request); }
+        try { propose = await deps.admit(request, { company: job.company, job: job.job, revision, claim: scope }); }
         catch (error) {
           if (error instanceof TransformIssue && error.code.startsWith('budget_'))
             return { state: 'deferred', code: error.code };

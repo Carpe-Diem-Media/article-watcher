@@ -1,3 +1,5 @@
+import { createRoutedPassStore } from './routed-pass-store';
+import { sha256 } from './routing/canonical';
 import { TransformIssue } from './editorial-transform';
 import type { FolderEditorialDependencies } from './folder-editorial';
 
@@ -17,6 +19,7 @@ export interface InferenceUsage {
 }
 
 export interface InferenceReservation {
+  id?: string;
   assertCurrent(): void;
   recordUsage(usage: InferenceUsage): Promise<void>;
 }
@@ -26,6 +29,7 @@ export interface WorkersAiOptions {
   token: string;
   model: typeof workersAiEditorialModel;
   transport?: typeof fetch;
+  evidenceDirectory?: string;
   beforeSubmit?(): Promise<void>;
   reserve(account: string, neurons: number): Promise<InferenceReservation>;
 }
@@ -71,10 +75,12 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
   if (model !== workersAiEditorialModel) fail('model_unsupported');
   const url = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/ai/v1/chat/completions';
   const reasoningEffort = 'medium';
+  const revision = JSON.stringify({ account, model, adapter: 'workers-ai-exact-body-v1', reasoningEffort, outputTokens, deadlineMs });
+  const evidence = options.evidenceDirectory && createRoutedPassStore(options.evidenceDirectory);
   return {
-    revision: JSON.stringify({ account, model, adapter: 'workers-ai-exact-body-v1', reasoningEffort, outputTokens, deadlineMs }),
+    revision,
     deadlineMs,
-    async admit(request) {
+    async admit(request, context) {
       const body = JSON.stringify({
         model, max_completion_tokens: outputTokens, reasoning_effort: reasoningEffort, stream: false,
         messages: [{ role: 'system', content: request.prompt },
@@ -92,9 +98,22 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
       let used = false;
       return async (_request, signal) => {
         if (used || signal.aborted) fail('model_reservation_unavailable');
-        await options.beforeSubmit?.();
+        if (evidence) {
+          if (!reservation.id || !await evidence.create(context.claim, 'inferenceRequest', {
+            ...context, model, revision, requestHash: await sha256(body), reservation: reservation.id,
+          })) fail('model_usage_evidence_unavailable');
+        }
+        try { await options.beforeSubmit?.(); }
+        catch {
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', { outcome: 'unsubmitted_authority_denied' });
+          fail('model_unsubmitted_authority_denied');
+        }
         if (used || signal.aborted) fail('model_reservation_unavailable');
-        reservation.assertCurrent();
+        try { reservation.assertCurrent(); }
+        catch (error) {
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', { outcome: 'unsubmitted_reservation_expired' });
+          throw error;
+        }
         const start = performance.now();
         used = true;
         let response: Response;
@@ -102,9 +121,11 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
           response = await transport(url, { method: 'POST', redirect: 'error', signal, body,
             headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' } });
         } catch {
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', { outcome: 'uncertain' });
           return fail(signal.aborted ? 'model_timeout' : 'model_outcome_uncertain', true);
         }
         if (!response.ok) {
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', { outcome: 'provider_rejected', status: response.status });
           let codes: Set<number> = new Set();
           try {
             const error = object(parse(await readBounded(response)));
@@ -121,8 +142,28 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
           fail('model_configuration');
         }
         let envelope: Record<string, unknown>;
-        try { envelope = object(parse(await readBounded(response))); }
+        try {
+          const raw = await readBounded(response);
+          try { envelope = object(parse(raw)); }
+          catch (error) {
+            if (evidence) await evidence.create(context.claim, 'inferenceResponse', {
+              outcome: 'invalid_envelope', responseHash: await sha256(raw),
+            });
+            throw error;
+          }
+          const choices = envelope.choices;
+          const content = Array.isArray(choices) ? choices[0]?.message?.content : undefined;
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', {
+            outcome: 'received', responseHash: await sha256(raw),
+            ...(typeof content === 'string' && { output: content.replaceAll(token, '[redacted]')
+              .replace(/https?:[^\s"<>]+/gi, '[redacted URL]')
+              .replace(/(?:authorization|bearer)[^\n,}]+/gi, '[redacted authorization]') }),
+          });
+        }
         catch (error) {
+          if (evidence) await evidence.create(context.claim, 'inferenceResponse', {
+            outcome: error instanceof TransformIssue ? error.code : 'uncertain_response',
+          });
           if (error instanceof TransformIssue) throw error;
           return fail(signal.aborted ? 'model_timeout' : 'model_outcome_uncertain', true);
         }
@@ -135,7 +176,6 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
         if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' ||
             (tools != null && (!Array.isArray(tools) || tools.length > 0)) || message.function_call || message.refusal)
           fail('model_invalid_envelope');
-        object(parse(message.content));
         if (reservation) {
           const raw = result.usage as Record<string, unknown> | undefined;
           const details = raw?.completion_tokens_details as Record<string, unknown> | undefined;
@@ -155,6 +195,7 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
             });
           } catch { fail('model_usage_evidence_unavailable'); }
         }
+        object(parse(message.content));
         return message.content;
       };
     },

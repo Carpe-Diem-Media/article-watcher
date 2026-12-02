@@ -86,6 +86,7 @@ export function createWorkersAiBudget(options: BudgetOptions) {
       await rmdir(lock);
     }
     return {
+      id: scope,
       assertCurrent() {
         const submittedAt = now();
         if (submittedAt < current || submittedAt - usage.observedAt > 60_000 ||

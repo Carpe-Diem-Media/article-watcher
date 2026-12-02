@@ -123,7 +123,7 @@ export function createRoutedNamespaceRead(target: Pick<ReadySetup['destination']
 
 export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal') {
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string) {
   const companyNames = new Set(configured.map(item => item.company));
   const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
   const graph = new GraphRead(source.request);
@@ -157,6 +157,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
       for (const folder of folders) {
         const job = typeof folder.name === 'string' ? folder.name : '';
         const canonical = job.toLowerCase();
+        if (selectedJob !== undefined && canonical !== selectedJob) continue;
         const key = validJobSegment(canonical) ? preparedArticleKey(company, canonical) : null;
         function hold(reason: string) {
           const identity = key ?? JSON.stringify([company, folder.id]);

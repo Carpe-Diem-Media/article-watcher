@@ -160,9 +160,9 @@ export function createStandingMachineEditorial(
       return { ...structuredClone(standing.editorial), destination: standing.promotionDestination,
         configurationRevision: await sha256(canonicalJson(standing)) };
     },
-    ...(admit ? { async admit(request) {
+    ...(admit ? { async admit(request, context) {
       await assertCurrent(standing.company);
-      const infer = await admit(request);
+      const infer = await admit(request, context);
       return async (currentRequest, signal) => {
         await assertCurrent(standing.company);
         signal.throwIfAborted();

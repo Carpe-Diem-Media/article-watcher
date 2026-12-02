@@ -51,6 +51,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
     job: string;
     machineActor: string;
     policyDigest: string;
+    sourceDigest: string;
     account: string;
     model: '@cf/openai/gpt-oss-120b';
     budgetDirectory: string;
@@ -100,6 +101,10 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
     const continuation = record.continuation;
     const machine = record.machineDraftTest;
     if (machine !== undefined) {
+      const day = Date.parse(machine.utcDay + 'T00:00:00Z');
+      if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== machine.utcDay ||
+          record.validFrom < day || record.validUntil > day + 86_400_000 ||
+          record.validUntil - record.validFrom > 3_600_000 || !isDigest(machine.sourceDigest)) throw Error();
       const chosen = companies.find(company => company.company === machine.company);
       if (historical || continuation || machine.mode !== machineDraftTestMode || !chosen?.enabled || !chosen.handoff ||
           !/^vaw-58-test-[a-z0-9-]{1,60}$/.test(machine.job) || !present(machine.machineActor) ||

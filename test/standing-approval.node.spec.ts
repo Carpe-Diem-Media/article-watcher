@@ -135,9 +135,15 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
     const machineRecord: StandingApproval = { ...record, machineDraftTest: {
       mode: machineDraftTestMode, company: record.companies[0].company, job: 'vaw-58-test-fixture',
       machineActor: 'fixture-machine', account: 'a'.repeat(32), model: '@cf/openai/gpt-oss-120b',
-      policyDigest: 'b'.repeat(64), budgetDirectory: directory, utcDay: new Date().toISOString().slice(0, 10),
+      policyDigest: 'b'.repeat(64), sourceDigest: 'c'.repeat(64), budgetDirectory: directory, utcDay: new Date().toISOString().slice(0, 10),
       dailyNeurons: 1_500, reserveForOtherUsage: 0,
     } };
+    for (const utcDay of ['2026-02-30', '2000-01-01']) {
+      expect(await invoke({ ...machineRecord, machineDraftTest: { ...machineRecord.machineDraftTest!, utcDay } }, [1, 1], {}))
+        .toMatchObject({ code: 1, status: 'BLOCKED', failedPhase: 'authority' });
+    }
+    expect(await invoke({ ...machineRecord, validUntil: machineRecord.validFrom + 3_600_001 }, [1, 1], {}))
+      .toMatchObject({ code: 1, status: 'BLOCKED', failedPhase: 'authority' });
     expect(await invoke(machineRecord, [1, 1], {})).toMatchObject({
       code: 1, status: 'BLOCKED', failedPhase: 'machine-draft-test',
     });

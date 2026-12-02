@@ -24,7 +24,7 @@ const output = { version: 2, headline: 'Prepare for the workshop', summary: 'Kno
   seo: { title: 'Workshop guide', description: 'What to bring to the workshop.', focusKeyword: 'workshop guide' },
   refs: [0], uncertainties: [] };
 
-it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
+it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdrawal'] as const)(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
@@ -37,7 +37,15 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
         const { setup } = fixture;
         const { company, job, destination } = setup;
         const graphScope = staging.graphNamespace(setup);
-        const graph = staging.graphTransport(fixture);
+        const transportGraph = staging.graphTransport(fixture);
+        const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
+          const path = new URL(String(input)).pathname;
+          expect(path).not.toContain('/items/sibling-test-folder/');
+          const response = await transportGraph.request(input, init);
+          if (!path.endsWith('/items/' + setup.raw.parent + '/children')) return response;
+          const result = await response.json() as { value: Record<string, unknown>[] };
+          return Response.json({ value: [...result.value, { ...result.value[0], id: 'sibling-test-folder', name: 'another-job' }] });
+        } };
         const namespace = { tenant: destination.tenant, site: destination.site, drive: destination.drive,
           rootId: graphScope.rootId, companyId: graphScope.companyId, rawParentId: setup.raw.parent,
           readyParentId: setup.ready.parent, archiveParentId: destination.archiveParent };
@@ -77,7 +85,10 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
             digest: active.version.digest, revision: active.version.revision, site: active.policy.site },
           teams: { credentialReference: 'fixture-teams-credential-ref', webhookSha256: hash(fixtureWebhook) },
           machineDraftTest: { mode: machineDraftTestMode, company, job, machineActor: policy.machineActor,
-            policyDigest: await sha256(canonicalJson(policy)), account, model: workersAiEditorialModel,
+            policyDigest: await sha256(canonicalJson(policy)), sourceDigest: await sha256(canonicalJson({
+              folder: setup.raw.id, originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 }))
+                .sort((a, b) => a.id.localeCompare(b.id)),
+            })), account, model: workersAiEditorialModel,
             budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
         const path = join(directory, 'standing.json');
         const bytes = JSON.stringify(authority);
@@ -99,7 +110,11 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
         });
         const binding: ProtectedMachineDraftBinding = {
           authenticatedMachineActor: policy.machineActor,
-          async readPolicy() { return policy; },
+          async readPolicy() {
+            if (scenario === 'final withdrawal' && (await readdir(directory)).some(name => name.endsWith('.inferenceRequest.json')))
+              await writeFile(join(directory, 'WITHDRAWN'), '', { mode: 0o600 });
+            return policy;
+          },
           policies: fixture.policies,
           async verifyStaging() {},
           editorial: { discover: { target: destination, rootId: namespace.rootId, companies: [lane], graph },
@@ -137,6 +152,14 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
             } },
         };
         if (scenario === 'complete') {
+          const wrongSource = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest,
+            sourceDigest: 'f'.repeat(64) } });
+          await writeFile(path, wrongSource);
+          await expect(runProtectedMachineDraft({ ...pin, digest: hash(wrongSource) }, binding))
+            .rejects.toThrow('synthetic_source_mismatch');
+          expect((await readdir(directory)).some(name => name.endsWith('.inferenceReservation.json'))).toBe(false);
+          expect(await checkpoint()).toBeNull();
+          await writeFile(path, bytes);
           await expect(runProtectedMachineDraft(pin, { ...binding, authenticatedMachineActor: 'another-machine' }))
             .rejects.toThrow('MACHINE_DRAFT_TEST_SCOPE_DENIED');
           for (const evidence of [undefined,
@@ -155,6 +178,12 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
           expect(transport).not.toHaveBeenCalled();
         }
         usage = { account, plan: 'free', observedAt: Date.now(), neurons: 0 };
+        if (scenario === 'final withdrawal') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_unsubmitted_authority_denied');
+          expect(transport).not.toHaveBeenCalled();
+          expect(await checkpoint()).toBeNull();
+          return;
+        }
         if (scenario === 'uncertain' || scenario === 'invalid') {
           const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : 'machine_draft_body_changed';
           for (let i = 0; i < 2; i++) await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(error);
@@ -179,6 +208,14 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
         const setupFile = inventory.find(name => name.endsWith('.machineSetup.json'))!;
         const originalPin = await readFile(join(directory, setupFile), 'utf8');
         expect(inventory.filter(name => name.endsWith('.inferenceUsage.json'))).toHaveLength(1);
+        const inference = inventory.find(name => name.endsWith('.inferenceRequest.json'))!;
+        const receipt = JSON.parse(await readFile(join(directory, inference), 'utf8'));
+        expect(receipt).toMatchObject({ company, job, model: workersAiEditorialModel,
+          requestHash: hash(String(transport.mock.calls[0][1]?.body)) });
+        expect(inference).toBe(receipt.claim + '.inferenceRequest.json');
+        expect(inventory).toContain(receipt.reservation + '.inferenceUsage.json');
+        expect(inventory).toContain(receipt.claim + '.editorialProposal.json');
+
         expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt'))).sections[0].paragraphs).toEqual([body]);
         expect(wp!.submittedSeo()).toEqual({ seoTitle: output.seo.title, description: output.seo.description,
           focusKeyword: output.seo.focusKeyword });
@@ -193,7 +230,7 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain'] as const)(
         expect(fixture.effects().archive).toBe(1);
         expect(transport).toHaveBeenCalledOnce();
         original[0] ^= 1;
-        await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('Machine draft historical setup changed');
+        await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(/synthetic_source_mismatch|historical setup changed/);
         expect(transport).toHaveBeenCalledOnce();
         expect(wp!.writes()).toBe(writes);
         await writeFile(join(directory, 'WITHDRAWN'), '', { mode: 0o600 });

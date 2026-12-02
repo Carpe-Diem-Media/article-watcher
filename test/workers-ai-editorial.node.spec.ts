@@ -14,7 +14,7 @@ it('reserves before transport, sends the exact body-preserving prompt and record
     choices: [{ finish_reason: 'stop', message: { content: '{"version":2}' } }],
     usage: { prompt_tokens: 31, completion_tokens: 78 } }));
   const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, reserve, transport });
-  const infer = await adapter.admit(request);
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
   expect(reserve).toHaveBeenCalledWith(account, expect.any(Number));
   expect(transport).not.toHaveBeenCalled();
   await expect(infer(request, new AbortController().signal)).resolves.toBe('{"version":2}');
@@ -34,7 +34,7 @@ it('holds an uncertain request and cannot reuse its reservation', async () => {
   const transport = vi.fn<typeof fetch>(async () => { throw Error('fixture lost response'); });
   const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, transport,
     reserve: async () => ({ assertCurrent() {}, async recordUsage() {} }) });
-  const infer = await adapter.admit(request);
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
   await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_outcome_uncertain' });
   await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_reservation_unavailable' });
   expect(transport).toHaveBeenCalledOnce();
@@ -50,7 +50,7 @@ it('rechecks the reservation after the asynchronous authority check and refuses 
       async recordUsage() {},
     }),
   });
-  const infer = await adapter.admit(request);
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
   await expect(infer(request, new AbortController().signal)).rejects.toThrow('Expired reservation');
   expect(events).toEqual(['authority', 'reservation']);
   expect(transport).not.toHaveBeenCalled();

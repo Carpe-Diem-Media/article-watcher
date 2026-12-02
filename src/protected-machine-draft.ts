@@ -1,3 +1,4 @@
+import { currentStandingGrant } from './standing-intake';
 import { createOfflineMachineDraft } from './offline-machine-draft';
 import { readStandingApproval, standingWithdrawn, type StandingApprovalPin } from './standing-approval';
 import { ownerDigest } from './supervised-approval';
@@ -65,9 +66,19 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     },
   });
   const model = createWorkersAiEditorial({ account: selected.account, model: selected.model,
-    token: binding.workersAi.token, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
+    token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
       await assertRead();
-      if (new Date(Date.now()).toISOString().slice(0, 10) !== selected.utcDay) throw new Error('MACHINE_DRAFT_TEST_BUDGET_DATE_DENIED');
+      const policy = await binding.readPolicy();
+      const current = await readStandingApproval(pin);
+      const currentCompany = current.companies.find(item => item.company === selected.company);
+      const grant = await currentStandingGrant(currentCompany, namespace, Date.now(), 'preparation', current.owner.actor);
+      const matches = policy && await sha256(canonicalJson(policy)) === selected.policyDigest;
+      await assertRead();
+      const now = Date.now();
+      if (!matches || !grant || policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
+          now < grant.payload.validFrom || now >= grant.payload.validUntil ||
+          now < policy.validFrom || now >= policy.validUntil || new Date(now).toISOString().slice(0, 10) !== selected.utcDay)
+        throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
     },
   });
   const scopedRead = <Args extends unknown[], Result>(read: (...args: Args) => Promise<Result>) =>
@@ -88,7 +99,7 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   const app = await createOfflineMachineDraft({
     namespace, issuer: record.owner.actor, machineActor: selected.machineActor, now: Date.now,
     expectedRouting: record.policy, setupDirectory: record.evidence.passDirectory, producerDirectory: record.evidence.producerDirectory, policies: binding.policies,
-    editorial: { ...binding.editorial, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
+    editorial: { ...binding.editorial, selectedJob: selected.job, expectedSourceDigest: selected.sourceDigest, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
       discover: { target: record.target, rootId: record.rootId, companies: [company],
         graph: { ...binding.editorial.discover.graph, async request(input, init) {
           await assertRead();
