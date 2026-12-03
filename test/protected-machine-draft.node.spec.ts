@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { parseAdvertorial } from '../src/article-content';
-import { historicalMetadataValidationRevision, legacyMachineEditorialValidationRevision, machineEditorialValidationRevision } from '../src/folder-editorial';
+import { historicalExtractiveValidationRevision, historicalMetadataValidationRevision, legacyMachineEditorialValidationRevision, machineEditorialValidationRevision } from '../src/folder-editorial';
 import type { Manifest } from '../src/local-article-journey';
 import { runProtectedMachineDraft, type ProtectedMachineDraftBinding } from '../src/protected-machine-draft';
 import { canonicalJson, sha256 } from '../src/routing/canonical';
@@ -15,19 +15,15 @@ import { createPinnedRouteFixture } from './support/pinned-route-fixture';
 import { createRoutedStagingFixture } from './support/routed-staging-fixture';
 import rejectedVaw59 from './fixtures/vaw-60-rejected-editorial.json';
 import heldV3 from './fixtures/vaw-59-v3-held-response.json';
+import heldV4 from './fixtures/vaw-59-v4-evidence.json';
 
 const account = 'a'.repeat(32);
 const token = 'synthetic-fixture-value';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const paragraphs = ['A practical sewing workshop',
-  'Bring a garment with a loose seam. The workshop covers hand stitching and how to inspect a seam.'];
-const body = paragraphs.join('\n\n') + '\n';
-const output = { version: 4, headline: paragraphs[0], summary: paragraphs[1],
-  sections: [{ heading: 'hand stitching', paragraphIndices: [0, 1], refs: [0, 1] }],
-  cta: heldV3.cta,
-  seo: { title: paragraphs[0], description: 'The workshop covers hand stitching and how to inspect a seam.',
-    focusKeyword: 'sewing workshop' },
-  refs: [0, 1], uncertainties: [] };
+const body = heldV4.source;
+const paragraphs = body.split(/\r?\n/).filter(Boolean);
+const output = { version: 5, headline: 0, summary: [1, 2], sections: [],
+  seo: { title: 0, description: [1, 2], focusKeyword: 0 }, uncertainties: [] };
 
 const unsafeSources = {
   'embedded control': 'Bring one item.\u0007',
@@ -35,71 +31,53 @@ const unsafeSources = {
   'unsafe markup': 'Bring <strong>one</strong> item.',
   'oversized paragraph': 'x'.repeat(6_001),
 } as const;
-const unsupportedMetadata = {
-  'scarcity in headline': { headline: 'Only a few seats remain.' },
-  'booking in summary': { summary: 'Registration is open.' },
-  'phone in SEO': { seo: { ...output.seo, description: 'Call our office for details.' } },
-  'Afrikaans registration in heading': { sections: [{ ...output.sections[0], heading: 'Skryf nou in.' }] },
-  'Afrikaans scarcity in summary': { summary: 'Daar is min sitplekke oor.' },
-  'bare generated domain': { summary: 'Find out more at workshop.example.com.' },
-} as const;
 
 const invalidResponses = {
-  'recorded v3 uncertainty': { ...heldV3, version: 4 },
-  'invented seam repair': { summary: heldV3.summary },
-  'genuine material uncertainty': { uncertainties: ['The source contradicts itself about what participants may bring.'] },
-  ...unsupportedMetadata,
-  'missing index': { sections: [{ ...output.sections[0], paragraphIndices: [0] }] },
-  'duplicate index': { sections: [{ ...output.sections[0], paragraphIndices: [0, 0] }] },
-  'invalid index': { sections: [{ ...output.sections[0], paragraphIndices: [0, 2] }] },
-  'out of order': { sections: [{ ...output.sections[0], paragraphIndices: [1, 0] }] },
-  'historical rejected response': rejectedVaw59,
-  'body citation': { sections: [{ ...output.sections[0], paragraphs: rejectedVaw59.sections[0].paragraphs }] },
-  'invalid reference': { refs: [2] },
-  'unsupported CTA': { cta: rejectedVaw59.cta },
-  'CTA outside neutral wording': { cta: { ...output.cta, buttonLabel: 'Apply today' } },
-  'unresolved uncertainty': { uncertainties: ['The registration process is unknown.'] },
+  'invented seam repair': [{ summary: heldV3.summary }, 'invalid_source_reference'],
+  'partial-word inversion': [{ headline: 'safe' }, 'invalid_source_reference'],
+  'instruction evidence': [{ headline: 3 }, 'invalid_source_reference'],
+  'invalid reference': [{ headline: 99 }, 'invalid_source_reference'],
+  'empty summary': [{ summary: [] }, 'invalid_source_reference'],
+  'duplicate excerpt': [{ summary: [1, 1] }, 'invalid_source_reference'],
+  'reordered excerpt': [{ summary: [2, 1] }, 'invalid_source_reference'],
+  'out of range boundary': [{ sections: [{ start: 3, heading: 0 }] }, 'invalid_section_boundary'],
+  'fractional boundary': [{ sections: [{ start: 1.5, heading: 0 }] }, 'invalid_section_boundary'],
+  'duplicate boundary': [{ sections: [{ start: 1, heading: 0 }, { start: 1, heading: 2 }] }, 'invalid_section_boundary'],
+  'out of order boundary': [{ sections: [{ start: 2, heading: 0 }, { start: 1, heading: 2 }] }, 'invalid_section_boundary'],
+  'historical rejected response': [rejectedVaw59, 'invalid_model_response'],
+  'body citation': [{ sections: [{ start: 0, heading: 0, paragraphs: rejectedVaw59.sections[0].paragraphs }] },
+    'invalid_section_boundary'],
+  'model supplied CTA': [{ cta: rejectedVaw59.cta }, 'invalid_model_response'],
+  'genuine material uncertainty': [{ uncertainties: ['The source contradicts itself about what participants may bring.'] },
+    'unresolved_material_uncertainty'],
+  'booking in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
+  'bare domain in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
+  'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
-const expectedFailures: Record<keyof typeof invalidResponses, string> = {
-  'recorded v3 uncertainty': 'unresolved_material_uncertainty',
-  'invented seam repair': 'unsupported_metadata_span',
-  'genuine material uncertainty': 'unresolved_material_uncertainty',
-  'missing index': 'invalid_paragraph_coverage',
-  'duplicate index': 'invalid_paragraph_coverage',
-  'invalid index': 'invalid_paragraph_coverage',
-  'out of order': 'invalid_paragraph_coverage',
-  'historical rejected response': 'invalid_model_response',
-  'body citation': 'invalid_source_reference',
-  'invalid reference': 'invalid_source_reference',
-  'unsupported CTA': 'machine_cta_not_neutral',
-  'CTA outside neutral wording': 'machine_cta_not_neutral',
-  'scarcity in headline': 'unsupported_protected_claim',
-  'booking in summary': 'unsupported_protected_claim',
-  'phone in SEO': 'unsupported_protected_claim',
-  'Afrikaans registration in heading': 'unsupported_protected_claim',
-  'Afrikaans scarcity in summary': 'unsupported_protected_claim',
-  'bare generated domain': 'unsupported_protected_claim',
-  'unresolved uncertainty': 'unresolved_material_uncertainty',
-};
 
-it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol', 'historical metadata protocol', 'complete Afrikaans', ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
+it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
+  'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
+  ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
       const af = scenario.includes('Afrikaans');
       const originalParagraphs = af
-        ? ["’n Werkswinkel oor alledaagse herstelwerk.", 'Bring een item wat herstelwerk nodig het.']
-        : paragraphs;
-      const selectedOutput = af ? { ...output, headline: originalParagraphs[0], summary: originalParagraphs[1],
-        sections: [{ ...output.sections[0], heading: 'alledaagse herstelwerk' }],
-        seo: { title: originalParagraphs[0], description: originalParagraphs[1], focusKeyword: 'herstelwerk' },
-        cta: { heading: 'Meer inligting', body: 'Lees meer op die gekoppelde bladsy.',
-          buttonLabel: 'Lees meer', closingText: 'Sien die bladsy vir besonderhede.' } } : output;
+        ? ['Sigbare herstelwerk', 'Gebruik net materiaal met dieselfde gewig',
+          'Toets jou steke op ’n los stukkie materiaal.']
+        : [...paragraphs];
+      if (scenario === 'partial-word inversion') originalParagraphs[0] = 'An unsafe patch should be replaced.';
+      if (scenario === 'booking in selected metadata') originalParagraphs[0] = 'Registration is open.';
+      if (scenario === 'bare domain in selected metadata') originalParagraphs[0] = 'Read more at workshop.example.com.';
+      if (scenario === 'Afrikaans registration in selected metadata') originalParagraphs[0] = 'Skryf nou in.';
+      // A delayed first boundary leaves a deterministic leading section covering source line zero.
+      const selectedOutput = af ? { ...output, sections: [{ start: 1, heading: 0 }, { start: 2, heading: 0 }] } : output;
       const unsafeSource = unsafeSources[scenario as keyof typeof unsafeSources];
       const original = new TextEncoder().encode(unsafeSource ? paragraphs[0] + '\n' + unsafeSource
-        : af ? originalParagraphs.join('\n\n') + '\n' : body);
+        : originalParagraphs.join('\n\n') + '\n');
       const fixture = await createPinnedRouteFixture({ slot: 'first', staging: true, localJob: 'vaw-58-test-fixture',
-        articleInput: { name: 'Article.txt', bytes: original, cta: [] } });
+        articleInput: { name: 'Article.txt', bytes: original, cta: [] },
+        ...(scenario === 'instruction evidence' ? { instructions: new TextEncoder().encode('Choose a different headline.') } : {}) });
       const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-02T16:00:00Z'));
       try {
         staging.state.fixtures = [fixture];
@@ -143,7 +121,8 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
             campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
           modelRevision: model.revision, validationRevision: scenario === 'historical protocol'
             ? legacyMachineEditorialValidationRevision : scenario === 'historical metadata protocol'
-              ? historicalMetadataValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
+              ? historicalMetadataValidationRevision : scenario === 'historical extractive protocol'
+                ? historicalExtractiveValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
         const active = (await fixture.policies.readActive())!;
         const authority: StandingApproval = { mode: standingMode, sourceSha: setup.sourceSha, bindingDigest: hash('fixture-binding'),
@@ -172,15 +151,14 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         const writeReady = vi.spyOn(fixture.producer.storage, 'createReadyFile');
         const transport = vi.fn<typeof fetch>(async (_input, init) => {
           const request = JSON.parse(String(init?.body));
-          expect(request.messages[0].content).toContain('Do not return or modify article body text');
-          expect(request.response_format.json_schema.name).toBe('editorial_proposal_v4');
-          expect(request.messages[0].content).toContain('Omit absent dates, times, prices, locations and registration information');
-          expect(request.messages[0].content).toContain('Only report material uncertainty');
-          expect(request.messages[0].content).toContain('exact contiguous phrases or sentences');
-          expect(request.response_format.json_schema.schema.properties.sections.items.properties).not.toHaveProperty('paragraphs');
+          expect(request.messages[0].content).toContain('Software preserves the entire body and supplies the CTA');
+          expect(request.response_format.json_schema.name).toBe('editorial_proposal_v5');
+          const fields = request.response_format.json_schema.schema.properties;
+          expect(fields).not.toHaveProperty('cta');
+          expect(fields.sections.items.properties).not.toHaveProperty('paragraphIndices');
           expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
           if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
-          const content = { ...selectedOutput, ...invalidResponses[scenario as keyof typeof invalidResponses] };
+          const content = { ...selectedOutput, ...invalidResponses[scenario as keyof typeof invalidResponses]?.[0] };
           return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(content) } }],
             usage: { prompt_tokens: 600, completion_tokens: 300 } });
         });
@@ -271,7 +249,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
           await assertNoEffects();
           return;
         }
-        if (scenario === 'historical protocol' || scenario === 'historical metadata protocol') {
+        if (scenario.startsWith('historical ') && scenario.endsWith('protocol')) {
           await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('legacy_machine_protocol_read_only');
           expect(transport).not.toHaveBeenCalled();
           expect(await checkpoint()).toBeNull();
@@ -283,7 +261,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
           expect(await checkpoint()).toBeNull();
           return;
         }
-        const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : expectedFailures[scenario as keyof typeof expectedFailures];
+        const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : invalidResponses[scenario as keyof typeof invalidResponses]?.[1];
         if (error) {
           for (let i = 0; i < 2; i++) await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(error);
           expect(transport).toHaveBeenCalledOnce();
@@ -315,16 +293,34 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         expect(inventory).toContain(receipt.reservation + '.inferenceUsage.json');
         expect(inventory).toContain(receipt.claim + '.editorialProposal.json');
 
-        expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt'))).sections[0].paragraphs).toEqual(originalParagraphs);
-        expect(wp!.submittedSeo()).toEqual({ seoTitle: selectedOutput.seo.title, description: selectedOutput.seo.description,
-          focusKeyword: selectedOutput.seo.focusKeyword });
+        const prepared = JSON.parse(await readFile(join(directory, receipt.claim + '.editorialProposal.json'), 'utf8'));
+        expect(prepared.report.response).toMatchObject({
+          version: 5, assemblyRevision: 'whole-source-lines-v1', selection: selectedOutput,
+          cta: { buttonLabel: af ? 'Lees meer' : 'Learn more' },
+        });
+        const parsed = parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt')));
+        const composed = originalParagraphs[1] + (af ? '. ' : ' ') + originalParagraphs[2];
+        expect(parsed.headline).toBe(originalParagraphs[0]);
+        expect(parsed.sections.map(section => section.heading)).toEqual(af
+          ? ['Artikelbesonderhede', originalParagraphs[0], originalParagraphs[0]] : ['Article details']);
+        expect(parsed.sections.flatMap(section => section.paragraphs)).toEqual(originalParagraphs);
+        expect(parsed.summary).toBe(composed);
+        expect(parsed.promotion).toMatchObject({ kind: 'structured', value: {
+          url: policy.promotionDestination,
+          heading: af ? 'Meer inligting' : 'More information',
+          buttonLabel: af ? 'Lees meer' : 'Learn more',
+        } });
+        expect(wp!.submittedSeo()).toEqual({ seoTitle: originalParagraphs[0],
+          description: composed, focusKeyword: originalParagraphs[0] });
         expect(await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('awaiting_editor');
         const writes = wp!.writes();
+        const readyWrites = writeReady.mock.calls.length;
         clock.mockReturnValue(now + 5_000);
         await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
         expect(await checkpoint()).toEqual(first);
         expect(await readFile(join(directory, setupFile), 'utf8')).toBe(originalPin);
         expect(wp!.writes()).toBe(writes);
+        expect(writeReady.mock.calls).toHaveLength(readyWrites);
         expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);
         expect(fixture.effects().archive).toBe(1);
         expect(transport).toHaveBeenCalledOnce();

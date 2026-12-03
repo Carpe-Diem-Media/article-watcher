@@ -55,7 +55,7 @@ export function reviewedReadyCandidate(setup: ReadySetup, proposal: FolderEditor
           decision.actor !== setup.editor || decision.action !== 'approve') ||
       binding.companyId !== setup.company || binding.jobId !== setup.job ||
       binding.revision !== report.revision ||
-      (report.response.version !== 2 && (!machine || (report.response.version !== 3 && report.response.version !== 4))) || report.response.uncertainties.length ||
+      (report.response.version !== 2 && (!machine || ![3, 4, 5].includes(report.response.version))) || report.response.uncertainties.length ||
       binding.candidateHash !== digest(canonicalJson(candidate)) || binding.reportHash !== digest(canonicalJson(report)) ||
       !isDeepStrictEqual(candidate.seo, pin.seo) || !isDeepStrictEqual(report.response.seo, pin.seo) ||
       !isDeepStrictEqual(parseAdvertorial(candidate.article).promotion, parsePromotionCtaLines(setup.inputs.cta?.lines ?? [])) ||
