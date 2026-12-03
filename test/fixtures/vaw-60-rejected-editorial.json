@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "headline": "Hands‑On Repair Workshop: Fix Everyday Items with Simple Stitching",
+  "summary": "Join a practical workshop where you can bring a single item that needs a minor repair. Learn basic hand‑stitching techniques and how to tighten a loose seam, then apply the skill to the piece you’ve brought.",
+  "sections": [
+    {
+      "heading": "What the Workshop Is About",
+      "paragraphs": [
+        "A repair workshop for everyday items【0】"
+      ],
+      "refs": [
+        0
+      ]
+    },
+    {
+      "heading": "What to Bring & What You’ll Learn",
+      "paragraphs": [
+        "Bring one item that needs a small repair. The workshop covers simple hand stitching and how to check a loose seam. Bring the item you want to work on.【1】"
+      ],
+      "refs": [
+        1
+      ]
+    }
+  ],
+  "cta": {
+    "heading": "Ready to Repair?",
+    "body": "Reserve your place now and bring the item you’d like to fix. Spaces are limited, so act quickly!",
+    "buttonLabel": "Reserve My Spot",
+    "closingText": "For any questions about the workshop schedule or location, contact us at info@example.com."
+  },
+  "seo": {
+    "title": "DIY Repair Workshop – Simple Hand‑Stitching for Everyday Items",
+    "description": "Learn how to mend small items with easy hand‑stitching and seam‑checking techniques. Bring the piece you need to fix and leave with a new skill.",
+    "focusKeyword": "repair workshop, hand stitching, fix loose seam, DIY repair, everyday items repair"
+  },
+  "refs": [
+    0,
+    1
+  ],
+  "uncertainties": [
+    "The exact date, time, location, cost, and registration process for the workshop are not provided in the source material. These details should be confirmed before publishing."
+  ]
+}

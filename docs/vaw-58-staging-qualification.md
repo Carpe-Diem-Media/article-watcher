@@ -31,3 +31,13 @@ The protected launcher keeps the first setup and `evaluatedAt` in its private pa
 The owner pins the synthetic folder ID and a canonical digest of its complete original inventory, including file IDs, names and byte hashes. The launcher rejects an invalid UTC day or a window longer than one hour before opening the private binding. Discovery checks the selected folder's namespace and duplicate names without listing sibling inventories.
 
 Retain the private request digest, claim and reservation IDs, the bounded response evidence, and the proposal disposition. A budget refusal before claim can be reconsidered only under current authority. A claimed request that expires before submission stays deferred with its claim intact. A submitted request with uncertain outcome stays held for separate disposition. Neither case permits resetting or automatically retrying the claim.
+
+## Metadata-only machine proposals
+
+New machine runs use proposal v3 and validation revision `metadata-only-machine-draft-v2`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application checks each extracted paragraph before model admission and again on reload. It holds on control characters, directional formatting, unsafe markup, or paragraphs over the existing line limit. It assembles accepted paragraphs exactly. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
+
+Human-reviewed v2 proposals continue to use their existing contract. The historical machine validator can read its stored proposals and holds. Use a new authorized synthetic job for v3 qualification and preserve the VAW-59 claim, response, and budget ledger.
+
+The v3 policy permits one informational CTA tuple for English and one for Afrikaans. The request supplies the permitted wording and the response must match it. The configured destination stays authoritative. A different CTA holds the proposal. The application records the returned CTA in the report and never substitutes fallback copy.
+
+The application also rejects material uncertainty, unsupported protected literals, and common booking, scarcity, contact, and link patterns in generated metadata. These checks are conservative and cannot establish semantic accuracy. An editor must assess the draft before publication.
