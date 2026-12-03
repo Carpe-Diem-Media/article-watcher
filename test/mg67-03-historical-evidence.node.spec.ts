@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { createFolderEditorialPreparation, legacyMachineEditorialValidationRevision,
+import { createFolderEditorialPreparation, legacyMachineEditorialValidationRevision, historicalExtractiveValidationRevision,
   type FolderEditorialDependencies, type FolderEditorialProposal } from '../src/folder-editorial';
 import { canonicalJson, sha256 } from '../src/routing/canonical';
 import { rawImage } from '../src/synthetic-e2e-fixture';
@@ -11,13 +11,14 @@ const encoder = new TextEncoder();
 const article = 'We repair bicycles. “Bring your bike,” says Mia. The workshop costs R250.';
 const destination = 'https://example.org/workshop';
 const now = Date.parse('2026-12-01T10:00:00Z');
+const evidencePath = new URL('./fixtures/vaw-59-v4-evidence.json', import.meta.url);
 
-async function fixture(run: (f: ReturnType<typeof setup>) => Promise<void>) {
+async function fixture(run: (f: ReturnType<typeof setup>) => Promise<void>, articleText = article) {
   const directory = await mkdtemp(join(tmpdir(), 'mg67-03-'));
-  try { await run(setup(directory)); } finally { await rm(directory, { recursive: true, force: true }); }
+  try { await run(setup(directory, articleText)); } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-function setup(directory: string) {
+function setup(directory: string, articleText: string) {
   const drive = 'drive';
   const folder = (id: string, name: string, parent: string) =>
     ({ id, name, eTag: 'folder-v1', folder: {}, parentReference: { id: parent, driveId: drive } });
@@ -26,7 +27,7 @@ function setup(directory: string) {
   const lane = folder('raw', '00-raw-unedited', company.id);
   const jobFolder = folder('job', 'repair-workshop', lane.id);
   const files = [
-    { id: 'source', name: 'Article.txt', bytes: encoder.encode(article), eTag: 'source-v1' },
+    { id: 'source', name: 'Article.txt', bytes: encoder.encode(articleText), eTag: 'source-v1' },
     { id: 'photo', name: 'Photo.png', bytes: Uint8Array.from(rawImage), eTag: 'photo-v1' },
   ];
   const graph = vi.fn<typeof fetch>(async input => {
@@ -50,7 +51,7 @@ function setup(directory: string) {
       companies: [{ company: 'sponsor', companyId: company.id, rawParentId: lane.id }], graph: { tenant: 'tenant', request: graph } },
     assertCurrent: async () => {}, downloadOrigins: [], download: async () => { throw new Error('Unexpected transfer'); },
     authority: async () => ({ language: 'en', houseStyle: 'Clear prose', configurationRevision: 'profile-v1', destination,
-      campaign: { status: 'verified', facts: [], protectedLiterals: ['Mia', 'R250'] } }),
+      campaign: { status: 'verified', facts: [], protectedLiterals: articleText === article ? ['Mia', 'R250'] : [] } }),
     propose, authorizeReview: async () => true,
   };
   const open = (mode?: FolderEditorialDependencies['mode']) => createFolderEditorialPreparation({ ...deps, mode });
@@ -96,3 +97,22 @@ it('refuses new inference with the historical machine protocol', () =>
     expect(propose).not.toHaveBeenCalled();
     expect(await readdir(directory)).toEqual([]);
   }));
+
+// Captured on 7cb049b using the exact sanitized v4 source and response. The
+// second case changes only section coverage/citations to exercise its next hold.
+it.each(['invalid_paragraph_coverage', 'unsupported_metadata_span'] as const)(
+  'replays the baseline v4 hold (%s) without inference', async code => {
+    const evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+    await fixture(async ({ open, discover, propose, directory }) => {
+      const journal = evidence.journals[code] as Record<string, string>;
+      for (const [name, bytes] of Object.entries(journal))
+        await writeFile(join(directory, name), bytes, { mode: 0o600 });
+      const machine = open(historicalExtractiveValidationRevision);
+      const job = await discover();
+      expect(await machine.prepare(job, { now })).toEqual({ state: 'held', code });
+      expect(propose).not.toHaveBeenCalled();
+      expect((await readdir(directory)).sort()).toEqual(Object.keys(journal).sort());
+      for (const [name, bytes] of Object.entries(journal))
+        expect(await readFile(join(directory, name), 'utf8')).toBe(bytes);
+    }, evidence.source);
+  });

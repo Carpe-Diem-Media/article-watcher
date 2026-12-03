@@ -1,0 +1,55 @@
+{
+  "source": "Visible mending for everyday garments\n\nA fabric patch can become part of the design of a garment. To mend a small tear, place a scrap of fabric behind it and stitch around the edges of the patch.\n\nChoose a scrap with a similar weight to the garment. Try the stitches on a spare piece of fabric before working on the garment.\n",
+  "response": {
+    "version": 4,
+    "headline": "Visible mending for everyday garments",
+    "summary": "A fabric patch can become part of the design of a garment. To mend a small tear, place a scrap of fabric behind it and stitch around the edges of the patch. Choose a scrap with a similar weight to the garment. Try the stitches on a spare piece of fabric before working on the garment.",
+    "sections": [
+      {
+        "heading": "A fabric patch can become part of the design of a garment.",
+        "paragraphIndices": [
+          1
+        ],
+        "refs": [
+          1
+        ]
+      },
+      {
+        "heading": "Choose a scrap with a similar weight to the garment.",
+        "paragraphIndices": [
+          2
+        ],
+        "refs": [
+          2
+        ]
+      }
+    ],
+    "cta": {
+      "heading": "More information",
+      "body": "Read more on the linked page.",
+      "buttonLabel": "Learn more",
+      "closingText": "See the page for details."
+    },
+    "seo": {
+      "title": "Visible mending for everyday garments",
+      "description": "A fabric patch can become part of the design of a garment. Choose a scrap with a similar weight to the garment.",
+      "focusKeyword": "visible mending"
+    },
+    "refs": [
+      0,
+      1,
+      2
+    ],
+    "uncertainties": []
+  },
+  "journals": {
+    "invalid_paragraph_coverage": {
+      "5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25.editorialClaim.json": "{\"attempt\":1,\"revision\":\"5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25\"}",
+      "5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25.editorialProposal.json": "{\"code\":\"invalid_paragraph_coverage\",\"state\":\"held\"}"
+    },
+    "unsupported_metadata_span": {
+      "5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25.editorialClaim.json": "{\"attempt\":1,\"revision\":\"5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25\"}",
+      "5bb040ef07b7e534cfa0dfee7f01091b66ac9e1f20719d7149f1fe423b839e25.editorialProposal.json": "{\"code\":\"unsupported_metadata_span\",\"state\":\"held\"}"
+    }
+  }
+}
