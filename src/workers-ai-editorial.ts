@@ -86,7 +86,7 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
         messages: [{ role: 'system', content: request.prompt },
           { role: 'user', content: JSON.stringify({ profile: request.profile, sources: request.sources }) }],
         response_format: { type: 'json_schema', json_schema: {
-          name: 'editorial_proposal_v2', strict: true, schema: request.schema,
+          name: 'editorial_proposal_v' + request.version, strict: true, schema: request.schema,
         } },
       });
       const bytes = Buffer.byteLength(body);

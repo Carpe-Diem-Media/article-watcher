@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { parseAdvertorial } from '../src/article-content';
-import { machineEditorialValidationRevision } from '../src/folder-editorial';
+import { legacyMachineEditorialValidationRevision, machineEditorialValidationRevision } from '../src/folder-editorial';
 import type { Manifest } from '../src/local-article-journey';
 import { runProtectedMachineDraft, type ProtectedMachineDraftBinding } from '../src/protected-machine-draft';
 import { canonicalJson, sha256 } from '../src/routing/canonical';
@@ -13,18 +13,44 @@ import { readMachineDraftCheckpoint } from '../src/trusted-ready-provider';
 import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
 import { createPinnedRouteFixture } from './support/pinned-route-fixture';
 import { createRoutedStagingFixture } from './support/routed-staging-fixture';
+import rejectedVaw59 from './fixtures/vaw-60-rejected-editorial.json';
 
 const account = 'a'.repeat(32);
 const token = 'synthetic-fixture-value';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const body = 'Bring the items you want to repair.';
-const output = { version: 2, headline: 'Prepare for the workshop', summary: 'Know what to bring.',
-  sections: [{ heading: 'Before the workshop', paragraphs: [body], refs: [0] }],
-  cta: { heading: 'Shop', body: 'See the range.', buttonLabel: 'Browse', closingText: 'Visit the shop.' },
+const paragraphs = ['A repair workshop for everyday items',
+  'Bring one item that needs a small repair. The workshop covers simple hand stitching and how to check a loose seam. Bring the item you want to work on.'];
+const body = paragraphs.join('\n\n') + '\n';
+const output = { version: 3, headline: 'Prepare for the workshop', summary: 'Know what to bring.',
+  sections: [{ heading: 'Before the workshop', paragraphIndices: [0, 1], refs: [0, 1] }],
+  cta: { heading: 'Workshop information', body: 'Find out more about the workshop.', buttonLabel: 'Learn more', closingText: 'Read the workshop details.' },
   seo: { title: 'Workshop guide', description: 'What to bring to the workshop.', focusKeyword: 'workshop guide' },
   refs: [0], uncertainties: [] };
 
-it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdrawal'] as const)(
+const invalidResponses = {
+  'missing index': { sections: [{ ...output.sections[0], paragraphIndices: [0] }] },
+  'duplicate index': { sections: [{ ...output.sections[0], paragraphIndices: [0, 0] }] },
+  'invalid index': { sections: [{ ...output.sections[0], paragraphIndices: [0, 2] }] },
+  'out of order': { sections: [{ ...output.sections[0], paragraphIndices: [1, 0] }] },
+  'historical rejected response': rejectedVaw59,
+  'body citation': { sections: [{ ...output.sections[0], paragraphs: rejectedVaw59.sections[0].paragraphs }] },
+  'invalid reference': { refs: [2] },
+  'unsupported CTA': { cta: rejectedVaw59.cta },
+  'unresolved uncertainty': { uncertainties: ['The registration process is unknown.'] },
+} as const;
+const expectedFailures: Record<keyof typeof invalidResponses, string> = {
+  'missing index': 'invalid_paragraph_coverage',
+  'duplicate index': 'invalid_paragraph_coverage',
+  'invalid index': 'invalid_paragraph_coverage',
+  'out of order': 'invalid_paragraph_coverage',
+  'historical rejected response': 'invalid_model_response',
+  'body citation': 'invalid_source_reference',
+  'invalid reference': 'invalid_source_reference',
+  'unsupported CTA': 'unsupported_protected_claim',
+  'unresolved uncertainty': 'unresolved_material_uncertainty',
+};
+
+it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol', ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
@@ -72,7 +98,8 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdr
           destination, promotionDestination: 'https://example.com/range',
           editorial: { language: 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1',
             campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
-          modelRevision: model.revision, validationRevision: machineEditorialValidationRevision, validFrom, validUntil,
+          modelRevision: model.revision, validationRevision: scenario === 'historical protocol'
+            ? legacyMachineEditorialValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
         const active = (await fixture.policies.readActive())!;
         const authority: StandingApproval = { mode: standingMode, sourceSha: setup.sourceSha, bindingDigest: hash('fixture-binding'),
@@ -100,11 +127,12 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdr
         let wp: ReturnType<typeof harness> | undefined;
         const transport = vi.fn<typeof fetch>(async (_input, init) => {
           const request = JSON.parse(String(init?.body));
-          expect(request.messages[0].content).toContain('Copy every article paragraph exactly, in order');
+          expect(request.messages[0].content).toContain('Do not return or modify article body text');
+          expect(request.response_format.json_schema.name).toBe('editorial_proposal_v3');
+          expect(request.response_format.json_schema.schema.properties.sections.items.properties).not.toHaveProperty('paragraphs');
           expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
           if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
-          const content = scenario === 'invalid' ? { ...output, sections: [{ ...output.sections[0], paragraphs: ['Changed body.'] }] }
-            : output;
+          const content = { ...output, ...invalidResponses[scenario as keyof typeof invalidResponses] };
           return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(content) } }],
             usage: { prompt_tokens: 600, completion_tokens: 300 } });
         });
@@ -178,17 +206,25 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdr
           expect(transport).not.toHaveBeenCalled();
         }
         usage = { account, plan: 'free', observedAt: Date.now(), neurons: 0 };
+        if (scenario === 'historical protocol') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('legacy_machine_protocol_read_only');
+          expect(transport).not.toHaveBeenCalled();
+          expect(await checkpoint()).toBeNull();
+          return;
+        }
         if (scenario === 'final withdrawal') {
           await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_unsubmitted_authority_denied');
           expect(transport).not.toHaveBeenCalled();
           expect(await checkpoint()).toBeNull();
           return;
         }
-        if (scenario === 'uncertain' || scenario === 'invalid') {
-          const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : 'machine_draft_body_changed';
+        const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : expectedFailures[scenario as keyof typeof expectedFailures];
+        if (error) {
           for (let i = 0; i < 2; i++) await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(error);
           expect(transport).toHaveBeenCalledOnce();
           expect(await checkpoint()).toBeNull();
+          expect(wp).toBeUndefined();
+          expect(fixture.effects().archive).toBe(0);
           return;
         }
         if (scenario === 'provider-uncertain') {
@@ -216,7 +252,7 @@ it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdr
         expect(inventory).toContain(receipt.reservation + '.inferenceUsage.json');
         expect(inventory).toContain(receipt.claim + '.editorialProposal.json');
 
-        expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt'))).sections[0].paragraphs).toEqual([body]);
+        expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt'))).sections[0].paragraphs).toEqual(paragraphs);
         expect(wp!.submittedSeo()).toEqual({ seoTitle: output.seo.title, description: output.seo.description,
           focusKeyword: output.seo.focusKeyword });
         expect(await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('awaiting_editor');

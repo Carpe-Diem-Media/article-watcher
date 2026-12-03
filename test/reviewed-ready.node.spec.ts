@@ -181,10 +181,11 @@ it.each(['artifact', 'proposal', 'checkpoint', 'outstanding effect'])(
         rawParentId: namespace.rawParentId, destination: setup.destination, promotionDestination: 'https://example.com/range',
         editorial: { language: 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1', requestedPublication: setup.plannedPublishAt,
           campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
-        modelRevision: 'injected-model', validationRevision: 'body-preserved-machine-draft-v1',
+        modelRevision: 'injected-model', validationRevision: 'metadata-only-machine-draft-v2',
         validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
         effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
-      const propose = vi.fn(async () => JSON.stringify(rewrite));
+      const propose = vi.fn(async () => JSON.stringify({ ...rewrite, version: 3,
+        sections: [{ heading: rewrite.sections[0].heading, paragraphIndices: [0], refs: [0] }] }));
       let withdrawn = false;
       let clock = setup.evaluatedAt;
       let currentPolicy = policy;

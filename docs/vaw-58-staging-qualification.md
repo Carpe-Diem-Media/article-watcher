@@ -31,3 +31,11 @@ The protected launcher keeps the first setup and `evaluatedAt` in its private pa
 The owner pins the synthetic folder ID and a canonical digest of its complete original inventory, including file IDs, names and byte hashes. The launcher rejects an invalid UTC day or a window longer than one hour before opening the private binding. Discovery checks the selected folder's namespace and duplicate names without listing sibling inventories.
 
 Retain the private request digest, claim and reservation IDs, the bounded response evidence, and the proposal disposition. A budget refusal before claim can be reconsidered only under current authority. A claimed request that expires before submission stays deferred with its claim intact. A submitted request with uncertain outcome stays held for separate disposition. Neither case permits resetting or automatically retrying the claim.
+
+## Metadata-only machine proposals
+
+New machine runs use proposal v3 and validation revision `metadata-only-machine-draft-v2`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application assembles the extracted paragraphs itself. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
+
+Human-reviewed v2 proposals continue to use their existing contract. The historical machine validator can read its stored proposals and holds. Use a new authorized synthetic job for v3 qualification and preserve the VAW-59 claim, response, and budget ledger.
+
+The application rejects material uncertainty, unsupported protected literals, and common patterns for unverified booking, scarcity, and contact information. These checks cannot establish that all generated statements are factually correct. An editor must assess the draft before publication. A deterministic neutral CTA could be supplied as separately authorized configuration in a later change. Invalid model copy holds under this protocol.
