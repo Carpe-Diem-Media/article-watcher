@@ -34,10 +34,14 @@ Retain the private request digest, claim and reservation IDs, the bounded respon
 
 ## Metadata-only machine proposals
 
-New machine runs use proposal v3 and validation revision `metadata-only-machine-draft-v2`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application checks each extracted paragraph before model admission and again on reload. It holds on control characters, directional formatting, unsafe markup, or paragraphs over the existing line limit. It assembles accepted paragraphs exactly. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
+New machine runs use proposal v4 and validation revision `metadata-only-machine-draft-v3`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application checks each extracted paragraph before model admission and again on reload. It holds on control characters, directional formatting, unsafe markup, or paragraphs over the existing line limit. It assembles accepted paragraphs exactly. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
 
-Human-reviewed v2 proposals continue to use their existing contract. The historical machine validator can read its stored proposals and holds. Use a new authorized synthetic job for v3 qualification and preserve the VAW-59 claim, response, and budget ledger.
+Human-reviewed v2 proposals continue to use their existing contract. Historical machine v2 and v3 can read their stored proposals and holds. New inference requires v4. Use a new authorized synthetic job and preserve both VAW-59 claims, responses, and reservations.
 
-The v3 policy permits one informational CTA tuple for English and one for Afrikaans. The request supplies the permitted wording and the response must match it. The configured destination stays authoritative. A different CTA holds the proposal. The application records the returned CTA in the report and never substitutes fallback copy.
+The metadata-only policy permits one informational CTA tuple for English and one for Afrikaans. The request supplies the permitted wording and the response must match it. The configured destination stays authoritative. A different CTA holds the proposal. The application records the returned CTA in the report and never substitutes fallback copy.
 
 The application also rejects material uncertainty, unsupported protected literals, and common booking, scarcity, contact, and link patterns in generated metadata. These checks are conservative and cannot establish semantic accuracy. An editor must assess the draft before publication.
+
+An informational draft may omit dates, times, prices, locations, and registration details that the source does not provide and the draft does not need. The model must report contradictions, ambiguous material claims, missing required inputs, or an inability to write supported metadata. Any reported uncertainty still holds the proposal.
+
+The headline, summary, section headings, and SEO copy must match contiguous excerpts in cited article text or verified campaign facts. Client instructions cannot substantiate those fields. This prevents wording changes such as turning seam inspection into a claim about learning to repair seams. A source excerpt can still omit relevant context. Editorial review remains necessary.

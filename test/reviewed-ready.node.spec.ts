@@ -181,13 +181,14 @@ it.each(['artifact', 'proposal', 'checkpoint', 'outstanding effect'])(
         rawParentId: namespace.rawParentId, destination: setup.destination, promotionDestination: 'https://example.com/range',
         editorial: { language: 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1', requestedPublication: setup.plannedPublishAt,
           campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
-        modelRevision: 'injected-model', validationRevision: 'metadata-only-machine-draft-v2',
+        modelRevision: 'injected-model', validationRevision: 'metadata-only-machine-draft-v3',
         validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
         effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
-      const propose = vi.fn(async () => JSON.stringify({ ...rewrite, version: 3,
+      const machineSeo = { title: body, description: body, focusKeyword: 'repair' };
+      const propose = vi.fn(async () => JSON.stringify({ ...rewrite, version: 4, headline: body, summary: body, seo: machineSeo,
         cta: { heading: 'More information', body: 'Read more on the linked page.', buttonLabel: 'Learn more',
           closingText: 'See the page for details.' },
-        sections: [{ heading: rewrite.sections[0].heading, paragraphIndices: [0], refs: [0] }] }));
+        sections: [{ heading: 'items you want to repair', paragraphIndices: [0], refs: [0] }] }));
       let withdrawn = false;
       let clock = setup.evaluatedAt;
       let currentPolicy = policy;
@@ -312,8 +313,8 @@ it.each(['artifact', 'proposal', 'checkpoint', 'outstanding effect'])(
         return;
       }
       await expect(restarted.dispatch(prepared)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
-      expect(wp!.submittedSeo()).toEqual({ seoTitle: rewrite.seo.title, description: rewrite.seo.description,
-        focusKeyword: rewrite.seo.focusKeyword });
+      expect(wp!.submittedSeo()).toEqual({ seoTitle: machineSeo.title, description: machineSeo.description,
+        focusKeyword: machineSeo.focusKeyword });
       expect(await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('awaiting_editor');
       const writes = wp!.writes();
       withdrawn = true;
