@@ -10,7 +10,10 @@ import { prepareTrustedReady, type ProducerDependencies, type ReadySetup } from 
 import type { OfflineStandingOperatorBinding } from './supervised-operator';
 import { dispatchReadyPair, type Attempt, type Dependencies, type Entry } from './ready-dispatch';
 import { parseAdvertorial } from './article-content';
-import { sha256 } from './routing/canonical';
+import { sameSite, type RoutingSite } from './routing/policy';
+import { canonicalJson, sha256 } from './routing/canonical';
+import { createRoutedPassStore } from './routed-pass-store';
+import { checkpointRowDigest, createFileProducerSession, hasProducerOwner, readSupervisedProducerRecord } from './trusted-ready-provider';
 
 type Namespace = Parameters<typeof currentStandingGrant>[1];
 type Prepared = Awaited<ReturnType<typeof prepareTrustedReady>>;
@@ -31,10 +34,19 @@ interface OfflineMachineDraftOptions {
   policies: RoutingPolicies;
   producer: Omit<ProducerDependencies, 'routing' | 'review' | 'verifySetup'>;
   teamsCredentialReference: string;
+  setupDirectory?: string;
+  producerDirectory?: string;
+  expectedRouting?: { digest: string; revision: string; site: RoutingSite };
   dispatch: Omit<Dependencies, 'routing' | 'supervisedRelease' | 'assertMachineDraftCurrent'>;
   /** Independent existing dispatch authorization. No effect is authorized by proposal data. */
   authorizeDispatch(entry: Entry, approval: string): Promise<Attempt>;
   withDispatchOwner<T>(key: string, work: () => Promise<T>): Promise<T>;
+}
+
+export class MachineDraftEditorialHold extends Error {
+  constructor(readonly state: 'held' | 'pending' | 'retryable' | 'deferred', readonly code: string) {
+    super(code);
+  }
 }
 
 export async function createOfflineMachineDraft(options: OfflineMachineDraftOptions, jobName: string) {
@@ -69,7 +81,7 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
   const job = scan.candidates.find(item => item.company === policy.company && item.job === jobName);
   if (!job) throw new Error('Machine draft folder was not admitted');
   await assertParent();
-  const { observed, setup: template, campaign, namespace: candidateNamespace } = await options.readCandidate(job, namespace, assertParent);
+  const { observed, setup: observedTemplate, campaign, namespace: candidateNamespace } = await options.readCandidate(job, namespace, assertParent);
   await assertParent();
   if (!isDeepStrictEqual(campaign, policy.campaign)) throw new Error('Machine draft campaign authority changed');
   if (candidateNamespace.rootId !== namespace.rootId || candidateNamespace.companyId !== namespace.companyId ||
@@ -78,7 +90,9 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
       candidateNamespace.lanes['02-drafts-created'] !== namespace.archiveParentId)
     throw new Error('Machine draft candidate namespace changed');
   const active = await policies.readActive();
-  if (!active) throw new Error('Missing active machine draft routing policy');
+  if (!active || (options.expectedRouting && (active.version.digest !== options.expectedRouting.digest ||
+      active.version.revision !== options.expectedRouting.revision || !sameSite(active.policy.site, options.expectedRouting.site))))
+    throw new Error('Missing or changed active machine draft routing policy');
   const derived = await deriveStandingIntake(parent.config, namespace, now(), job, observed,
     active.version.digest, active.policy.site, campaign, issuer);
   if (!derived) throw new Error('Machine draft standing intake denied');
@@ -101,8 +115,21 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
   if (preview.kind === 'hold') throw new Error(preview.code);
   const { kind: _kind, categoryIds: _categories, ...route } = preview;
   if (route.decision.child.termId !== policy.destination.category ||
-      !isDeepStrictEqual(template.destination, policy.destination))
+      !isDeepStrictEqual(observedTemplate.destination, policy.destination))
     throw new Error('Machine draft destination differs from standing authority');
+  let template = observedTemplate;
+  if (options.setupDirectory) {
+    const store = createRoutedPassStore(options.setupDirectory);
+    const scope = await sha256(canonicalJson(['machine-setup-v1', options.producer.databaseId, job.key]));
+    const identity = await sha256(canonicalJson({ policy, inventory: job.inventoryRevision, intakeBinding, route,
+      template: { ...observedTemplate, evaluatedAt: null } }));
+    await assertParent();
+    await store.create(scope, 'machineSetup', { identity, template: { ...observedTemplate, evaluatedAt: now() } });
+    const saved = await store.readStaged(scope, 'machineSetup') as { identity: string; template: typeof template } | undefined;
+    if (!saved || saved.identity !== identity || !Number.isSafeInteger(saved.template.evaluatedAt))
+      throw new Error('Machine draft historical setup changed');
+    template = saved.template;
+  }
   const checkpoint = await options.dispatch.producer(job.key);
   const recorded = checkpoint?.decision.reviewedEditorial;
   if (checkpoint && recorded?.version !== 2) throw new Error('Existing checkpoint is not a machine draft');
@@ -110,7 +137,7 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
   if (recorded?.version === 2) binding = recorded.machine.binding;
   else {
     const result = await editorial.prepare(job, { now: template.evaluatedAt });
-    if (result.state !== 'review_required') throw new Error(result.code);
+    if (result.state !== 'review_required') throw new MachineDraftEditorialHold(result.state, result.code);
     binding = result.binding;
   }
   const proposal = await editorial.loadMachineDraft(job, binding, template.evaluatedAt);
@@ -144,8 +171,16 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
     },
   };
   const routing = new RoutePackages(options.producer.db, policies, intake, routeAuthority);
+  const exclusive = options.producerDirectory ? createFileProducerSession({
+    directory: options.producerDirectory, setup, supervisedProvenance: release.provenance,
+    assertAuthorization: release.assertCurrent,
+    async validateCheckpoint(saved) {
+      if (!isDeepStrictEqual(saved.decision.provenance, release.provenance))
+        throw new Error('Machine draft producer provenance changed');
+    },
+  }) : options.producer.exclusive;
   const prepare = () => prepareTrustedReady(setup, {
-    ...options.producer, routing, machineReleaseProvenance: release.provenance,
+    ...options.producer, exclusive, routing, machineReleaseProvenance: release.provenance,
     async verifySetup(candidate) {
       if (!isDeepStrictEqual(candidate, setup)) throw new Error('Machine draft setup changed');
       await release.assertCurrent();
@@ -154,7 +189,11 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
     loadMachineEditorial: () => editorial.loadMachineDraft(job, proposal.binding, setup.evaluatedAt),
     assertMachineDraftCurrent: release.assertCurrent,
   });
-  const dispatch = async (prepared: Prepared) => {
+  const dispatch = async (prepared: Pick<Prepared, 'manifestDigest' | 'rowDigest'>) => {
+    if (options.producerDirectory &&
+        (await hasProducerOwner(options.producerDirectory, setup) ||
+          !await readSupervisedProducerRecord(options.producerDirectory, setup, release.provenance)))
+      throw new Error('Machine draft producer has not released the package');
     const promotion = parseAdvertorial(proposal.candidate.article).promotion;
     if (promotion.kind !== 'structured') throw new Error('Machine draft requires structured promotion');
     const { heading, body, url, buttonLabel, image, closingText } = promotion.value;
@@ -167,8 +206,16 @@ export async function createOfflineMachineDraft(options: OfflineMachineDraftOpti
     const attempt = await options.authorizeDispatch(structuredClone(entry), approval);
     return options.withDispatchOwner(job.key, () => dispatchReadyPair(approval, attempt, {
       ...options.dispatch, routing, routedHandoff: true, supervisedRelease: release.provenance,
+      ...(options.producerDirectory && { producer: async (key: string) => key === job.key
+        ? (await readSupervisedProducerRecord(options.producerDirectory!, setup, release.provenance))?.checkpoint ?? null : null }),
       assertMachineDraftCurrent: release.assertDispatchCurrent,
     }));
   };
-  return { prepare, dispatch };
+  return { prepare, dispatch, async run() {
+    const row = await options.producer.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?')
+      .bind(job.key).first<string>('state');
+    if (row !== 'awaiting_editor') return dispatch(await prepare());
+    if (!checkpoint) throw new Error('Machine draft terminal checkpoint missing');
+    return dispatch({ manifestDigest: await sha256(checkpoint.manifest), rowDigest: checkpointRowDigest(checkpoint) });
+  } };
 }

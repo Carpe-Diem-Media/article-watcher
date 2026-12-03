@@ -7,12 +7,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { prepareTrustedReady, type ReadySetup, type ProducerCheckpoint, type ProducerDependencies } from './trusted-ready';
 import { createTrustedReadyGraphStorage, type TrustedReadyGraphTransport } from './trusted-ready-graph';
 import { preparedArticleKey } from './article-pipeline';
-import type { ReviewDecision } from './local-article-journey';
+import type { MachineReleaseProvenance, ReviewDecision } from './local-article-journey';
 
 export interface ProducerRecord {
   kind: 'article-watcher-producer-v1'; scope: string; checkpoint: ProducerCheckpoint; proof?: SignedReceipt;
   databaseId: string; sourceSha: string; rowDigest: string;
-  provenance?: { kind: 'owner-authorized-machine-release'; approvalReference: string; approvalDigest: string; ownerActor: string };
+  provenance?: MachineReleaseProvenance;
 }
 export interface SignedReceipt { payload: string; signature: string }
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -101,7 +101,7 @@ export function createReadyAuthority(options: {
   };
 }
 
-function checkpointRowDigest(checkpoint: ProducerCheckpoint) {
+export function checkpointRowDigest(checkpoint: ProducerCheckpoint) {
   const manifestDigest = createHash('sha256').update(checkpoint.manifest).digest('hex');
   return digest({ job_key: checkpoint.key, intake_digest: checkpoint.intakeDigest, state: 'ready',
     manifest: checkpoint.manifest, manifest_digest: manifestDigest,
@@ -153,11 +153,9 @@ async function readProducerRecord(path: string, scope: string, setup: ReadySetup
       (supervised && !isDeepStrictEqual(record.provenance, supervised)) ||
       (supervised && (!isDeepStrictEqual(Object.keys(record).sort(),
         ['checkpoint', 'databaseId', 'kind', 'provenance', 'rowDigest', 'scope', 'sourceSha']) ||
-        record.checkpoint.decision.action !== 'approve' || record.checkpoint.decision.actor !== supervised.ownerActor ||
-        !isDeepStrictEqual(record.checkpoint.decision.provenance, {
-          kind: supervised.kind, approvalReference: supervised.approvalReference,
-          approvalDigest: supervised.approvalDigest, ownerActor: supervised.ownerActor,
-        }))) ||
+        record.checkpoint.decision.action !== 'approve' || record.checkpoint.decision.actor !== (supervised.kind === 'owner-authorized-ai-draft-only'
+          ? supervised.machineActor : supervised.ownerActor) ||
+        !isDeepStrictEqual(record.checkpoint.decision.provenance, supervised))) ||
       (!supervised && record.provenance !== undefined))
     fail('JOURNAL_BINDING_INVALID');
   return record;
@@ -177,6 +175,24 @@ export async function readSupervisedProducerRecord(directory: string, setup: Rea
   await privateDirectory(directory);
   const scope = digest({ databaseId: setup.databaseId, company: setup.company, job: setup.job });
   return readProducerRecord(join(directory, scope + '.journal'), scope, setup, undefined, provenance);
+}
+
+/** Discover the recorded proposal binding. Authenticate the complete journal after rebuilding setup. */
+export async function readMachineDraftCheckpoint(directory: string,
+  identity: Pick<ReadySetup, 'databaseId' | 'company' | 'job' | 'sourceSha'>) {
+  await privateDirectory(directory);
+  const { databaseId, company, job, sourceSha } = identity;
+  const scope = digest({ databaseId, company, job });
+  let bytes: string;
+  try { bytes = await readPrivate(join(directory, scope + '.journal')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  const record = JSON.parse(bytes) as ProducerRecord;
+  if (record.kind !== 'article-watcher-producer-v1' || record.scope !== scope ||
+      record.databaseId !== databaseId || record.sourceSha !== sourceSha ||
+      record.provenance?.kind !== 'owner-authorized-ai-draft-only' ||
+      record.checkpoint?.key !== preparedArticleKey(company, job) ||
+      record.rowDigest !== checkpointRowDigest(record.checkpoint)) fail('JOURNAL_BINDING_INVALID');
+  return record.checkpoint;
 }
 
 /** A preparing or unsettled producer has not released a READY prerequisite. */

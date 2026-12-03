@@ -7,7 +7,7 @@ import type { SignedReceipt } from './trusted-ready-provider';
 import { requireRouted } from './routed-staging-authority';
 
 type PassPhase = 'initialPass' | 'finalPass' | 'discoveryHold';
-type EvidencePhase = PassPhase | 'editorialClaim' | 'editorialProposal' | 'editorialReview';
+type EvidencePhase = PassPhase | 'editorialClaim' | 'editorialProposal' | 'editorialReview' | 'inferenceReservation' | 'inferenceUsage' | 'machineSetup' | 'inferenceRequest' | 'inferenceResponse';
 
 const maxBytes = 2 * 1024 * 1024;
 

@@ -1,0 +1,57 @@
+import { expect, it, vi } from 'vitest';
+import { folderEditorialSchema } from '../src/folder-editorial';
+import { createWorkersAiEditorial, workersAiEditorialModel } from '../src/workers-ai-editorial';
+
+const account = 'a'.repeat(32);
+const request = { version: 2 as const, prompt: 'Copy every article paragraph exactly.',
+  schema: folderEditorialSchema, profile: { language: 'en' as const, houseStyle: 'Clear prose' },
+  sources: [{ kind: 'article' as const, text: 'Original paragraph.' }] };
+
+it('reserves before transport, sends the exact body-preserving prompt and records usage once', async () => {
+  const reservation = { assertCurrent: vi.fn(), recordUsage: vi.fn(async () => {}) };
+  const reserve = vi.fn(async () => reservation);
+  const transport = vi.fn<typeof fetch>(async () => Response.json({ model: workersAiEditorialModel,
+    choices: [{ finish_reason: 'stop', message: { content: '{"version":2}' } }],
+    usage: { prompt_tokens: 31, completion_tokens: 78 } }));
+  const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, reserve, transport });
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
+  expect(reserve).toHaveBeenCalledWith(account, expect.any(Number));
+  expect(transport).not.toHaveBeenCalled();
+  await expect(infer(request, new AbortController().signal)).resolves.toBe('{"version":2}');
+  expect(reservation.assertCurrent).toHaveBeenCalledOnce();
+  expect(transport.mock.calls[0][0]).toBe('https://api.cloudflare.com/client/v4/accounts/' + account + '/ai/v1/chat/completions');
+  expect(JSON.parse(transport.mock.calls[0][1]!.body as string)).toMatchObject({
+    reasoning_effort: 'medium', model: workersAiEditorialModel,
+    messages: [{ role: 'system', content: request.prompt }, { role: 'user', content: expect.stringContaining('Original paragraph.') }],
+    response_format: { type: 'json_schema' },
+  });
+  expect(reservation.recordUsage).toHaveBeenCalledWith(expect.objectContaining({ inputTokens: 31, outputTokens: 78 }));
+  await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_reservation_unavailable' });
+  expect(transport).toHaveBeenCalledOnce();
+});
+
+it('holds an uncertain request and cannot reuse its reservation', async () => {
+  const transport = vi.fn<typeof fetch>(async () => { throw Error('fixture lost response'); });
+  const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, transport,
+    reserve: async () => ({ assertCurrent() {}, async recordUsage() {} }) });
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
+  await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_outcome_uncertain' });
+  await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_reservation_unavailable' });
+  expect(transport).toHaveBeenCalledOnce();
+});
+
+it('rechecks the reservation after the asynchronous authority check and refuses stale admission', async () => {
+  const transport = vi.fn<typeof fetch>();
+  const events: string[] = [];
+  const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, transport,
+    beforeSubmit: async () => { events.push('authority'); },
+    reserve: async () => ({
+      assertCurrent() { events.push('reservation'); throw Error('Expired reservation'); },
+      async recordUsage() {},
+    }),
+  });
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
+  await expect(infer(request, new AbortController().signal)).rejects.toThrow('Expired reservation');
+  expect(events).toEqual(['authority', 'reservation']);
+  expect(transport).not.toHaveBeenCalled();
+});

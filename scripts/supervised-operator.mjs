@@ -1,7 +1,9 @@
 import { registerHooks } from 'node:module';
 import { policyIdentity } from '../src/routing/canonical.ts';
 import { parsePolicy } from '../src/routing/policy.ts';
-import { readStandingApproval, standingEvidenceDirectories, standingMode } from '../src/standing-approval.ts';
+import { machineDraftTestMode, readStandingApproval, standingEvidenceDirectories, standingMode } from '../src/standing-approval.ts';
+import { MachineDraftEditorialHold } from '../src/offline-machine-draft.ts';
+import { runProtectedMachineDraft } from '../src/protected-machine-draft.ts';
 import { execFileSync } from 'node:child_process';
 import { lstat, mkdir, readFile, realpath, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -155,6 +157,14 @@ export async function runStandingStage(args) {
       const info = await lstat(approved);
       if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) throw Error();
     }
+    if (record.machineDraftTest) {
+      failedPhase = 'machine-draft-test';
+      if (!connection.machineDraftTest) throw Error();
+      const jobs = (await runProtectedMachineDraft(pin, connection.machineDraftTest)).map(result =>
+        result.status === 'fulfilled' ? { key: result.value.key, outcome: result.value.outcome } : { outcome: 'held' });
+      return { status: jobs.every(job => job.outcome === 'archived') ? 'PASS' : 'PARTIAL',
+        stage: machineDraftTestMode, jobs };
+    }
     const jobs = await runStandingStagingOperator(pin, { ...connection,
       readPolicySource: async (commit, policyPath) => git('show', commit + ':' + policyPath),
     }, async keys => {
@@ -169,6 +179,8 @@ export async function runStandingStage(args) {
     }, phase => { failedPhase = phase; });
     return { status: jobs.some(job => job.state !== 'awaiting_editor') ? 'PARTIAL' : 'PASS', stage: standingMode, jobs };
   } catch (error) {
+    if (failedPhase === 'machine-draft-test' && error instanceof MachineDraftEditorialHold)
+      return { status: 'BLOCKED', stage: machineDraftTestMode, failedPhase, outcome: error.state, reason: error.code };
     const reason = ['STANDING_TRIAL_JOB_LIMIT_EXCEEDED', 'CONTINUATION_LOCK_MISMATCH',
       'CONTINUATION_EFFECTS_NOT_ABSENT', 'RECOVERY_OUTCOME_UNVERIFIED', 'PREVIOUS_WRITER_STILL_RUNNING',
       'JOURNAL_BINDING_INVALID', 'CONTINUATION_SOURCE_CHANGED'].includes(error?.message) ? error.message : undefined;

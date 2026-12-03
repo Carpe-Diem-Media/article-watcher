@@ -15,7 +15,7 @@ import { RoutingPolicies, type PolicyGrant } from '../../src/routing/lifecycle';
 import { PolicyStore } from '../../src/routing/store';
 import { parsePolicy } from '../../src/routing/policy';
 import { policyIdentity } from '../../src/routing/canonical';
-import { site, yaml } from './routing-fixture';
+import { site as fixtureSite, yaml } from './routing-fixture';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const databaseId = 'isolated-vaw-38';
@@ -23,8 +23,9 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; instructions?: Uint8Array; plannedPublishAt?: string; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
+  slot: 'first' | 'second'; staging?: true; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; instructions?: Uint8Array; plannedPublishAt?: string; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
 }) {
+  const site = options?.staging ? { ...fixtureSite, environment: 'staging' } : fixtureSite;
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
     modules: true, script: 'export default { fetch() { return new Response(null, { status: 404 }); } }',
     compatibilityDate: '2026-11-18', d1Databases: { watcher_state: 'isolated-vaw-38' },
@@ -97,8 +98,9 @@ export async function createPinnedRouteFixture(options?: {
     company: batch-company-${index}
     categoryKey: batch-feature-${index}
 `).join('');
-  const yamlSource = batchIndex !== undefined ? batchPolicy : options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
+  const fixtureYaml = batchIndex !== undefined ? batchPolicy : options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
     .replace('company: fictional-sponsor-02', 'company: vakansie-test-2') : pairPolicy;
+  const yamlSource = options?.staging ? fixtureYaml.replace('environment: isolated-test', 'environment: staging') : fixtureYaml;
   const tenant = 'fixture-tenant', spSite = 'fixture-sharepoint', drive = 'fixture-drive';
   const raw = { id: 'fixture-raw-sponsored-001' + suffix, parent: 'fixture-company-lane' + companySuffix };
   const ready = { id: 'fixture-ready-sponsored-001' + suffix, parent: 'fixture-ready-lane' + companySuffix };

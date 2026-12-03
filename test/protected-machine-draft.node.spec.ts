@@ -1,0 +1,241 @@
+import { createHash } from 'node:crypto';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { parseAdvertorial } from '../src/article-content';
+import { machineEditorialValidationRevision } from '../src/folder-editorial';
+import type { Manifest } from '../src/local-article-journey';
+import { runProtectedMachineDraft, type ProtectedMachineDraftBinding } from '../src/protected-machine-draft';
+import { canonicalJson, sha256 } from '../src/routing/canonical';
+import { machineDraftTestMode, standingMode, type StandingApproval } from '../src/standing-approval';
+import { createWorkersAiEditorial, workersAiEditorialModel } from '../src/workers-ai-editorial';
+import { readMachineDraftCheckpoint } from '../src/trusted-ready-provider';
+import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
+import { createPinnedRouteFixture } from './support/pinned-route-fixture';
+import { createRoutedStagingFixture } from './support/routed-staging-fixture';
+
+const account = 'a'.repeat(32);
+const token = 'synthetic-fixture-value';
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const body = 'Bring the items you want to repair.';
+const output = { version: 2, headline: 'Prepare for the workshop', summary: 'Know what to bring.',
+  sections: [{ heading: 'Before the workshop', paragraphs: [body], refs: [0] }],
+  cta: { heading: 'Shop', body: 'See the range.', buttonLabel: 'Browse', closingText: 'Visit the shop.' },
+  seo: { title: 'Workshop guide', description: 'What to bring to the workshop.', focusKeyword: 'workshop guide' },
+  refs: [0], uncertainties: [] };
+
+it.each(['complete', 'uncertain', 'invalid', 'provider-uncertain', 'final withdrawal'] as const)(
+  'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
+    const staging = createRoutedStagingFixture();
+    await staging.withPassStore(async directory => {
+      const original = new TextEncoder().encode(body);
+      const fixture = await createPinnedRouteFixture({ slot: 'first', staging: true, localJob: 'vaw-58-test-fixture',
+        articleInput: { name: 'Article.txt', bytes: original, cta: [] } });
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-02T16:00:00Z'));
+      try {
+        staging.state.fixtures = [fixture];
+        const { setup } = fixture;
+        const { company, job, destination } = setup;
+        const graphScope = staging.graphNamespace(setup);
+        const transportGraph = staging.graphTransport(fixture);
+        const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
+          const path = new URL(String(input)).pathname;
+          expect(path).not.toContain('/items/sibling-test-folder/');
+          const response = await transportGraph.request(input, init);
+          if (!path.endsWith('/items/' + setup.raw.parent + '/children')) return response;
+          const result = await response.json() as { value: Record<string, unknown>[] };
+          return Response.json({ value: [...result.value, { ...result.value[0], id: 'sibling-test-folder', name: 'another-job' }] });
+        } };
+        const namespace = { tenant: destination.tenant, site: destination.site, drive: destination.drive,
+          rootId: graphScope.rootId, companyId: graphScope.companyId, rawParentId: setup.raw.parent,
+          readyParentId: setup.ready.parent, archiveParentId: destination.archiveParent };
+        const now = Date.now();
+        const validFrom = now - 120_000;
+        const validUntil = now + 600_000;
+        const ownerActor = 'fixture-owner';
+        const payload = { issuer: ownerActor, reference: 'campaign-grant', revision: 'fixture-v1', company, namespace,
+          validFrom, validUntil, stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
+          destinations: { wordpress: destination.wpOrigin, team: destination.team, channel: destination.channel } };
+        const digest = await sha256(canonicalJson(payload));
+        const lane = { ...namespace, company, enabled: true, downloadOrigins: [...graphScope.downloadOrigins],
+          standingGrant: { payload, digest }, handoff: { reference: 'fixture-handoff', validFrom, validUntil } };
+        const peerNamespace = { ...namespace, companyId: 'peer-company', rawParentId: 'peer-raw', readyParentId: 'peer-ready',
+          archiveParentId: 'peer-archive' };
+        const peerPayload = { ...payload, reference: 'peer-intake', company: 'peer-test', namespace: peerNamespace };
+        const peer = { ...lane, ...peerNamespace, company: 'peer-test', handoff: undefined,
+          standingGrant: { payload: peerPayload, digest: await sha256(canonicalJson(peerPayload)) } };
+        // The standing record requires two registered lanes. The machine mode selects exactly one job.
+        const model = createWorkersAiEditorial({ account, token, model: workersAiEditorialModel,
+          async reserve() { throw Error('Revision inspection cannot reserve'); } });
+        const policy = { reference: payload.reference, ownerActor, machineActor: 'fixture-machine', parentGrantDigest: digest,
+          company, rootId: namespace.rootId, companyId: namespace.companyId, rawParentId: namespace.rawParentId,
+          destination, promotionDestination: 'https://example.com/range',
+          editorial: { language: 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1',
+            campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
+          modelRevision: model.revision, validationRevision: machineEditorialValidationRevision, validFrom, validUntil,
+          effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
+        const active = (await fixture.policies.readActive())!;
+        const authority: StandingApproval = { mode: standingMode, sourceSha: setup.sourceSha, bindingDigest: hash('fixture-binding'),
+          databaseId: setup.databaseId, operator: setup.operator,
+          owner: { kind: 'direct', actor: ownerActor, reference: 'fixture-decision', approvedAt: new Date(validFrom).toISOString() },
+          validFrom, validUntil, target: { tenant: namespace.tenant, site: namespace.site, drive: namespace.drive },
+          rootId: namespace.rootId, team: destination.team, channel: destination.channel, companies: [lane, peer],
+          evidence: { passDirectory: directory, producerDirectory: directory, dispatchDirectory: directory },
+          policy: { commit: setup.sourceSha, path: 'routing.yml', sourceDigest: hash(fixture.yamlSource),
+            digest: active.version.digest, revision: active.version.revision, site: active.policy.site },
+          teams: { credentialReference: 'fixture-teams-credential-ref', webhookSha256: hash(fixtureWebhook) },
+          machineDraftTest: { mode: machineDraftTestMode, company, job, machineActor: policy.machineActor,
+            policyDigest: await sha256(canonicalJson(policy)), sourceDigest: await sha256(canonicalJson({
+              folder: setup.raw.id, originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 }))
+                .sort((a, b) => a.id.localeCompare(b.id)),
+            })), account, model: workersAiEditorialModel,
+            budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
+        const path = join(directory, 'standing.json');
+        const bytes = JSON.stringify(authority);
+        await writeFile(path, bytes, { mode: 0o600 });
+        const pin = { path, sourceSha: setup.sourceSha, databaseId: setup.databaseId, digest: hash(bytes) };
+        const checkpoint = () => readMachineDraftCheckpoint(directory, setup);
+        let approvalBytes = '';
+        let usage: Awaited<ReturnType<ProtectedMachineDraftBinding['workersAi']['readAccountUsage']>> | undefined;
+        let wp: ReturnType<typeof harness> | undefined;
+        const transport = vi.fn<typeof fetch>(async (_input, init) => {
+          const request = JSON.parse(String(init?.body));
+          expect(request.messages[0].content).toContain('Copy every article paragraph exactly, in order');
+          expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
+          if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
+          const content = scenario === 'invalid' ? { ...output, sections: [{ ...output.sections[0], paragraphs: ['Changed body.'] }] }
+            : output;
+          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(content) } }],
+            usage: { prompt_tokens: 600, completion_tokens: 300 } });
+        });
+        const binding: ProtectedMachineDraftBinding = {
+          authenticatedMachineActor: policy.machineActor,
+          async readPolicy() {
+            if (scenario === 'final withdrawal' && (await readdir(directory)).some(name => name.endsWith('.inferenceRequest.json')))
+              await writeFile(join(directory, 'WITHDRAWN'), '', { mode: 0o600 });
+            return policy;
+          },
+          policies: fixture.policies,
+          async verifyStaging() {},
+          editorial: { discover: { target: destination, rootId: namespace.rootId, companies: [lane], graph },
+            download: graph.download, downloadOrigins: graphScope.downloadOrigins },
+          async readCandidate(candidate, scope, check) {
+            expect(candidate.key).toBe(`package:${company}:${job}`);
+            expect(scope).toEqual(namespace);
+            await check();
+            return { observed: await fixture.readObservedSource(), setup: { ...setup, evaluatedAt: Date.now() }, namespace: graphScope };
+          },
+          producer: fixture.producer,
+          workersAi: { token, transport, async readAccountUsage() {
+            if (!usage) throw Error('Unavailable fixture meter');
+            return usage;
+          } },
+          async authorizeDispatch(entry, approval) {
+            approvalBytes = approval;
+            return { id: hash(JSON.stringify([pin.digest, lane.handoff.reference, entry.setup])), operator: setup.operator, sourceSha: setup.sourceSha,
+              approvalDigest: hash(approval), keys: [`package:${entry.setup.company}:${entry.setup.job}`],
+              validFrom, expiresAt: validUntil, effects: ['draft', 'media', 'promotion', 'teams', 'archive'] };
+          },
+          dispatch: { db: fixture.db, databaseId: setup.databaseId, sourceSha: setup.sourceSha,
+            async verifyAuthority(approval, attempt) {
+              expect(approval).toBe(approvalBytes);
+              expect(attempt.approvalDigest).toBe(hash(approval));
+            },
+            async bind(entry, guard, site) {
+              const manifest = JSON.parse((await checkpoint())!.manifest) as Manifest;
+              const featured = manifest.featured;
+              if (!('sourceId' in featured)) throw new Error('Fixture image missing');
+              wp ??= harness(entry, { canonical: new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)),
+                webhookSha256: hash(fixtureWebhook), image: { ...featured, bytes: fixture.readyBytes.get(featured.name)! } },
+              { routeSite: site, loseTeamsResponse: scenario === 'provider-uncertain' });
+              return { ...fixture.provider, ...wp.factory(guard, guard) };
+            } },
+        };
+        if (scenario === 'complete') {
+          const wrongSource = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest,
+            sourceDigest: 'f'.repeat(64) } });
+          await writeFile(path, wrongSource);
+          await expect(runProtectedMachineDraft({ ...pin, digest: hash(wrongSource) }, binding))
+            .rejects.toThrow('synthetic_source_mismatch');
+          expect((await readdir(directory)).some(name => name.endsWith('.inferenceReservation.json'))).toBe(false);
+          expect(await checkpoint()).toBeNull();
+          await writeFile(path, bytes);
+          await expect(runProtectedMachineDraft(pin, { ...binding, authenticatedMachineActor: 'another-machine' }))
+            .rejects.toThrow('MACHINE_DRAFT_TEST_SCOPE_DENIED');
+          for (const evidence of [undefined,
+            { account: 'b'.repeat(32), plan: 'free' as const, observedAt: Date.now(), neurons: 0 },
+            { account, plan: 'free' as const, observedAt: Date.now() - 61_000, neurons: 0 }]) {
+            usage = evidence;
+            await expect(runProtectedMachineDraft(pin, binding)).rejects.toMatchObject({
+              state: 'deferred', code: 'budget_account_usage_unavailable',
+            });
+          }
+          usage = { account, plan: 'paid', observedAt: Date.now(), neurons: 0 };
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toMatchObject({ state: 'deferred', code: 'budget_paid_plan_unverified' });
+          usage = { account, plan: 'free', observedAt: Date.now(), neurons: 10_000 };
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toMatchObject({ state: 'deferred', code: 'budget_exhausted' });
+          expect((await readdir(directory)).some(name => name.endsWith('.editorialClaim.json'))).toBe(false);
+          expect(transport).not.toHaveBeenCalled();
+        }
+        usage = { account, plan: 'free', observedAt: Date.now(), neurons: 0 };
+        if (scenario === 'final withdrawal') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_unsubmitted_authority_denied');
+          expect(transport).not.toHaveBeenCalled();
+          expect(await checkpoint()).toBeNull();
+          return;
+        }
+        if (scenario === 'uncertain' || scenario === 'invalid') {
+          const error = scenario === 'uncertain' ? 'model_outcome_uncertain' : 'machine_draft_body_changed';
+          for (let i = 0; i < 2; i++) await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(error);
+          expect(transport).toHaveBeenCalledOnce();
+          expect(await checkpoint()).toBeNull();
+          return;
+        }
+        if (scenario === 'provider-uncertain') {
+          await runProtectedMachineDraft(pin, binding);
+          const writes = wp!.writes();
+          expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);
+          expect(fixture.effects().archive).toBe(0);
+          await expect(runProtectedMachineDraft(pin, binding))
+            .resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'held' } }]);
+          expect(wp!.writes()).toBe(writes);
+          expect(transport).toHaveBeenCalledOnce();
+          return;
+        }
+        await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        const first = await checkpoint();
+        const inventory = await readdir(directory);
+        const setupFile = inventory.find(name => name.endsWith('.machineSetup.json'))!;
+        const originalPin = await readFile(join(directory, setupFile), 'utf8');
+        expect(inventory.filter(name => name.endsWith('.inferenceUsage.json'))).toHaveLength(1);
+        const inference = inventory.find(name => name.endsWith('.inferenceRequest.json'))!;
+        const receipt = JSON.parse(await readFile(join(directory, inference), 'utf8'));
+        expect(receipt).toMatchObject({ company, job, model: workersAiEditorialModel,
+          requestHash: hash(String(transport.mock.calls[0][1]?.body)) });
+        expect(inference).toBe(receipt.claim + '.inferenceRequest.json');
+        expect(inventory).toContain(receipt.reservation + '.inferenceUsage.json');
+        expect(inventory).toContain(receipt.claim + '.editorialProposal.json');
+
+        expect(parseAdvertorial(new TextDecoder().decode(fixture.readyBytes.get(job + '.txt'))).sections[0].paragraphs).toEqual([body]);
+        expect(wp!.submittedSeo()).toEqual({ seoTitle: output.seo.title, description: output.seo.description,
+          focusKeyword: output.seo.focusKeyword });
+        expect(await fixture.db.prepare('SELECT state FROM local_article_journeys').first('state')).toBe('awaiting_editor');
+        const writes = wp!.writes();
+        clock.mockReturnValue(now + 5_000);
+        await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+        expect(await checkpoint()).toEqual(first);
+        expect(await readFile(join(directory, setupFile), 'utf8')).toBe(originalPin);
+        expect(wp!.writes()).toBe(writes);
+        expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);
+        expect(fixture.effects().archive).toBe(1);
+        expect(transport).toHaveBeenCalledOnce();
+        original[0] ^= 1;
+        await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(/synthetic_source_mismatch|historical setup changed/);
+        expect(transport).toHaveBeenCalledOnce();
+        expect(wp!.writes()).toBe(writes);
+        await writeFile(join(directory, 'WITHDRAWN'), '', { mode: 0o600 });
+        await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+        expect(wp!.writes()).toBe(writes);
+      } finally { clock.mockRestore(); await fixture.close(); }
+    });
+  }, 60_000);
