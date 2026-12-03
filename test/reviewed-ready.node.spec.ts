@@ -185,6 +185,8 @@ it.each(['artifact', 'proposal', 'checkpoint', 'outstanding effect'])(
         validFrom: 0, validUntil: Number.MAX_SAFE_INTEGER,
         effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
       const propose = vi.fn(async () => JSON.stringify({ ...rewrite, version: 3,
+        cta: { heading: 'More information', body: 'Read more on the linked page.', buttonLabel: 'Learn more',
+          closingText: 'See the page for details.' },
         sections: [{ heading: rewrite.sections[0].heading, paragraphIndices: [0], refs: [0] }] }));
       let withdrawn = false;
       let clock = setup.evaluatedAt;

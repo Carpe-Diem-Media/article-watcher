@@ -34,8 +34,10 @@ Retain the private request digest, claim and reservation IDs, the bounded respon
 
 ## Metadata-only machine proposals
 
-New machine runs use proposal v3 and validation revision `metadata-only-machine-draft-v2`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application assembles the extracted paragraphs itself. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
+New machine runs use proposal v3 and validation revision `metadata-only-machine-draft-v2`. The model returns headings, ordered paragraph indices, CTA, SEO, and evidence references. The application checks each extracted paragraph before model admission and again on reload. It holds on control characters, directional formatting, unsafe markup, or paragraphs over the existing line limit. It assembles accepted paragraphs exactly. Evidence references remain in the proposal report. The model's metadata and the assembled article are bound to the existing source and approval digests.
 
 Human-reviewed v2 proposals continue to use their existing contract. The historical machine validator can read its stored proposals and holds. Use a new authorized synthetic job for v3 qualification and preserve the VAW-59 claim, response, and budget ledger.
 
-The application rejects material uncertainty, unsupported protected literals, and common patterns for unverified booking, scarcity, and contact information. These checks cannot establish that all generated statements are factually correct. An editor must assess the draft before publication. A deterministic neutral CTA could be supplied as separately authorized configuration in a later change. Invalid model copy holds under this protocol.
+The v3 policy permits one informational CTA tuple for English and one for Afrikaans. The request supplies the permitted wording and the response must match it. The configured destination stays authoritative. A different CTA holds the proposal. The application records the returned CTA in the report and never substitutes fallback copy.
+
+The application also rejects material uncertainty, unsupported protected literals, and common booking, scarcity, contact, and link patterns in generated metadata. These checks are conservative and cannot establish semantic accuracy. An editor must assess the draft before publication.
