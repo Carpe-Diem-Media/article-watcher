@@ -1,0 +1,43 @@
+{
+  "version": 3,
+  "headline": "Practical Sewing Workshop Focuses on Hand Stitching and Seam Inspection",
+  "summary": "A hands‑on sewing workshop invites participants to bring a garment with a loose seam. Attendees will learn hand‑stitching techniques and how to examine and repair seams.",
+  "sections": [
+    {
+      "heading": "Workshop Overview",
+      "paragraphIndices": [
+        0
+      ],
+      "refs": [
+        0
+      ]
+    },
+    {
+      "heading": "Learning Objectives",
+      "paragraphIndices": [
+        1
+      ],
+      "refs": [
+        1
+      ]
+    }
+  ],
+  "cta": {
+    "heading": "More information",
+    "body": "Read more on the linked page.",
+    "buttonLabel": "Learn more",
+    "closingText": "See the page for details."
+  },
+  "seo": {
+    "title": "Practical Sewing Workshop – Hand Stitching & Seam Inspection",
+    "description": "Join a practical sewing workshop to learn hand‑stitching techniques and how to inspect and repair loose seams on garments.",
+    "focusKeyword": "sewing workshop, hand stitching, seam inspection, garment repair"
+  },
+  "refs": [
+    0,
+    1
+  ],
+  "uncertainties": [
+    "The specific date, time, location, and cost of the workshop are not provided in the source material."
+  ]
+}

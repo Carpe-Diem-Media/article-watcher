@@ -3,7 +3,7 @@ import { canonicalJson, sha256 } from './routing/canonical';
 import { parseAdvertorial } from './article-content';
 import { copyTransformInputs } from './editorial-transform';
 import { isCanonicalPromotionUrl, parsePromotionCtaLines } from './promo-cta';
-import { createFolderEditorialPreparation, legacyMachineEditorialValidationRevision, machineEditorialValidationRevision, type FolderEditorialDependencies, type FolderEditorialProposal } from './folder-editorial';
+import { createFolderEditorialPreparation, historicalMetadataValidationRevision, legacyMachineEditorialValidationRevision, machineEditorialValidationRevision, type FolderEditorialDependencies, type FolderEditorialProposal } from './folder-editorial';
 import { reviewedReadyCandidate } from './reviewed-ready';
 import type { PackageRoute } from './routing/route-package';
 import type { MachineReleaseProvenance } from './local-article-journey';
@@ -143,7 +143,8 @@ export function createStandingMachineEditorial(
   const { target, companies } = deps.discover;
   const { revision: modelRevision, propose, admit } = deps.model;
   if (modelRevision !== standing.modelRevision || (standing.validationRevision !== machineEditorialValidationRevision &&
-      standing.validationRevision !== legacyMachineEditorialValidationRevision))
+      standing.validationRevision !== legacyMachineEditorialValidationRevision &&
+      standing.validationRevision !== historicalMetadataValidationRevision))
     throw new Error('AI_DRAFT_EXECUTION_REVISION_MISMATCH');
   if (deps.discover.rootId !== standing.rootId || companies.length !== 1 ||
       companies[0].company !== standing.company || companies[0].companyId !== standing.companyId ||

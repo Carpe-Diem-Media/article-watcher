@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { parseAdvertorial } from '../src/article-content';
-import { legacyMachineEditorialValidationRevision, machineEditorialValidationRevision } from '../src/folder-editorial';
+import { historicalMetadataValidationRevision, legacyMachineEditorialValidationRevision, machineEditorialValidationRevision } from '../src/folder-editorial';
 import type { Manifest } from '../src/local-article-journey';
 import { runProtectedMachineDraft, type ProtectedMachineDraftBinding } from '../src/protected-machine-draft';
 import { canonicalJson, sha256 } from '../src/routing/canonical';
@@ -14,18 +14,20 @@ import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
 import { createPinnedRouteFixture } from './support/pinned-route-fixture';
 import { createRoutedStagingFixture } from './support/routed-staging-fixture';
 import rejectedVaw59 from './fixtures/vaw-60-rejected-editorial.json';
+import heldV3 from './fixtures/vaw-59-v3-held-response.json';
 
 const account = 'a'.repeat(32);
 const token = 'synthetic-fixture-value';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const paragraphs = ['A repair workshop for everyday items',
-  'Bring one item that needs a small repair. The workshop covers simple hand stitching and how to check a loose seam. Bring the item you want to work on.'];
+const paragraphs = ['A practical sewing workshop',
+  'Bring a garment with a loose seam. The workshop covers hand stitching and how to inspect a seam.'];
 const body = paragraphs.join('\n\n') + '\n';
-const output = { version: 3, headline: 'Prepare for the workshop', summary: 'Know what to bring.',
-  sections: [{ heading: 'Before the workshop', paragraphIndices: [0, 1], refs: [0, 1] }],
-  cta: { heading: 'More information', body: 'Read more on the linked page.', buttonLabel: 'Learn more', closingText: 'See the page for details.' },
-  seo: { title: 'Workshop guide', description: 'What to bring to the workshop.', focusKeyword: 'workshop guide' },
-  refs: [0], uncertainties: [] };
+const output = { version: 4, headline: paragraphs[0], summary: paragraphs[1],
+  sections: [{ heading: 'hand stitching', paragraphIndices: [0, 1], refs: [0, 1] }],
+  cta: heldV3.cta,
+  seo: { title: paragraphs[0], description: 'The workshop covers hand stitching and how to inspect a seam.',
+    focusKeyword: 'sewing workshop' },
+  refs: [0, 1], uncertainties: [] };
 
 const unsafeSources = {
   'embedded control': 'Bring one item.\u0007',
@@ -43,6 +45,9 @@ const unsupportedMetadata = {
 } as const;
 
 const invalidResponses = {
+  'recorded v3 uncertainty': { ...heldV3, version: 4 },
+  'invented seam repair': { summary: heldV3.summary },
+  'genuine material uncertainty': { uncertainties: ['The source contradicts itself about what participants may bring.'] },
   ...unsupportedMetadata,
   'missing index': { sections: [{ ...output.sections[0], paragraphIndices: [0] }] },
   'duplicate index': { sections: [{ ...output.sections[0], paragraphIndices: [0, 0] }] },
@@ -56,6 +61,9 @@ const invalidResponses = {
   'unresolved uncertainty': { uncertainties: ['The registration process is unknown.'] },
 } as const;
 const expectedFailures: Record<keyof typeof invalidResponses, string> = {
+  'recorded v3 uncertainty': 'unresolved_material_uncertainty',
+  'invented seam repair': 'unsupported_metadata_span',
+  'genuine material uncertainty': 'unresolved_material_uncertainty',
   'missing index': 'invalid_paragraph_coverage',
   'duplicate index': 'invalid_paragraph_coverage',
   'invalid index': 'invalid_paragraph_coverage',
@@ -74,20 +82,20 @@ const expectedFailures: Record<keyof typeof invalidResponses, string> = {
   'unresolved uncertainty': 'unresolved_material_uncertainty',
 };
 
-it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol', 'complete Afrikaans', ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
+it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol', 'historical metadata protocol', 'complete Afrikaans', ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
       const af = scenario.includes('Afrikaans');
-      const selectedOutput = af ? { ...output, headline: 'Berei voor vir die werkswinkel',
-        summary: 'Vind uit wat om saam te bring.',
-        sections: [{ ...output.sections[0], heading: 'Voor die werkswinkel' }],
-        seo: { title: 'Werkswinkelgids', description: 'Wat om saam te bring.', focusKeyword: 'herstelwerkswinkel' }, cta: { heading: 'Meer inligting', body: 'Lees meer op die gekoppelde bladsy.',
-        buttonLabel: 'Lees meer', closingText: 'Sien die bladsy vir besonderhede.' } } : output;
-      const unsafeSource = unsafeSources[scenario as keyof typeof unsafeSources];
       const originalParagraphs = af
         ? ["’n Werkswinkel oor alledaagse herstelwerk.", 'Bring een item wat herstelwerk nodig het.']
         : paragraphs;
+      const selectedOutput = af ? { ...output, headline: originalParagraphs[0], summary: originalParagraphs[1],
+        sections: [{ ...output.sections[0], heading: 'alledaagse herstelwerk' }],
+        seo: { title: originalParagraphs[0], description: originalParagraphs[1], focusKeyword: 'herstelwerk' },
+        cta: { heading: 'Meer inligting', body: 'Lees meer op die gekoppelde bladsy.',
+          buttonLabel: 'Lees meer', closingText: 'Sien die bladsy vir besonderhede.' } } : output;
+      const unsafeSource = unsafeSources[scenario as keyof typeof unsafeSources];
       const original = new TextEncoder().encode(unsafeSource ? paragraphs[0] + '\n' + unsafeSource
         : af ? originalParagraphs.join('\n\n') + '\n' : body);
       const fixture = await createPinnedRouteFixture({ slot: 'first', staging: true, localJob: 'vaw-58-test-fixture',
@@ -134,7 +142,8 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
           editorial: { language: af ? 'af' as const : 'en' as const, houseStyle: 'Clear English', configurationRevision: 'fixture-v1',
             campaign: { status: 'verified' as const, facts: [], protectedLiterals: [] } },
           modelRevision: model.revision, validationRevision: scenario === 'historical protocol'
-            ? legacyMachineEditorialValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
+            ? legacyMachineEditorialValidationRevision : scenario === 'historical metadata protocol'
+              ? historicalMetadataValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
         const active = (await fixture.policies.readActive())!;
         const authority: StandingApproval = { mode: standingMode, sourceSha: setup.sourceSha, bindingDigest: hash('fixture-binding'),
@@ -164,7 +173,10 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         const transport = vi.fn<typeof fetch>(async (_input, init) => {
           const request = JSON.parse(String(init?.body));
           expect(request.messages[0].content).toContain('Do not return or modify article body text');
-          expect(request.response_format.json_schema.name).toBe('editorial_proposal_v3');
+          expect(request.response_format.json_schema.name).toBe('editorial_proposal_v4');
+          expect(request.messages[0].content).toContain('Omit absent dates, times, prices, locations and registration information');
+          expect(request.messages[0].content).toContain('Only report material uncertainty');
+          expect(request.messages[0].content).toContain('exact contiguous phrases or sentences');
           expect(request.response_format.json_schema.schema.properties.sections.items.properties).not.toHaveProperty('paragraphs');
           expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
           if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
@@ -259,7 +271,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
           await assertNoEffects();
           return;
         }
-        if (scenario === 'historical protocol') {
+        if (scenario === 'historical protocol' || scenario === 'historical metadata protocol') {
           await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('legacy_machine_protocol_read_only');
           expect(transport).not.toHaveBeenCalled();
           expect(await checkpoint()).toBeNull();
