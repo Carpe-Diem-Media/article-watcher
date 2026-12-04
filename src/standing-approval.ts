@@ -4,6 +4,7 @@ import { preparedArticleKey } from './article-pipeline';
 import { isDigest } from './routing/policy';
 import { currentStandingGrant, type StandingCompany } from './standing-intake';
 import { readProtectedOperatorRecord, validBatchNamespace, type SupervisedApproval } from './supervised-approval';
+import type { WorkersAiReasoningEffort } from './workers-ai-editorial';
 
 export const standingMode = 'standing-staging-v1';
 export const machineDraftTestMode = 'standing-machine-draft-test-v1';
@@ -54,6 +55,7 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
     sourceDigest: string;
     account: string;
     model: '@cf/openai/gpt-oss-120b';
+    reasoningEffort?: WorkersAiReasoningEffort;
     budgetDirectory: string;
     utcDay: string;
     dailyNeurons: number;
@@ -110,6 +112,7 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
           !/^vaw-58-test-[a-z0-9-]{1,60}$/.test(machine.job) || !present(machine.machineActor) ||
           machine.machineActor === owner.actor || !isDigest(machine.policyDigest) ||
           !/^[a-f0-9]{32}$/.test(machine.account) || machine.model !== '@cf/openai/gpt-oss-120b' ||
+          (Object.hasOwn(machine, 'reasoningEffort') && machine.reasoningEffort !== 'medium' && machine.reasoningEffort !== 'low') ||
           !isAbsolute(machine.budgetDirectory) || !/^\d{4}-\d{2}-\d{2}$/.test(machine.utcDay) ||
           ![machine.dailyNeurons, machine.reserveForOtherUsage].every(value =>
             Number.isSafeInteger(value) && value >= 0 && value <= 10_000)) throw Error();

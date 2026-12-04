@@ -14,7 +14,7 @@ The authorization expires at the earlier of its stated UTC deadline and withdraw
 | --- | --- |
 | Source | One synthetic article and one supported image under a registered TEST company's approved RAW folder. Use one new `vaw-58-test-` job name. |
 | Cloudflare | Previously used account ending `08abb2` is the candidate. Confirm the exact account, Workers Free plan, inference permission and current-day account-wide usage before approval. Keep the token in the private binding. |
-| Model | `@cf/openai/gpt-oss-120b`, medium reasoning, one non-streaming request, maximum 4,096 completion tokens, 90-second application deadline. Confirm current account eligibility. |
+| Model | `@cf/openai/gpt-oss-120b`, one non-streaming request, maximum 4,096 completion tokens, 90-second application deadline. Confirm current account eligibility. The owner-pinned `machineDraftTest.reasoningEffort` accepts `medium` or `low`. Omitted and explicit `medium` use the certified medium request and revision. Use `low` only for a fresh job with explicit owner authority and independent clearance. |
 | Budget | One UTC day and one reservation for the exact request as estimated by the adapter. Use the existing ledger and reserve headroom for verified other usage. Owner must set an explicit numeric daily cap and reserve in the private record. The historical day-specific allowance does not apply. |
 | Window | One staffed staging window, at most 60 minutes, entirely inside the approved UTC day. Record exact start, expiry and operator. |
 | Targets | Pin the exact isolated D1, scoped SharePoint TEST lanes, staging WordPress database and uploads fingerprints, and approved TEST Teams channel and credential reference. Use the existing verified target registration. |

@@ -4,6 +4,7 @@ import { TransformIssue } from './editorial-transform';
 import type { FolderEditorialDependencies } from './folder-editorial';
 
 export const workersAiEditorialModel = '@cf/openai/gpt-oss-120b';
+export type WorkersAiReasoningEffort = 'medium' | 'low';
 const rates = { input: 31818, output: 68182 };
 const outputTokens = 4096;
 const maxBytes = 64 * 1024;
@@ -28,6 +29,7 @@ export interface WorkersAiOptions {
   account: string;
   token: string;
   model: typeof workersAiEditorialModel;
+  reasoningEffort?: WorkersAiReasoningEffort;
   transport?: typeof fetch;
   evidenceDirectory?: string;
   beforeSubmit?(): Promise<void>;
@@ -74,7 +76,8 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
   if (!/^[a-f0-9]{32}$/.test(account) || !token.trim()) fail('model_configuration');
   if (model !== workersAiEditorialModel) fail('model_unsupported');
   const url = 'https://api.cloudflare.com/client/v4/accounts/' + account + '/ai/v1/chat/completions';
-  const reasoningEffort = 'medium';
+  const reasoningEffort = Object.hasOwn(options, 'reasoningEffort') ? options.reasoningEffort : 'medium';
+  if (reasoningEffort !== 'medium' && reasoningEffort !== 'low') fail('model_configuration');
   const revision = JSON.stringify({ account, model, adapter: 'workers-ai-exact-body-v1', reasoningEffort, outputTokens, deadlineMs });
   const evidence = options.evidenceDirectory && createRoutedPassStore(options.evidenceDirectory);
   return {

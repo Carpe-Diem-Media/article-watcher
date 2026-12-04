@@ -66,6 +66,7 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     },
   });
   const model = createWorkersAiEditorial({ account: selected.account, model: selected.model,
+    ...(selected.reasoningEffort !== undefined && { reasoningEffort: selected.reasoningEffort }),
     token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
       await assertRead();
       const policy = await binding.readPolicy();
