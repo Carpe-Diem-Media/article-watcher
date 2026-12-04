@@ -21,6 +21,7 @@ const account = 'a'.repeat(32);
 const token = 'synthetic-fixture-value';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const body = heldV4.source;
+const readingLesson = await readFile(new URL('./fixtures/vaw61-reading-lesson.txt', import.meta.url), 'utf8');
 const paragraphs = body.split(/\r?\n/).filter(Boolean);
 const output = { version: 5, headline: 0, summary: [1, 2], sections: [],
   seo: { title: 0, description: [1, 2], focusKeyword: 0 }, uncertainties: [] };
@@ -55,17 +56,20 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
+it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
   ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
       const af = scenario.includes('Afrikaans');
+      const low = scenario === 'complete low';
+      const compareReadingLesson = scenario === 'complete' || low;
+      const reasoning = low ? { reasoningEffort: 'low' as const } : {};
       const originalParagraphs = af
         ? ['Sigbare herstelwerk', 'Gebruik net materiaal met dieselfde gewig',
           'Toets jou steke op ’n los stukkie materiaal.']
-        : [...paragraphs];
+        : compareReadingLesson ? readingLesson.split(/\r?\n/).filter(Boolean) : [...paragraphs];
       if (scenario === 'partial-word inversion') originalParagraphs[0] = 'An unsafe patch should be replaced.';
       if (scenario === 'booking in selected metadata') originalParagraphs[0] = 'Registration is open.';
       if (scenario === 'bare domain in selected metadata') originalParagraphs[0] = 'Read more at workshop.example.com.';
@@ -112,7 +116,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         const peer = { ...lane, ...peerNamespace, company: 'peer-test', handoff: undefined,
           standingGrant: { payload: peerPayload, digest: await sha256(canonicalJson(peerPayload)) } };
         // The standing record requires two registered lanes. The machine mode selects exactly one job.
-        const model = createWorkersAiEditorial({ account, token, model: workersAiEditorialModel,
+        const model = createWorkersAiEditorial({ account, token, model: workersAiEditorialModel, ...reasoning,
           async reserve() { throw Error('Revision inspection cannot reserve'); } });
         const policy = { reference: payload.reference, ownerActor, machineActor: 'fixture-machine', parentGrantDigest: digest,
           company, rootId: namespace.rootId, companyId: namespace.companyId, rawParentId: namespace.rawParentId,
@@ -124,6 +128,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
               ? historicalMetadataValidationRevision : scenario === 'historical extractive protocol'
                 ? historicalExtractiveValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
+        let currentPolicy = policy;
         const active = (await fixture.policies.readActive())!;
         const authority: StandingApproval = { mode: standingMode, sourceSha: setup.sourceSha, bindingDigest: hash('fixture-binding'),
           databaseId: setup.databaseId, operator: setup.operator,
@@ -138,7 +143,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
             policyDigest: await sha256(canonicalJson(policy)), sourceDigest: await sha256(canonicalJson({
               folder: setup.raw.id, originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 }))
                 .sort((a, b) => a.id.localeCompare(b.id)),
-            })), account, model: workersAiEditorialModel,
+            })), account, model: workersAiEditorialModel, ...reasoning,
             budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
         const path = join(directory, 'standing.json');
         const bytes = JSON.stringify(authority);
@@ -150,7 +155,14 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         let wp: ReturnType<typeof harness> | undefined;
         const writeReady = vi.spyOn(fixture.producer.storage, 'createReadyFile');
         const transport = vi.fn<typeof fetch>(async (_input, init) => {
-          const request = JSON.parse(String(init?.body));
+          const serialized = String(init?.body);
+          const request = JSON.parse(serialized);
+          expect(request.reasoning_effort).toBe(low ? 'low' : 'medium');
+          if (compareReadingLesson) {
+            expect(Buffer.byteLength(serialized)).toBe(low ? 2159 : 2162);
+            expect(hash(serialized)).toBe(low ? 'dbfe27306d30ebf06d986eb8f3b10ad690a3510f186eedcc87b81a51849910b6'
+              : '6e82a431e65a8388ddaab1954ba9e1cac7e61eaa3ffe9c373ceb73d5584d105f');
+          }
           expect(request.messages[0].content).toContain('Software preserves the entire body and supplies the CTA');
           expect(request.response_format.json_schema.name).toBe('editorial_proposal_v5');
           const fields = request.response_format.json_schema.schema.properties;
@@ -167,7 +179,7 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
           async readPolicy() {
             if (scenario === 'final withdrawal' && (await readdir(directory)).some(name => name.endsWith('.inferenceRequest.json')))
               await writeFile(join(directory, 'WITHDRAWN'), '', { mode: 0o600 });
-            return policy;
+            return currentPolicy;
           },
           policies: fixture.policies,
           async verifyStaging() {},
@@ -205,7 +217,18 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
               return { ...fixture.provider, ...wp.factory(guard, guard) };
             } },
         };
+        // Even a runtime property on the private binding cannot select protected reasoning.
+        if (low) Object.assign(binding.workersAi, { reasoningEffort: 'medium' });
         if (scenario === 'complete') {
+          for (const reasoningEffort of [null, 'high', '', 'unknown', 0]) {
+            const invalid = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest, reasoningEffort } });
+            await writeFile(path, invalid);
+            await expect(runProtectedMachineDraft({ ...pin, digest: hash(invalid) }, binding))
+              .rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+          }
+          expect(await readdir(directory)).not.toContainEqual(expect.stringMatching(/inferenceReservation\.json$/));
+          expect(transport).not.toHaveBeenCalled();
+          await writeFile(path, bytes);
           const wrongSource = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest,
             sourceDigest: 'f'.repeat(64) } });
           await writeFile(path, wrongSource);
@@ -290,6 +313,10 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         expect(receipt).toMatchObject({ company, job, model: workersAiEditorialModel,
           requestHash: hash(String(transport.mock.calls[0][1]?.body)) });
         expect(inference).toBe(receipt.claim + '.inferenceRequest.json');
+        if (compareReadingLesson) {
+          expect(JSON.parse(await readFile(join(directory, receipt.reservation + '.inferenceReservation.json'), 'utf8')))
+            .toMatchObject({ neurons: 381 });
+        }
         expect(inventory).toContain(receipt.reservation + '.inferenceUsage.json');
         expect(inventory).toContain(receipt.claim + '.editorialProposal.json');
 
@@ -324,6 +351,22 @@ it.each(['complete', 'uncertain', 'provider-uncertain', 'final withdrawal', 'his
         expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);
         expect(fixture.effects().archive).toBe(1);
         expect(transport).toHaveBeenCalledOnce();
+        if (low) {
+          const mediumRevision = createWorkersAiEditorial({ account, token, model: workersAiEditorialModel,
+            async reserve() { throw Error('Revision inspection cannot reserve'); } }).revision;
+          currentPolicy = { ...policy, modelRevision: mediumRevision };
+          const changed = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest,
+            reasoningEffort: 'medium', policyDigest: await sha256(canonicalJson(currentPolicy)) } });
+          await writeFile(path, changed);
+          await expect(runProtectedMachineDraft({ ...pin, digest: hash(changed) }, binding))
+            .rejects.toThrow('Machine draft historical setup changed');
+          expect(transport).toHaveBeenCalledOnce();
+          expect(wp!.writes()).toBe(writes);
+          expect(writeReady.mock.calls).toHaveLength(readyWrites);
+          expect(await checkpoint()).toEqual(first);
+          await writeFile(path, bytes);
+          currentPolicy = policy;
+        }
         original[0] ^= 1;
         await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(/synthetic_source_mismatch|historical setup changed/);
         expect(transport).toHaveBeenCalledOnce();

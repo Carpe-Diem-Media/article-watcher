@@ -82,3 +82,36 @@ it.each([
   expect(transport).toHaveBeenCalledOnce();
   expect(recordUsage).toHaveBeenCalledOnce();
 });
+
+it('keeps explicit medium identical to the certified default and makes low distinct', async () => {
+  const transport = vi.fn<typeof fetch>(async () => Response.json({
+    choices: [{ finish_reason: 'stop', message: { content: '{"version":2}' } }],
+  }));
+  const options = { account, token: 'synthetic-fixture-value', model: workersAiEditorialModel, transport,
+    reserve: vi.fn(async (_account: string, _neurons: number) => ({ assertCurrent() {}, async recordUsage() {} })) };
+  const legacy = createWorkersAiEditorial(options);
+  const medium = createWorkersAiEditorial({ ...options, reasoningEffort: 'medium' });
+  const low = createWorkersAiEditorial({ ...options, reasoningEffort: 'low' });
+  expect(legacy.revision).toBe(JSON.stringify({ account, model: workersAiEditorialModel,
+    adapter: 'workers-ai-exact-body-v1', reasoningEffort: 'medium', outputTokens: 4096, deadlineMs: 90_000 }));
+  expect(medium.revision).toBe(legacy.revision);
+  expect(low.revision).not.toBe(legacy.revision);
+  expect(JSON.parse(low.revision).reasoningEffort).toBe('low');
+  for (const adapter of [legacy, medium, low]) {
+    const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
+    await infer(request, AbortSignal.timeout(1000));
+  }
+  const bodies = transport.mock.calls.map(([, init]) => String(init?.body));
+  expect(bodies[1]).toBe(bodies[0]);
+  expect(bodies[2]).toBe(bodies[0].replace('"reasoning_effort":"medium"', '"reasoning_effort":"low"'));
+  expect(options.reserve.mock.calls[2]).toEqual(options.reserve.mock.calls[0]);
+});
+
+it.each([null, 'high', '', 'unknown', 0, undefined])('denies invalid explicit reasoning effort %j before effects', reasoningEffort => {
+  const reserve = vi.fn();
+  const transport = vi.fn<typeof fetch>();
+  expect(() => createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel,
+    reasoningEffort: reasoningEffort as never, reserve, transport })).toThrow(expect.objectContaining({ code: 'model_configuration' }));
+  expect(reserve).not.toHaveBeenCalled();
+  expect(transport).not.toHaveBeenCalled();
+});
