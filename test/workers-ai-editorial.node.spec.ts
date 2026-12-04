@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { folderEditorialSchema } from '../src/folder-editorial';
 import { createWorkersAiEditorial, workersAiEditorialModel } from '../src/workers-ai-editorial';
@@ -54,4 +55,30 @@ it('rechecks the reservation after the asynchronous authority check and refuses 
   await expect(infer(request, new AbortController().signal)).rejects.toThrow('Expired reservation');
   expect(events).toEqual(['authority', 'reservation']);
   expect(transport).not.toHaveBeenCalled();
+});
+
+const truncatedContent = JSON.parse(readFileSync(new URL('./fixtures/vaw61-truncated-content.json', import.meta.url), 'utf8')) as string;
+
+it.each([
+  { name: 'truncation', finish: 'length', message: { content: truncatedContent }, code: 'model_truncated' },
+  { name: 'refusal', finish: 'stop', message: { content: null, refusal: 'Fixture refusal' }, code: 'model_invalid_envelope' },
+  { name: 'invalid JSON', finish: 'stop', message: { content: '{' }, code: 'model_invalid_json' },
+])('records usage once before rejecting $name', async ({ finish, message, code }) => {
+  const recordUsage = vi.fn(async () => {});
+  const transport = vi.fn<typeof fetch>(async () => Response.json({
+    model: workersAiEditorialModel,
+    choices: [{ finish_reason: finish, message }],
+    // Synthetic usage. The historical truncation did not retain provider counts.
+    usage: { prompt_tokens: 270, completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 100 } },
+  }));
+  const adapter = createWorkersAiEditorial({ account, token: 'synthetic-fixture-value', model: workersAiEditorialModel,
+    reserve: async () => ({ assertCurrent() {}, recordUsage }), transport });
+  const infer = await adapter.admit(request, { company: 'fixture', job: 'fixture', revision: 'a'.repeat(64), claim: 'b'.repeat(64) });
+  await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code });
+  expect(recordUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    inputTokens: 270, outputTokens: 4096, reasoningTokens: 100, elapsedMs: expect.any(Number),
+  }));
+  await expect(infer(request, new AbortController().signal)).rejects.toMatchObject({ code: 'model_reservation_unavailable' });
+  expect(transport).toHaveBeenCalledOnce();
+  expect(recordUsage).toHaveBeenCalledOnce();
 });
