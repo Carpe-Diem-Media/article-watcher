@@ -170,12 +170,6 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
         const result = envelope;
         if (!Array.isArray(result.choices) || result.choices.length !== 1) fail('model_invalid_envelope');
         const choice = object(result.choices[0]);
-        if (choice.finish_reason === 'length') fail('model_truncated');
-        const message = object(choice.message);
-        const tools = message.tool_calls;
-        if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' ||
-            (tools != null && (!Array.isArray(tools) || tools.length > 0)) || message.function_call || message.refusal)
-          fail('model_invalid_envelope');
         if (reservation) {
           const raw = result.usage as Record<string, unknown> | undefined;
           const details = raw?.completion_tokens_details as Record<string, unknown> | undefined;
@@ -195,6 +189,12 @@ export function createWorkersAiEditorial(options: WorkersAiOptions):
             });
           } catch { fail('model_usage_evidence_unavailable'); }
         }
+        if (choice.finish_reason === 'length') fail('model_truncated');
+        const message = object(choice.message);
+        const tools = message.tool_calls;
+        if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' ||
+            (tools != null && (!Array.isArray(tools) || tools.length > 0)) || message.function_call || message.refusal)
+          fail('model_invalid_envelope');
         object(parse(message.content));
         return message.content;
       };
