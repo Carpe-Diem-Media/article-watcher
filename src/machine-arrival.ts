@@ -21,7 +21,7 @@ export async function openMachineArrival(directory: string, scope: string, hashe
       throw new Error('MACHINE_ARRIVAL_UNSETTLED');
   }
 
-  let observed: Folder | undefined;
+  let observed: Folder | undefined = saved && { id: saved.folder, name: saved.job };
   async function select(folders: readonly Folder[]) {
     if (!baseline) {
       await assertPrepare();
@@ -43,7 +43,6 @@ export async function openMachineArrival(directory: string, scope: string, hashe
   }
 
   async function selection(candidate: DiscoveredJob): Promise<Selection> {
-    if (saved && candidate.folder.id !== saved.folder) throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
     if (candidate.originals.length !== Object.keys(hashes).length ||
         candidate.originals.some(file => !Object.hasOwn(hashes, file.name)))
       throw new Error('DISCOVERY_RAW_INVENTORY_INVALID');

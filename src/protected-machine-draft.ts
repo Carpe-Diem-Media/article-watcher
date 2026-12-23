@@ -160,7 +160,7 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   const app = await createOfflineMachineDraft({
     namespace, issuer: record.owner.actor, machineActor: selected.machineActor, now: Date.now,
     expectedRouting: record.policy, setupDirectory: record.evidence.passDirectory, producerDirectory: record.evidence.producerDirectory, policies: binding.policies,
-    editorial: { ...binding.editorial, selectedJob: job, expectedSourceDigest: sourceDigest, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
+    editorial: { ...binding.editorial, selectedJob: selectJob, expectedSourceDigest: sourceDigest, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
       discover: { target: record.target, rootId: record.rootId, companies: [company],
         graph: { ...binding.editorial.discover.graph, async request(input, init) {
           await (arrival ? assertPrepare() : assertRead());

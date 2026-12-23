@@ -56,7 +56,8 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival bytes', 'arrival inventory drift', 'complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival bytes', 'arrival inventory drift',
+  'arrival admission collision', 'arrival restart collision', 'complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
   'watch grant expires', 'watch policy expires',
   'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
@@ -133,7 +134,9 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
             rawListings++;
             if (rawListings === 1) return Response.json({ value: [sibling] });
             const extra = { ...result.value[0], id: 'second-new-folder', name: 'vaw-58-test-second' };
-            if (scenario === 'arrival ambiguous') return Response.json({ value: [sibling, ...result.value, extra] });
+            if (scenario === 'arrival ambiguous' || scenario === 'arrival admission collision' && rawListings >= 4 ||
+                scenario === 'arrival restart collision' && rawListings >= 5)
+              return Response.json({ value: [sibling, ...result.value, extra] });
             if (scenario === 'arrival replaced' && rawListings === 3) return Response.json({ value: [sibling, extra] });
           }
           return Response.json({ value: [...result.value, sibling] });
@@ -337,7 +340,13 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
           const meter = vi.spyOn(binding.workersAi, 'readAccountUsage');
           const candidate = vi.spyOn(binding, 'readCandidate');
           if (scenario !== 'arrival complete') {
-            const reason = { 'arrival ambiguous': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival replaced': 'MACHINE_ARRIVAL_REPLACED',
+            if (scenario === 'arrival restart collision') {
+              candidate.mockRejectedValueOnce(Error('interrupted after selection'));
+              await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('interrupted after selection');
+              candidate.mockClear();
+            }
+            const reason = { 'arrival admission collision': 'MACHINE_ARRIVAL_AMBIGUOUS',
+              'arrival restart collision': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival ambiguous': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival replaced': 'MACHINE_ARRIVAL_REPLACED',
               'arrival bytes': 'synthetic_source_mismatch', 'arrival inventory drift': 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED' };
             await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(reason[scenario as keyof typeof reason]);
             if (scenario !== 'arrival bytes') expect(candidate).not.toHaveBeenCalled();

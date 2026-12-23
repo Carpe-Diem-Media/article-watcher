@@ -126,7 +126,7 @@ const assemblyRevision = 'whole-source-lines-v1';
 
 export interface FolderEditorialDependencies {
   directory: string;
-  selectedJob?: string;
+  selectedJob?: Discovery[6];
   expectedSourceDigest?: string;
   mode?: typeof machineEditorialValidationRevision | typeof historicalExtractiveValidationRevision |
     typeof historicalMetadataValidationRevision | typeof legacyMachineEditorialValidationRevision;
