@@ -57,6 +57,7 @@ const invalidResponses = {
 } as const;
 
 it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+  'watch grant expires', 'watch policy expires',
   'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
   ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
@@ -124,9 +125,11 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
         const now = Date.now();
         const validFrom = now - 120_000;
         const validUntil = now + 600_000;
+        const midScan = now + 1_000;
         const ownerActor = 'fixture-owner';
         const payload = { issuer: ownerActor, reference: 'campaign-grant', revision: 'fixture-v1', company, namespace,
-          validFrom, validUntil, stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
+          validFrom, validUntil: scenario === 'watch grant expires' ? midScan : validUntil,
+          stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
           destinations: { wordpress: destination.wpOrigin, team: destination.team, channel: destination.channel } };
         const digest = await sha256(canonicalJson(payload));
         const lane = { ...namespace, company, enabled: true, downloadOrigins: [...graphScope.downloadOrigins],
@@ -147,7 +150,8 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
           modelRevision: model.revision, validationRevision: scenario === 'historical protocol'
             ? legacyMachineEditorialValidationRevision : scenario === 'historical metadata protocol'
               ? historicalMetadataValidationRevision : scenario === 'historical extractive protocol'
-                ? historicalExtractiveValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
+                ? historicalExtractiveValidationRevision : machineEditorialValidationRevision,
+          validFrom, validUntil: scenario === 'watch policy expires' ? midScan : validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
         let currentPolicy = policy;
         const active = (await fixture.policies.readActive())!;
@@ -299,15 +303,24 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
           expect(wp).toBeUndefined();
           expect(fixture.effects().archive).toBe(0);
         };
-        if (scenario === 'watch wrong tenant' || scenario === 'watch replaced inventory') {
+        const expiresDuringScan = scenario === 'watch grant expires' || scenario === 'watch policy expires';
+        if (scenario === 'watch wrong tenant' || scenario === 'watch replaced inventory' || expiresDuringScan) {
           const wrongTenant = scenario === 'watch wrong tenant';
           if (wrongTenant) graph.tenant = 'another-tenant';
+          const request = graph.request;
           const requests = vi.spyOn(graph, 'request');
+          if (expiresDuringScan) requests.mockImplementationOnce(async (input, init) => {
+            const response = await request(input, init);
+            clock.mockReturnValue(midScan);
+            return response;
+          });
           const readCandidate = vi.spyOn(binding, 'readCandidate');
           const meter = vi.spyOn(binding.workersAi, 'readAccountUsage');
           await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(
-            wrongTenant ? 'DISCOVERY_NAMESPACE_MISMATCH' : 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
+            wrongTenant ? 'DISCOVERY_NAMESPACE_MISMATCH' : expiresDuringScan
+              ? 'MACHINE_DRAFT_TEST_PREPARE_DENIED' : 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
           if (wrongTenant) expect(requests).not.toHaveBeenCalled();
+          else if (expiresDuringScan) expect(requests).toHaveBeenCalledOnce();
           else expect(watchedReads).toBe(3);
           expect(readCandidate).not.toHaveBeenCalled();
           expect(meter).not.toHaveBeenCalled();

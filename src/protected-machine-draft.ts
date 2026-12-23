@@ -45,6 +45,20 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     if (await standingWithdrawn(pin, 'INTAKE-' + ownerDigest(company.company)))
       throw new Error('MACHINE_DRAFT_TEST_INTAKE_WITHDRAWN');
   };
+  const assertPrepare = async () => {
+    await assertRead();
+    const policy = await binding.readPolicy();
+    const current = await readStandingApproval(pin);
+    const currentCompany = current.companies.find(item => item.company === selected.company);
+    const grant = await currentStandingGrant(currentCompany, namespace, Date.now(), 'preparation', current.owner.actor);
+    const matches = policy && await sha256(canonicalJson(policy)) === selected.policyDigest;
+    await assertRead();
+    const now = Date.now();
+    if (!matches || !grant || policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
+        now < grant.payload.validFrom || now >= grant.payload.validUntil ||
+        now < policy.validFrom || now >= policy.validUntil || new Date(now).toISOString().slice(0, 10) !== selected.utcDay)
+      throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
+  };
   const assertHandoff = async (attempt?: Attempt) => {
     await assertRead();
     const handoff = company.handoff!;
@@ -67,20 +81,13 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       if (timeout.aborted || performance.now() >= deadline) throw new Error('MACHINE_DRAFT_TEST_WATCH_TIMEOUT');
     };
     const graph = { ...binding.editorial.discover.graph, async request(input: string | URL | Request, init?: RequestInit) {
-      await assertRead();
+      await assertPrepare();
       checkDeadline();
       const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
       return binding.editorial.discover.graph.request(input, { ...init, signal });
     } };
     while (true) {
       checkDeadline();
-      await assertRead();
-      const policy = await binding.readPolicy();
-      const grant = await currentStandingGrant(company, namespace, Date.now(), 'preparation', record.owner.actor);
-      if (!policy || await sha256(canonicalJson(policy)) !== selected.policyDigest || !grant ||
-          policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
-          Date.now() < policy.validFrom || Date.now() >= policy.validUntil)
-        throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
       const scan = await discoverRoutedJobs(record.target, record.rootId, [company], graph,
         assertRead, 'editorial-proposal', selected.job, watch.filenames).catch(error => {
           checkDeadline();
@@ -118,20 +125,8 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   });
   const model = createWorkersAiEditorial({ account: selected.account, model: selected.model,
     ...(selected.reasoningEffort !== undefined && { reasoningEffort: selected.reasoningEffort }),
-    token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
-      await assertRead();
-      const policy = await binding.readPolicy();
-      const current = await readStandingApproval(pin);
-      const currentCompany = current.companies.find(item => item.company === selected.company);
-      const grant = await currentStandingGrant(currentCompany, namespace, Date.now(), 'preparation', current.owner.actor);
-      const matches = policy && await sha256(canonicalJson(policy)) === selected.policyDigest;
-      await assertRead();
-      const now = Date.now();
-      if (!matches || !grant || policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
-          now < grant.payload.validFrom || now >= grant.payload.validUntil ||
-          now < policy.validFrom || now >= policy.validUntil || new Date(now).toISOString().slice(0, 10) !== selected.utcDay)
-        throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
-    },
+    token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport,
+    beforeSubmit: assertPrepare,
   });
   const scopedRead = <Args extends unknown[], Result>(read: (...args: Args) => Promise<Result>) =>
     async (...args: Args) => { await assertRead(); return read(...args); };
