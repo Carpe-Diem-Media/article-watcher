@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { resolveEditorialFolder, type EditorialFolderAuthority } from '../src/editorial-folder';
+import { canonicalEditorialRevision } from '../src/editorial-source-revision';
 import { LocalArticleJourney, type LocalPackageStore } from '../src/local-article-journey';
 import type { PipelineDependencies } from '../src/article-pipeline';
 import type { Submission } from '../src/editorial-preparation';
@@ -50,7 +52,7 @@ afterAll(async () => {
   if (persistence) await rm(persistence, { recursive: true });
 });
 
-function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' | 'manifest' | 'unknown-draft' | 'stage') {
+function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' | 'manifest' | 'unknown-draft' | 'stage', editorial = false) {
   const storage = new Map<string, Map<string, Uint8Array>>();
   const posts = new Map<string, {
     id: number; digest: string; article: FormattedArticle; category: number; image?: Uint8Array;
@@ -125,7 +127,8 @@ function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' 
       const [env, config, , postId] = args;
       expect(config.company_slug).toBe(client.company_slug);
       expect(post().image).toEqual(rawImage);
-      expect(post().cta?.url).toBe('https://example.com/range');
+      if (editorial) expect(post().cta).toBeUndefined();
+      else expect(post().cta?.url).toBe('https://example.com/range');
       const webhook = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
         expect(url).toBe(env.TEAMS_WEBHOOK_URL);
         expect(init?.method).toBe('POST');
@@ -135,8 +138,10 @@ function fixture(jobId: string, failure?: 'draft' | 'move' | 'teams' | 'marker' 
           url: 'https://wordpress.test/wp-admin/post.php?post=21&action=edit',
         }]);
         expect(card.body[1].facts).toContainEqual({
-          title: 'Editorial QA:', value: 'Approved canonical package; WordPress editorial scheduling pending',
+          title: 'Editorial QA:', value: editorial ? 'Editorial draft awaiting editor review'
+            : 'Approved canonical package; WordPress editorial scheduling pending',
         });
+        if (editorial) expect(JSON.stringify(card)).not.toMatch(/promotional|CTA|scheduling/i);
         notifications.push(postId);
         if (failure === 'teams') throw new Error('Lost Teams response');
         return new Response(null, { status: 204 });
@@ -448,4 +453,162 @@ it.each(['article', 'featured', 'report'] as const)('rechecks the archived %s on
   await expect(f.open().ingest()).rejects.toThrow('Package artifact changed');
   expect(f.posts.size).toBe(1);
   expect(f.notifications).toEqual([21]);
+});
+
+function editorialFixture(job: string, failure?: 'teams' | 'move') {
+  const f = fixture(job, failure, true);
+  const authority: EditorialFolderAuthority = {
+    reference: 'offline-editorial-release', company: 'synthetic', machineActor: 'local-preparer',
+    drive: 'drive', parentId: 'normal-editorial',
+    folders: [{ id: 'family-folder', categoryKey: 'family' }],
+    site: { siteKey: 'fixture', environment: 'offline', origin: client.wp_site_url,
+      endpoint: client.novamira_mcp_url, databaseFingerprint: 'a'.repeat(64), uploadsFingerprint: 'b'.repeat(64) },
+    categories: [
+      { key: 'pillar', termId: 81, parentId: 0, taxonomy: 'category', slug: 'pillar', eligibility: 'hierarchy' },
+      { key: 'family', termId: 83, parentId: 81, parentKey: 'pillar', taxonomy: 'category', slug: 'family', eligibility: 'assignment' },
+    ],
+  };
+  const observed = { drive: 'drive', parentId: 'normal-editorial', folderId: 'family-folder', job, revision: '' };
+  const terms = structuredClone(authority.categories);
+  const read = vi.fn(async () => ({ authority, observed }));
+  const select = () => resolveEditorialFolder(read, {
+    async read(request) {
+      return { ...request, terms, observedAt: new Date().toISOString(), readAuthority: 'offline-taxonomy' };
+    },
+  }, async receipt => receipt.readAuthority === 'offline-taxonomy');
+  const verifyDraft = vi.fn(async (record, manifest) => {
+    expect(record).toMatchObject({ wp_post_id: 21, wp_attachment_id: 31, media_status: 'attached', promo_status: 'not_provided' });
+    expect(f.post()).toMatchObject({ id: 21, category: 83, status: 'draft', image: rawImage });
+    expect(f.post().cta).toBeUndefined();
+    expect(manifest.editorial).toMatchObject({ profile: 'editorial-folder-v1', child: { termId: 83 } });
+  });
+  const writePromotion = vi.fn(async () => { throw Error('Unexpected ACF mutation'); });
+  const open = async () => new LocalArticleJourney(
+    { watcher_state: db, TEAMS_WEBHOOK_URL: 'https://teams.test/hook' } as Env, client, job, f.store,
+    { ...f.importer, writePromotion }, { ...f.wp, verifyDraft }, {}, undefined, await select(),
+  );
+  const files = () => [...f.source.media, f.source.article].map(file =>
+    ({ ...file, drive: observed.drive, parentId: observed.folderId, etag: 'etag-' + file.id }));
+  const prepare = async () => {
+    observed.revision = canonicalEditorialRevision(f.source);
+    const journey = await open();
+    await journey.prepareEditorialDrop(files(), decision => decision.actor === authority.machineActor, now);
+    return journey;
+  };
+  return { ...f, observed, terms, authority, files, prepareEditorial: prepare, openEditorial: open, writePromotion, verifyDraft };
+}
+
+it.each(['txt', 'docx'])('routes an ordinary %s file through READY and archives once without a CTA', async kind => {
+  const f = editorialFixture('normal-' + kind);
+  const paragraphs = kind === 'txt' ? ['Ons tuin', 'Gieter & graaf', 'Gee net water as die grond droog is.'] : body;
+  if (kind === 'txt') f.source.article = { id: 'original-doc', name: 'Tuin.txt', bytes: new TextEncoder().encode(paragraphs.join('\n\n')) };
+  f.observed.revision = canonicalEditorialRevision(f.source);
+  const journey = await f.openEditorial();
+  const files = f.files();
+  await expect(journey.prepareEditorialDrop([{ ...files[0], parentId: 'another-folder' }, files[1]],
+    () => true, now)).rejects.toThrow('selected editorial folder');
+  await journey.prepareEditorialDrop(files, decision => decision.actor === f.authority.machineActor, now);
+  expect(f.writes.at(-1)).toBe(journey.ready + '/READY');
+  const prepared = await journey.verifyReleasedPackage('ready');
+  expect(prepared.article.text.split(/\n+/)).toEqual(paragraphs);
+  expect(prepared.manifest.approval.actor).toBe('local-preparer');
+  expect(prepared.manifest.approval.reviewedEditorial).toBeUndefined();
+  expect((await journey.ingest()).status).toBe('archived');
+  expect(f.post().article.content_html).toBe(paragraphs.map(line =>
+    `<!-- wp:paragraph --><p>${line.replaceAll('&', '&amp;')}</p><!-- /wp:paragraph -->`).join('\n\n'));
+  expect(f.post().article.title).toBe(paragraphs[0]);
+  expect(await db.prepare('SELECT state FROM local_article_journeys WHERE job_key=?').bind(journey.key).first('state'))
+    .toBe('awaiting_editor');
+  const writes = f.writes.length;
+  expect((await (await f.openEditorial()).ingest()).status).toBe('archived');
+  expect(f.notifications).toEqual([21]);
+  expect(f.writes).toHaveLength(writes);
+  expect(f.importer.createDraft).toHaveBeenCalledOnce();
+  expect(f.verifyDraft).toHaveBeenCalledTimes(3);
+  expect(f.writePromotion).not.toHaveBeenCalled();
+  await expect(journey.schedule('editor-session', 21, future, now)).rejects.toThrow('draft handoff');
+});
+
+it('holds unknown category folders, hierarchy terms and stale observations before drafting', async () => {
+  const f = editorialFixture('normal-hold');
+  f.authority.company = 'offline-sponsor-01';
+  await expect(f.prepareEditorial()).rejects.toThrow('Unapproved editorial');
+  f.authority.company = client.company_slug;
+  const originalSite = f.authority.site;
+  f.authority.site = { ...originalSite, origin: 'https://example.org', endpoint: 'https://example.org/mcp' };
+  await expect(f.prepareEditorial()).rejects.toThrow('Unapproved editorial');
+  f.authority.site = originalSite;
+  f.observed.folderId = 'unknown';
+  await expect(f.prepareEditorial()).rejects.toThrow('Unapproved editorial');
+  f.observed.folderId = 'family-folder';
+  f.authority.folders[0].categoryKey = 'pillar';
+  await expect(f.prepareEditorial()).rejects.toThrow('Unapproved editorial');
+  f.authority.folders[0].categoryKey = 'family';
+  const journey = await f.prepareEditorial();
+  f.terms[1].slug = 'drift';
+  await expect(journey.ingest()).rejects.toThrow('taxonomy_drift');
+  f.terms[1].slug = 'family';
+  f.observed.parentId = 'another-lane';
+  await expect(journey.ingest()).rejects.toThrow('folder authority changed');
+  await expect(f.open().ingest()).rejects.toThrow('folder release mismatch');
+  expect(f.posts.size).toBe(0);
+});
+
+it.each(['missing image', 'invalid image', 'two images', 'structured CTA', 'Markdown CTA', 'bold CTA', 'fullwidth CTA', 'unsafe body'])('holds editorial %s before READY', async issue => {
+  const f = editorialFixture('normal-' + issue.toLowerCase().replaceAll(' ', '-'));
+  if (issue === 'missing image') f.source.media = [];
+  if (issue === 'invalid image') f.source.media[0].bytes = new Uint8Array([1]);
+  if (issue === 'two images') f.source.media.push({ ...f.source.media[0], id: 'extra', name: 'second.png' });
+  if (issue === 'structured CTA' || issue === 'unsafe body') f.source.article = {
+    id: 'original-doc', name: 'ordinary.txt', bytes: new TextEncoder().encode(issue === 'unsafe body' ? '<script>' : ctaLines.join('\n')),
+  };
+  const markers: Record<string, string> = {
+    'Markdown CTA': '## 4 - Oproep tot aksie', 'bold CTA': '**CTA Opskrif:** Visit', 'fullwidth CTA': 'CTA Opskrif： Visit',
+  };
+  if (markers[issue]) f.source.article = {
+    id: 'original-doc', name: 'ordinary.md', bytes: new TextEncoder().encode(markers[issue]),
+  };
+  await expect(f.prepareEditorial()).rejects.toThrow(/one article and one image|image|PNG|Unsafe or promotional/i);
+  expect(f.writes.some(name => name.endsWith('/READY'))).toBe(false);
+  expect(f.posts.size).toBe(0);
+});
+
+it('holds a lost editorial Teams receipt without sending again or archiving', async () => {
+  const f = editorialFixture('normal-teams', 'teams');
+  const journey = await f.prepareEditorial();
+  expect((await journey.ingest()).status).toBe('notification_unknown');
+  expect((await journey.ingest()).status).toBe('notification_unknown');
+  expect(f.notifications).toEqual([21]);
+  expect(f.writePromotion).not.toHaveBeenCalled();
+  expect(f.storage.has(journey.archive)).toBe(false);
+});
+
+
+it('requires folder evidence and verifies the exact source before claiming or copying', async () => {
+  const f = editorialFixture('normal-revision');
+  f.observed.revision = canonicalEditorialRevision(f.source);
+  const journey = await f.openEditorial();
+  await expect(journey.prepare(f.source, {}, f.options, vi.fn(), now)).rejects.toThrow('verified folder files');
+  const files = f.files();
+  files[1].bytes = new Uint8Array([1]);
+  await expect(journey.prepareEditorialDrop(files, () => true, now)).rejects.toThrow('does not match');
+  expect(f.writes).toEqual([]);
+  expect(await db.prepare('SELECT state FROM local_article_journeys WHERE job_key=?').bind(journey.key).first()).toBeNull();
+  await expect(journey.prepareEditorialDrop(f.files(), () => true, now)).resolves.toBe('ready');
+});
+
+it.each(['sent', 'archived'])('rechecks editorial media after a split %s checkpoint without resending', async point => {
+  const f = editorialFixture('normal-recovery-' + point, 'move');
+  const journey = await f.prepareEditorial();
+  await expect(journey.ingest()).rejects.toThrow('Lost move response');
+  await f.retry();
+  if (point === 'archived') await db.prepare("UPDATE article_jobs SET status='archived' WHERE file_id=?").bind(journey.key).run();
+  f.post().image = undefined;
+  await expect(journey.ingest()).rejects.toThrow();
+  expect(await db.prepare('SELECT state FROM local_article_journeys WHERE job_key=?').bind(journey.key).first('state')).toBe('ready');
+  f.post().image = rawImage;
+  await f.retry();
+  expect((await journey.ingest()).status).toBe('archived');
+  expect(f.notifications).toEqual([21]);
+  expect(f.importer.createDraft).toHaveBeenCalledOnce();
 });

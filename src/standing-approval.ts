@@ -5,6 +5,8 @@ import { isDigest } from './routing/policy';
 import { currentStandingGrant, type StandingCompany } from './standing-intake';
 import { readProtectedOperatorRecord, validBatchNamespace, type SupervisedApproval } from './supervised-approval';
 import type { WorkersAiReasoningEffort } from './workers-ai-editorial';
+import { isSupportedArticleFile } from './pipeline-utils';
+import { isClientInstructions } from './editorial-source-revision';
 
 export const standingMode = 'standing-staging-v1';
 export const machineDraftTestMode = 'standing-machine-draft-test-v1';
@@ -53,6 +55,8 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
     machineActor: string;
     policyDigest: string;
     sourceDigest: string;
+    /** Opt-in bounded metadata watch for this one pinned test job. */
+    watch?: { intervalMs: number; maxWaitMs: number; filenames: string[] };
     account: string;
     model: '@cf/openai/gpt-oss-120b';
     reasoningEffort?: WorkersAiReasoningEffort;
@@ -115,7 +119,18 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
           (Object.hasOwn(machine, 'reasoningEffort') && machine.reasoningEffort !== 'medium' && machine.reasoningEffort !== 'low') ||
           !isAbsolute(machine.budgetDirectory) || !/^\d{4}-\d{2}-\d{2}$/.test(machine.utcDay) ||
           ![machine.dailyNeurons, machine.reserveForOtherUsage].every(value =>
-            Number.isSafeInteger(value) && value >= 0 && value <= 10_000)) throw Error();
+            Number.isSafeInteger(value) && value >= 0 && value <= 10_000) ||
+          (machine.watch !== undefined && (!machine.watch ||
+            !Number.isSafeInteger(machine.watch.intervalMs) || machine.watch.intervalMs < 1_000 || machine.watch.intervalMs > 30_000 ||
+            !Number.isSafeInteger(machine.watch.maxWaitMs) || machine.watch.maxWaitMs <= machine.watch.intervalMs ||
+            machine.watch.maxWaitMs > 300_000 || !Array.isArray(machine.watch.filenames) ||
+            machine.watch.filenames.length < 2 || machine.watch.filenames.length > 3 ||
+            machine.watch.filenames.some(name => typeof name !== 'string' || !name || /[\\/\x00-\x1f]/.test(name)) ||
+            new Set(machine.watch.filenames.map(name => name.toLowerCase())).size !== machine.watch.filenames.length ||
+            machine.watch.filenames.filter(name => !isClientInstructions(name) && isSupportedArticleFile(name)).length !== 1 ||
+            machine.watch.filenames.filter(name => /\.(jpe?g|png|webp)$/i.test(name)).length !== 1 ||
+            machine.watch.filenames.some(name => !isClientInstructions(name) && !isSupportedArticleFile(name) &&
+              !/\.(jpe?g|png|webp)$/i.test(name))))) throw Error();
     }
     if (continuation && (historical || !activation || !isAbsolute(continuation.preparation.path) ||
         dirname(continuation.preparation.path) !== dirname(pin.path) || continuation.preparation.digest === pin.digest ||

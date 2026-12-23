@@ -56,7 +56,7 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
+it.each(['complete', 'complete low', 'watch incremental', 'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
   ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
@@ -89,10 +89,27 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
         const { company, job, destination } = setup;
         const graphScope = staging.graphNamespace(setup);
         const transportGraph = staging.graphTransport(fixture);
+        let watchedReads = 0;
         const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
           const path = new URL(String(input)).pathname;
           expect(path).not.toContain('/items/sibling-test-folder/');
           const response = await transportGraph.request(input, init);
+          if (scenario.startsWith('watch ') && path.endsWith('/items/' + setup.raw.id + '/children')) {
+            if (scenario === 'watch provider error') return new Response(null, { status: 403 });
+            const result = await response.json() as { value: Record<string, unknown>[] };
+            watchedReads++;
+            if (scenario === 'watch stop') await writeFile(join(directory, 'STOP'), '', { mode: 0o600 });
+            if (scenario === 'watch timeout') return Response.json({ value: [] });
+            if (scenario === 'watch slow') {
+              const signal = init!.signal!;
+              return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+            }
+            if (scenario === 'watch malformed') return Response.json({ value: [{ ...result.value[0], name: 'unexpected.txt' }] });
+            if (scenario === 'watch incremental' && watchedReads <= 4)
+              return Response.json({ value: watchedReads === 1 ? [] : watchedReads === 2
+                ? [{ ...result.value[0], size: 0 }] : result.value.slice(0, 1) });
+            return Response.json(result);
+          }
           if (!path.endsWith('/items/' + setup.raw.parent + '/children')) return response;
           const result = await response.json() as { value: Record<string, unknown>[] };
           return Response.json({ value: [...result.value, { ...result.value[0], id: 'sibling-test-folder', name: 'another-job' }] });
@@ -144,6 +161,8 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
               folder: setup.raw.id, originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 }))
                 .sort((a, b) => a.id.localeCompare(b.id)),
             })), account, model: workersAiEditorialModel, ...reasoning,
+            ...(scenario.startsWith('watch ') && { watch: { intervalMs: 1000, maxWaitMs: ['watch timeout', 'watch slow'].includes(scenario) ? 1250 : 10_000,
+              filenames: setup.originals.map(file => file.name) } }),
             budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
         const path = join(directory, 'standing.json');
         const bytes = JSON.stringify(authority);
@@ -169,7 +188,7 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           expect(fields).not.toHaveProperty('cta');
           expect(fields.sections.items.properties).not.toHaveProperty('paragraphIndices');
           expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
-          if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
+          if (scenario === 'uncertain' || scenario === 'watch uncertain') throw Error('Fixture lost the Cloudflare response');
           const content = { ...selectedOutput, ...invalidResponses[scenario as keyof typeof invalidResponses]?.[0] };
           return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(content) } }],
             usage: { prompt_tokens: 600, completion_tokens: 300 } });
@@ -213,13 +232,25 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
               if (!('sourceId' in featured)) throw new Error('Fixture image missing');
               wp ??= harness(entry, { canonical: new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)),
                 webhookSha256: hash(fixtureWebhook), image: { ...featured, bytes: fixture.readyBytes.get(featured.name)! } },
-              { routeSite: site, loseTeamsResponse: scenario === 'provider-uncertain' });
+              { routeSite: site, loseTeamsResponse: scenario === 'provider-uncertain' || scenario === 'watch provider-uncertain' });
               return { ...fixture.provider, ...wp.factory(guard, guard) };
             } },
         };
         // Even a runtime property on the private binding cannot select protected reasoning.
         if (low) Object.assign(binding.workersAi, { reasoningEffort: 'medium' });
         if (scenario === 'complete') {
+          for (const watch of [
+            { intervalMs: 1000, maxWaitMs: 1000, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1, maxWaitMs: 10_000, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1000, maxWaitMs: 300_001, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1000, maxWaitMs: 10_000, filenames: ['Article.txt'] },
+            { intervalMs: 1000, maxWaitMs: 10_000, filenames: ['Article.txt', 'photo.jpg', 'unexpected.txt'] },
+          ]) {
+            const invalid = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest, watch } });
+            await writeFile(path, invalid);
+            await expect(runProtectedMachineDraft({ ...pin, digest: hash(invalid) }, binding))
+              .rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+          }
           for (const reasoningEffort of [null, 'high', '', 'unknown', 0]) {
             const invalid = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest, reasoningEffort } });
             await writeFile(path, invalid);
@@ -264,6 +295,32 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           expect(wp).toBeUndefined();
           expect(fixture.effects().archive).toBe(0);
         };
+        if (scenario === 'watch stop' || scenario === 'watch timeout' || scenario === 'watch slow' || scenario === 'watch malformed' || scenario === 'watch provider error') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(scenario === 'watch stop'
+            ? 'STANDING_OWNER_APPROVAL_DENIED' : ['watch timeout', 'watch slow'].includes(scenario) ? 'MACHINE_DRAFT_TEST_WATCH_TIMEOUT'
+              : scenario === 'watch malformed' ? 'DISCOVERY_RAW_INVENTORY_INVALID'
+              : 'GRAPH_READ_PERMISSION_MISSING');
+          if (scenario === 'watch slow') expect(watchedReads).toBe(1);
+          expect(transport).not.toHaveBeenCalled();
+          await assertNoEffects();
+          return;
+        }
+        if (scenario === 'watch incremental') {
+          await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+          expect(watchedReads).toBeGreaterThanOrEqual(4);
+          const writes = wp!.writes();
+          await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+          expect(transport).toHaveBeenCalledOnce();
+          expect(wp!.writes()).toBe(writes);
+          return;
+        }
+        if (scenario === 'watch uncertain') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_outcome_uncertain');
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_outcome_uncertain');
+          expect(transport).toHaveBeenCalledOnce();
+          await assertNoEffects();
+          return;
+        }
         if (unsafeSource) {
           for (let i = 0; i < 2; i++)
             await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('unsafe_machine_source_paragraph');
@@ -291,7 +348,7 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           await assertNoEffects();
           return;
         }
-        if (scenario === 'provider-uncertain') {
+        if (scenario === 'provider-uncertain' || scenario === 'watch provider-uncertain') {
           await runProtectedMachineDraft(pin, binding);
           const writes = wp!.writes();
           expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);

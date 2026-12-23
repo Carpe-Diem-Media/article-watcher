@@ -3,7 +3,7 @@ import { categoryRegistry, type Category } from './category-registry';
 import { bindingIdentity, isCurrentIntake, verifyIntake, type IntakeDependencies, type PreviewRequest } from './intake';
 import type { RoutingPolicies } from './lifecycle';
 import { resolveFixedSponsor } from './fixed-sponsor';
-import { isKey, sameSite, type RoutingSite } from './policy';
+import { isKey, sameSite, sponsorTerms, type RoutingSite } from './policy';
 
 export interface RouteDecision extends PreviewRequest {
   profile: 'sponsored';
@@ -13,7 +13,7 @@ export interface RouteDecision extends PreviewRequest {
   ruleKey: string;
   site: RoutingSite;
   child: Category;
-  parent: Category;
+  parent: Category | null;
 }
 
 type HoldCode = 'unknown_company' | 'unauthorized_intake' | 'missing_active_policy' | 'missing_matching_rule' |
@@ -49,11 +49,9 @@ export async function previewRoute(
     if (taxonomy.kind === 'hold') return hold(taxonomy.code);
 
     const registry = categoryRegistry(policy.categories);
-    const child = registry.get(match.rule.categoryKey);
-    const parent = child?.parentKey && registry.get(child.parentKey);
-    if (child?.eligibility !== 'assignment' || !parent || parent.eligibility !== 'hierarchy') {
-      return hold('invalid_taxonomy');
-    }
+    const terms = sponsorTerms(policy.site, binding.company, match.rule.categoryKey, registry);
+    if (!terms) return hold('invalid_taxonomy');
+    const { child, parent } = terms;
     const decision: RouteDecision = {
       company: binding.company, job: binding.job, sourceRevision: binding.sourceRevision,
       profile: binding.profile, admissionMode: binding.admissionMode, ...(campaignId && { campaignId }),

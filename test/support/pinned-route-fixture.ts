@@ -15,7 +15,7 @@ import { RoutingPolicies, type PolicyGrant } from '../../src/routing/lifecycle';
 import { PolicyStore } from '../../src/routing/store';
 import { parsePolicy } from '../../src/routing/policy';
 import { policyIdentity } from '../../src/routing/canonical';
-import { site as fixtureSite, yaml } from './routing-fixture';
+import { pilotYaml, site as fixtureSite, yaml } from './routing-fixture';
 
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const databaseId = 'isolated-vaw-38';
@@ -23,7 +23,7 @@ const databaseId = 'isolated-vaw-38';
 type FixtureAsset = RouteMediaReadback['matches'][number];
 
 export async function createPinnedRouteFixture(options?: {
-  slot: 'first' | 'second'; staging?: true; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; instructions?: Uint8Array; plannedPublishAt?: string; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
+  slot: 'first' | 'second'; rootSponsor?: true; staging?: true; db?: D1Database; testPair?: boolean; initializePolicy?: boolean; batchIndex?: number; batchSize?: number; repeatCompany?: boolean; localJob?: string; invalidContent?: 'article' | 'image'; discoveryMediaCount?: 0 | 2; featuredCtaWithoutMedia?: boolean; instructions?: Uint8Array; plannedPublishAt?: string; articleInput?: { name: string; bytes: Uint8Array; cta: string[] };
 }) {
   const site = options?.staging ? { ...fixtureSite, environment: 'staging' } : fixtureSite;
   const runtime = options?.db ? null : new Miniflare(convertV4MiniflareOptions({
@@ -64,13 +64,13 @@ export async function createPinnedRouteFixture(options?: {
   const second = options?.slot === 'second';
   const batchIndex = options?.batchIndex;
   const companyIndex = options?.repeatCompany ? 0 : batchIndex;
-  const company = companyIndex !== undefined ? 'batch-company-' + companyIndex : options?.testPair
+  const company = options?.rootSponsor ? 'offline-sponsor-01' : companyIndex !== undefined ? 'batch-company-' + companyIndex : options?.testPair
     ? (second ? 'vakansie-test-2' : 'onderwys-test-1')
     : (second ? 'fictional-sponsor-02' : 'fictional-sponsor-01');
   const job = options?.localJob ?? (batchIndex !== undefined ? 'batch-job-' + batchIndex : options?.testPair
     ? (second ? 'vaw-39-vakansie-test-002' : 'vaw-39-onderwys-test-001')
     : (second ? 'fixture-sponsored-002' : 'fixture-sponsored-001'));
-  const category = companyIndex !== undefined ? 82002 + companyIndex : second ? 82003 : 82002;
+  const category = options?.rootSponsor ? 673 : companyIndex !== undefined ? 82002 + companyIndex : second ? 82003 : 82002;
   const suffix = batchIndex !== undefined ? '-batch-' + batchIndex : second ? '-second' : '';
   const companySuffix = companyIndex !== undefined ? '-batch-' + companyIndex : suffix;
   const pairPolicy = options ? yaml.replace('  - key: group', `  - key: second-feature
@@ -98,7 +98,7 @@ export async function createPinnedRouteFixture(options?: {
     company: batch-company-${index}
     categoryKey: batch-feature-${index}
 `).join('');
-  const fixtureYaml = batchIndex !== undefined ? batchPolicy : options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
+  const fixtureYaml = options?.rootSponsor ? pilotYaml : batchIndex !== undefined ? batchPolicy : options?.testPair ? pairPolicy.replace('company: fictional-sponsor-01', 'company: onderwys-test-1')
     .replace('company: fictional-sponsor-02', 'company: vakansie-test-2') : pairPolicy;
   const yamlSource = options?.staging ? fixtureYaml.replace('environment: isolated-test', 'environment: staging') : fixtureYaml;
   const tenant = 'fixture-tenant', spSite = 'fixture-sharepoint', drive = 'fixture-drive';
@@ -166,7 +166,7 @@ export async function createPinnedRouteFixture(options?: {
   const review = { commit: '4'.repeat(40), path: 'test/fixtures/vaw-37/policy.yaml' };
   const reference = (action: string) => `fixture-${action}-revision-1`;
   const alternate = yamlSource.replace('revision: revision-1', 'revision: revision-2');
-  const remapped = options && batchIndex === undefined ? yamlSource.replace('revision: revision-1', 'revision: revision-3')
+  const remapped = options && !options.rootSponsor && batchIndex === undefined ? yamlSource.replace('revision: revision-1', 'revision: revision-3')
     .replace('categoryKey: feature', 'categoryKey: second-feature') : undefined;
   const digest = (await policyIdentity(policy)).digest;
   const approvedPolicies = new Map([

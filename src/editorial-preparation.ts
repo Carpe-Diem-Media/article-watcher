@@ -103,7 +103,7 @@ function next(job: Snapshot, state: State, reason?: string): Snapshot {
   return { original, revision, ...(extraction && { extraction }), ...(editorial && { editorial }), history: [...history, { state, revision, ...(reason ? { reason } : {}) }] };
 }
 
-function prepareMedia(source: Submission) {
+export function prepareMedia(source: Submission) {
   const choice = source.featured;
   if (choice && 'waiver' in choice && choice.waiver.trim()) {
     return { report: { waiver: choice.waiver } };

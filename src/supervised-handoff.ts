@@ -163,7 +163,7 @@ export async function executeSupervisedHandoff(input: SupervisedHandoffInput) {
   }
 
   if (recovery && (!input.continuation || recovery.key !== key || recovery.readyId !== setup.ready.id ||
-      recovery.child !== route.decision.child.termId || recovery.parent !== route.decision.parent.termId))
+      !route.decision.parent || recovery.child !== route.decision.child.termId || recovery.parent !== route.decision.parent.termId))
     throw new Error('ARCHIVE_RECOVERY_SCOPE_INVALID');
 
   const stoppedLockDigest = input.continuation?.stoppedLockDigest;

@@ -4,6 +4,18 @@ import type { IntakeBinding, IntakeDependencies, SourceObservation } from '../..
 import { readFileSync } from 'node:fs';
 
 export const yaml = readFileSync(new URL('../fixtures/vaw-37/policy.yaml', import.meta.url), 'utf8');
+export const pilotYaml = yaml.replace(/categories:[\s\S]*/, `categories:
+  - key: promosies
+    termId: 673
+    slug: promosies
+    taxonomy: category
+    parentId: 0
+    eligibility: hierarchy
+fixedSponsorRules:
+  - key: pilot-sponsored
+    company: offline-sponsor-01
+    categoryKey: promosies
+`);
 export const site = {
   siteKey: 'sponsor-routing-fixture', environment: 'isolated-test',
   origin: 'https://sponsor-routing.fixture.test', endpoint: 'https://sponsor-routing.fixture.test/wp-json/mcp/novamira',

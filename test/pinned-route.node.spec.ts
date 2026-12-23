@@ -99,3 +99,22 @@ it('stops before editorial handoff when WordPress returns an extra parent catego
   expect(fixture.effects()).toEqual({ draft: 1, media: 0, promotion: 0, teams: 0, archive: 0 });
   expect(fixture.providerState()).toMatchObject({ cards: 0, archived: false });
 });
+
+
+it('uses only top-level Promosies for the isolated pilot standard post with a verified promotion', async () => {
+  const f = await createPinnedRouteFixture({ slot: 'first', rootSponsor: true });
+  open.push(f);
+  const prepared = await f.prepare();
+  expect(JSON.parse(prepared.manifest).route.decision).toMatchObject({
+    company: 'offline-sponsor-01', profile: 'sponsored', child: { taxonomy: 'category', termId: 673, parentId: 0 }, parent: null,
+  });
+  const result = await f.dispatch();
+  expect(result).toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+  expect(f.providerState().draft).toMatchObject({
+    status: 'draft', categoryIds: [673], mediaVerified: true, promotionVerified: true,
+  });
+  expect(await f.db.prepare('SELECT state FROM local_article_journeys WHERE job_key = ?')
+    .bind(prepared.key).first('state')).toBe('awaiting_editor');
+  expect(await f.dispatch()).toEqual(result);
+  expect(f.effects()).toEqual({ draft: 1, media: 1, promotion: 1, teams: 1, archive: 1 });
+});

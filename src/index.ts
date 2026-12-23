@@ -35,7 +35,7 @@ export interface FormattedArticle {
     suggested_publish_iso: string;
     focus_keyword: string;
     /** Visible in Teams and WordPress; no silent AI failures. */
-    editorial_status: "ai_metadata_edited" | "deterministic_fallback" | "approved_canonical";
+    editorial_status: "ai_metadata_edited" | "deterministic_fallback" | "approved_canonical" | "editorial_draft";
 }
 
 const AUTOMATED_WORKFLOW_FOLDER_ID = "01LCOY4GWJN6DHJ2ZZWJG32E6AOSE2LG2B";
@@ -742,6 +742,7 @@ export async function sendTeamsAdaptiveCard(
 ): Promise<void> {
 	const editUrl = `${client.wp_site_url}/wp-admin/post.php?post=${postId}&action=edit`;
 	const editorialQa = {
+        editorial_draft: "Editorial draft awaiting editor review",
 		ai_metadata_edited: "AI edited metadata; body preserved from source",
 		deterministic_fallback: "AI unavailable: source wording, manual editing required",
 		approved_canonical: "Approved canonical package; WordPress editorial scheduling pending",
@@ -772,7 +773,8 @@ export async function sendTeamsAdaptiveCard(
 								{ title: "Target Slot:", value: article.suggested_publish_iso },
                                 { title: "Editorial QA:", value: editorialQa },
                                 { title: "Featured Image:", value: mediaMessage || "Not verified" },
-                                { title: "ACF Promotional CTA:", value: promoMessage || "Not verified" },
+                                ...(article.editorial_status === "editorial_draft" ? [] :
+                                    [{ title: "ACF Promotional CTA:", value: promoMessage || "Not verified" }]),
 							],
 						},
 						{

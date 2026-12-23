@@ -11,6 +11,7 @@ import type { PreparationStorage, ReadySetup } from './trusted-ready';
 import { readMachineDraftCheckpoint } from './trusted-ready-provider';
 import { preparedArticleKey } from './article-pipeline';
 import type { Attempt } from './ready-dispatch';
+import { discoverRoutedJobs } from './routed-job-discovery';
 
 type MachineOptions = Parameters<typeof createOfflineMachineDraft>[0];
 
@@ -56,6 +57,56 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   await assertRead();
   await binding.verifyStaging('initial', []);
   await assertRead();
+  if (selected.watch) {
+    const watch = selected.watch;
+    const expected = new Set(watch.filenames);
+    const deadline = performance.now() + watch.maxWaitMs;
+    const timeout = AbortSignal.timeout(watch.maxWaitMs);
+    const checkDeadline = () => {
+      if (timeout.aborted || performance.now() >= deadline) throw new Error('MACHINE_DRAFT_TEST_WATCH_TIMEOUT');
+    };
+    const graph = { ...binding.editorial.discover.graph, async request(input: string | URL | Request, init?: RequestInit) {
+      await assertRead();
+      checkDeadline();
+      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      return binding.editorial.discover.graph.request(input, { ...init, signal });
+    } };
+    let previous: string | undefined;
+    while (true) {
+      checkDeadline();
+      await assertRead();
+      const policy = await binding.readPolicy();
+      const grant = await currentStandingGrant(company, namespace, Date.now(), 'preparation', record.owner.actor);
+      if (!policy || await sha256(canonicalJson(policy)) !== selected.policyDigest || !grant ||
+          policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
+          Date.now() < policy.validFrom || Date.now() >= policy.validUntil)
+        throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
+      const scan = await discoverRoutedJobs(record.target, record.rootId, [company], graph,
+        assertRead, 'editorial-proposal', selected.job, watch.filenames).catch(error => {
+          checkDeadline();
+          throw error;
+        });
+      const held = scan.held.find(item => item.company === company.company && item.job.toLowerCase() === selected.job);
+      let names: string[] = [];
+      const candidate = scan.candidates.find(item => item.company === company.company);
+      if (candidate && candidate.job !== selected.job || held && held.job !== selected.job)
+        throw new Error('DISCOVERY_JOB_FOLDER_INVALID');
+      if (held) {
+        if (held.reason !== 'DISCOVERY_RAW_INVENTORY_PARTIAL' || held.folderIds.length !== 1)
+          throw new Error(held.reason);
+      } else if (candidate) {
+        names = candidate.originals.map(file => file.name);
+        if (names.some(name => !expected.has(name))) throw new Error('DISCOVERY_RAW_INVENTORY_INVALID');
+      }
+      await assertRead();
+      checkDeadline();
+      const complete = candidate && names.length === expected.size && names.every(name => expected.has(name));
+      if (complete && previous === candidate.inventoryRevision) break;
+      previous = complete ? candidate.inventoryRevision : undefined;
+      await new Promise(resolve => setTimeout(resolve, Math.min(watch.intervalMs, deadline - performance.now())));
+    }
+    await assertRead();
+  }
   const reserve = createWorkersAiBudget({ directory: selected.budgetDirectory, dailyNeurons: selected.dailyNeurons,
     reserveForOtherUsage: selected.reserveForOtherUsage,
     async readAccountUsage(account) {
