@@ -8,7 +8,7 @@ import { categoryRegistry } from './category-registry';
 import { resolveFixedSponsor } from './fixed-sponsor';
 import { bindingIdentity, isCurrentIntake, verifyIntake, type IntakeDependencies } from './intake';
 import type { RoutingPolicies } from './lifecycle';
-import { byteLength, isDigest, sameSite } from './policy';
+import { byteLength, isDigest, sameSite, sponsorTerms } from './policy';
 import { previewRoute, type RouteDecision } from './preview';
 
 export type PackageMode = 'legacy-v1' | 'route-aware-v2';
@@ -153,11 +153,10 @@ export class RoutePackages {
     const readOnly = phase === 'terminal' || phase === 'reconcile';
     const policy = await this.policies.readRouteRevision(binding.revision, binding.digest, activeFence, historical, readOnly);
     const rule = resolveFixedSponsor(policy, decision.company, decision.campaignId);
-    const registry = categoryRegistry(policy.categories);
+    const terms = sponsorTerms(policy.site, decision.company, decision.child.key, categoryRegistry(policy.categories));
     requireRoute(rule.kind === 'match' && rule.rule.key === decision.ruleKey && rule.rule.categoryKey === decision.child.key &&
       policy.policyKey === binding.key && sameSite(policy.site, site) &&
-      isDeepStrictEqual(registry.get(decision.child.key), decision.child) &&
-      isDeepStrictEqual(registry.get(decision.child.parentKey ?? ''), decision.parent),
+      isDeepStrictEqual(terms, { child: decision.child, parent: decision.parent }),
     'Route is inconsistent with the immutable policy');
 
     if (!readOnly) {

@@ -4,7 +4,7 @@ import { parsePolicy } from '../src/routing/policy';
 import { verifyTaxonomy, type TaxonomySnapshot } from '../src/routing/taxonomy';
 import { resolveFixedSponsor } from '../src/routing/fixed-sponsor';
 
-import { site, yaml } from './support/routing-fixture';
+import { pilotYaml, site, yaml } from './support/routing-fixture';
 const secondRule = '  - key: other\n    company: fictional-sponsor-01\n    categoryKey: feature\n    campaignId: campaign-1\n';
 const fixture = () => parsePolicy(yaml, site);
 const taxonomy = () => ({
@@ -153,4 +153,14 @@ it('presents the exact current read, approved site, and both tuples for authoriz
     return true;
   });
   expect(result).toMatchObject({ kind: 'verified', evidence: { readId: requestId } });
+});
+
+
+it('restricts the Promosies root exception to the isolated pilot route and its pinned tuple', () => {
+  for (const source of [yaml.replace('company: fictional-sponsor-01', 'company: offline-sponsor-01'),
+    pilotYaml.replace('company: offline-sponsor-01', 'company: other'),
+    pilotYaml.replace('termId: 673', 'termId: 674'), pilotYaml.replace('slug: promosies', 'slug: another')])
+    expect(() => parsePolicy(source, site)).toThrow('ineligible');
+  for (const environment of ['staging', 'production'])
+    expect(() => parsePolicy(pilotYaml.replace('isolated-test', environment), { ...site, environment })).toThrow('ineligible');
 });

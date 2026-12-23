@@ -11,6 +11,7 @@ import type { PreparationStorage, ReadySetup } from './trusted-ready';
 import { readMachineDraftCheckpoint } from './trusted-ready-provider';
 import { preparedArticleKey } from './article-pipeline';
 import type { Attempt } from './ready-dispatch';
+import { discoverRoutedJobs } from './routed-job-discovery';
 
 type MachineOptions = Parameters<typeof createOfflineMachineDraft>[0];
 
@@ -44,6 +45,20 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     if (await standingWithdrawn(pin, 'INTAKE-' + ownerDigest(company.company)))
       throw new Error('MACHINE_DRAFT_TEST_INTAKE_WITHDRAWN');
   };
+  const assertPrepare = async () => {
+    await assertRead();
+    const policy = await binding.readPolicy();
+    const current = await readStandingApproval(pin);
+    const currentCompany = current.companies.find(item => item.company === selected.company);
+    const grant = await currentStandingGrant(currentCompany, namespace, Date.now(), 'preparation', current.owner.actor);
+    const matches = policy && await sha256(canonicalJson(policy)) === selected.policyDigest;
+    await assertRead();
+    const now = Date.now();
+    if (!matches || !grant || policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
+        now < grant.payload.validFrom || now >= grant.payload.validUntil ||
+        now < policy.validFrom || now >= policy.validUntil || new Date(now).toISOString().slice(0, 10) !== selected.utcDay)
+      throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
+  };
   const assertHandoff = async (attempt?: Attempt) => {
     await assertRead();
     const handoff = company.handoff!;
@@ -56,6 +71,49 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   await assertRead();
   await binding.verifyStaging('initial', []);
   await assertRead();
+  let watchedRevision: string | undefined;
+  if (selected.watch) {
+    const watch = selected.watch;
+    const expected = new Set(watch.filenames);
+    const deadline = performance.now() + watch.maxWaitMs;
+    const timeout = AbortSignal.timeout(watch.maxWaitMs);
+    const checkDeadline = () => {
+      if (timeout.aborted || performance.now() >= deadline) throw new Error('MACHINE_DRAFT_TEST_WATCH_TIMEOUT');
+    };
+    const graph = { ...binding.editorial.discover.graph, async request(input: string | URL | Request, init?: RequestInit) {
+      await assertPrepare();
+      checkDeadline();
+      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      return binding.editorial.discover.graph.request(input, { ...init, signal });
+    } };
+    while (true) {
+      checkDeadline();
+      const scan = await discoverRoutedJobs(record.target, record.rootId, [company], graph,
+        assertRead, 'editorial-proposal', selected.job, watch.filenames).catch(error => {
+          checkDeadline();
+          throw error;
+        });
+      const held = scan.held.find(item => item.company === company.company && item.job.toLowerCase() === selected.job);
+      let names: string[] = [];
+      const candidate = scan.candidates.find(item => item.company === company.company);
+      if (candidate && candidate.job !== selected.job || held && held.job !== selected.job)
+        throw new Error('DISCOVERY_JOB_FOLDER_INVALID');
+      if (held) {
+        if (held.reason !== 'DISCOVERY_RAW_INVENTORY_PARTIAL' || held.folderIds.length !== 1)
+          throw new Error(held.reason);
+      } else if (candidate) {
+        names = candidate.originals.map(file => file.name);
+        if (names.some(name => !expected.has(name))) throw new Error('DISCOVERY_RAW_INVENTORY_INVALID');
+      }
+      await assertRead();
+      checkDeadline();
+      const complete = candidate && names.length === expected.size && names.every(name => expected.has(name));
+      if (complete && watchedRevision === candidate.inventoryRevision) break;
+      watchedRevision = complete ? candidate.inventoryRevision : undefined;
+      await new Promise(resolve => setTimeout(resolve, Math.min(watch.intervalMs, deadline - performance.now())));
+    }
+    await assertRead();
+  }
   const reserve = createWorkersAiBudget({ directory: selected.budgetDirectory, dailyNeurons: selected.dailyNeurons,
     reserveForOtherUsage: selected.reserveForOtherUsage,
     async readAccountUsage(account) {
@@ -67,20 +125,8 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   });
   const model = createWorkersAiEditorial({ account: selected.account, model: selected.model,
     ...(selected.reasoningEffort !== undefined && { reasoningEffort: selected.reasoningEffort }),
-    token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport, async beforeSubmit() {
-      await assertRead();
-      const policy = await binding.readPolicy();
-      const current = await readStandingApproval(pin);
-      const currentCompany = current.companies.find(item => item.company === selected.company);
-      const grant = await currentStandingGrant(currentCompany, namespace, Date.now(), 'preparation', current.owner.actor);
-      const matches = policy && await sha256(canonicalJson(policy)) === selected.policyDigest;
-      await assertRead();
-      const now = Date.now();
-      if (!matches || !grant || policy.parentGrantDigest !== grant.digest || !policy.effects.includes('prepare') ||
-          now < grant.payload.validFrom || now >= grant.payload.validUntil ||
-          now < policy.validFrom || now >= policy.validUntil || new Date(now).toISOString().slice(0, 10) !== selected.utcDay)
-        throw new Error('MACHINE_DRAFT_TEST_PREPARE_DENIED');
-    },
+    token: binding.workersAi.token, evidenceDirectory: record.evidence.passDirectory, reserve, transport: binding.workersAi.transport,
+    beforeSubmit: assertPrepare,
   });
   const scopedRead = <Args extends unknown[], Result>(read: (...args: Args) => Promise<Result>) =>
     async (...args: Args) => { await assertRead(); return read(...args); };
@@ -125,6 +171,8 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       await assertRead();
       if (candidate.company !== selected.company || candidate.job !== selected.job)
         throw new Error('MACHINE_DRAFT_TEST_JOB_DENIED');
+      if (selected.watch && candidate.inventoryRevision !== watchedRevision)
+        throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
       const read = await binding.readCandidate(candidate, scope, async () => { await check(); await assertRead(); });
       const site = record.policy.site;
       const destination = read.setup.destination;

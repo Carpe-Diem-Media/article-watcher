@@ -56,7 +56,9 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
+it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+  'watch grant expires', 'watch policy expires',
+  'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
   ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
@@ -89,10 +91,30 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
         const { company, job, destination } = setup;
         const graphScope = staging.graphNamespace(setup);
         const transportGraph = staging.graphTransport(fixture);
+        let watchedReads = 0;
         const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
           const path = new URL(String(input)).pathname;
           expect(path).not.toContain('/items/sibling-test-folder/');
           const response = await transportGraph.request(input, init);
+          if (scenario.startsWith('watch ') && path.endsWith('/items/' + setup.raw.id + '/children')) {
+            if (scenario === 'watch provider error') return new Response(null, { status: 403 });
+            const result = await response.json() as { value: Record<string, unknown>[] };
+            watchedReads++;
+            // The owner-pinned files replace a different stable pair just before admission.
+            if (scenario === 'watch replaced inventory' && watchedReads <= 2)
+              return Response.json({ value: result.value.map((file, i) => ({ ...file, id: 'previous-' + i, eTag: 'previous' })) });
+            if (scenario === 'watch stop') await writeFile(join(directory, 'STOP'), '', { mode: 0o600 });
+            if (scenario === 'watch timeout') return Response.json({ value: [] });
+            if (scenario === 'watch slow') {
+              const signal = init!.signal!;
+              return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+            }
+            if (scenario === 'watch malformed') return Response.json({ value: [{ ...result.value[0], name: 'unexpected.txt' }] });
+            if (scenario === 'watch incremental' && watchedReads <= 4)
+              return Response.json({ value: watchedReads === 1 ? [] : watchedReads === 2
+                ? [{ ...result.value[0], size: 0 }] : result.value.slice(0, 1) });
+            return Response.json(result);
+          }
           if (!path.endsWith('/items/' + setup.raw.parent + '/children')) return response;
           const result = await response.json() as { value: Record<string, unknown>[] };
           return Response.json({ value: [...result.value, { ...result.value[0], id: 'sibling-test-folder', name: 'another-job' }] });
@@ -103,9 +125,11 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
         const now = Date.now();
         const validFrom = now - 120_000;
         const validUntil = now + 600_000;
+        const midScan = now + 1_000;
         const ownerActor = 'fixture-owner';
         const payload = { issuer: ownerActor, reference: 'campaign-grant', revision: 'fixture-v1', company, namespace,
-          validFrom, validUntil, stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
+          validFrom, validUntil: scenario === 'watch grant expires' ? midScan : validUntil,
+          stages: ['admission', 'qualification', 'preparation'] as const, media: { singleImage: true },
           destinations: { wordpress: destination.wpOrigin, team: destination.team, channel: destination.channel } };
         const digest = await sha256(canonicalJson(payload));
         const lane = { ...namespace, company, enabled: true, downloadOrigins: [...graphScope.downloadOrigins],
@@ -126,7 +150,8 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           modelRevision: model.revision, validationRevision: scenario === 'historical protocol'
             ? legacyMachineEditorialValidationRevision : scenario === 'historical metadata protocol'
               ? historicalMetadataValidationRevision : scenario === 'historical extractive protocol'
-                ? historicalExtractiveValidationRevision : machineEditorialValidationRevision, validFrom, validUntil,
+                ? historicalExtractiveValidationRevision : machineEditorialValidationRevision,
+          validFrom, validUntil: scenario === 'watch policy expires' ? midScan : validUntil,
           effects: ['prepare', 'draft', 'media', 'promotion', 'teams', 'archive'] as const };
         let currentPolicy = policy;
         const active = (await fixture.policies.readActive())!;
@@ -144,6 +169,8 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
               folder: setup.raw.id, originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 }))
                 .sort((a, b) => a.id.localeCompare(b.id)),
             })), account, model: workersAiEditorialModel, ...reasoning,
+            ...(scenario.startsWith('watch ') && { watch: { intervalMs: 1000, maxWaitMs: ['watch timeout', 'watch slow'].includes(scenario) ? 1250 : 10_000,
+              filenames: setup.originals.map(file => file.name) } }),
             budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
         const path = join(directory, 'standing.json');
         const bytes = JSON.stringify(authority);
@@ -169,7 +196,7 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           expect(fields).not.toHaveProperty('cta');
           expect(fields.sections.items.properties).not.toHaveProperty('paragraphIndices');
           expect(await readdir(directory)).toContainEqual(expect.stringMatching(/editorialClaim\.json$/));
-          if (scenario === 'uncertain') throw Error('Fixture lost the Cloudflare response');
+          if (scenario === 'uncertain' || scenario === 'watch uncertain') throw Error('Fixture lost the Cloudflare response');
           const content = { ...selectedOutput, ...invalidResponses[scenario as keyof typeof invalidResponses]?.[0] };
           return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(content) } }],
             usage: { prompt_tokens: 600, completion_tokens: 300 } });
@@ -213,13 +240,25 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
               if (!('sourceId' in featured)) throw new Error('Fixture image missing');
               wp ??= harness(entry, { canonical: new TextDecoder().decode(fixture.readyBytes.get(manifest.article.name)),
                 webhookSha256: hash(fixtureWebhook), image: { ...featured, bytes: fixture.readyBytes.get(featured.name)! } },
-              { routeSite: site, loseTeamsResponse: scenario === 'provider-uncertain' });
+              { routeSite: site, loseTeamsResponse: scenario === 'provider-uncertain' || scenario === 'watch provider-uncertain' });
               return { ...fixture.provider, ...wp.factory(guard, guard) };
             } },
         };
         // Even a runtime property on the private binding cannot select protected reasoning.
         if (low) Object.assign(binding.workersAi, { reasoningEffort: 'medium' });
         if (scenario === 'complete') {
+          for (const watch of [
+            { intervalMs: 1000, maxWaitMs: 1000, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1, maxWaitMs: 10_000, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1000, maxWaitMs: 300_001, filenames: setup.originals.map(file => file.name) },
+            { intervalMs: 1000, maxWaitMs: 10_000, filenames: ['Article.txt'] },
+            { intervalMs: 1000, maxWaitMs: 10_000, filenames: ['Article.txt', 'photo.jpg', 'unexpected.txt'] },
+          ]) {
+            const invalid = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest, watch } });
+            await writeFile(path, invalid);
+            await expect(runProtectedMachineDraft({ ...pin, digest: hash(invalid) }, binding))
+              .rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+          }
           for (const reasoningEffort of [null, 'high', '', 'unknown', 0]) {
             const invalid = JSON.stringify({ ...authority, machineDraftTest: { ...authority.machineDraftTest, reasoningEffort } });
             await writeFile(path, invalid);
@@ -264,6 +303,58 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           expect(wp).toBeUndefined();
           expect(fixture.effects().archive).toBe(0);
         };
+        const expiresDuringScan = scenario === 'watch grant expires' || scenario === 'watch policy expires';
+        if (scenario === 'watch wrong tenant' || scenario === 'watch replaced inventory' || expiresDuringScan) {
+          const wrongTenant = scenario === 'watch wrong tenant';
+          if (wrongTenant) graph.tenant = 'another-tenant';
+          const request = graph.request;
+          const requests = vi.spyOn(graph, 'request');
+          if (expiresDuringScan) requests.mockImplementationOnce(async (input, init) => {
+            const response = await request(input, init);
+            clock.mockReturnValue(midScan);
+            return response;
+          });
+          const readCandidate = vi.spyOn(binding, 'readCandidate');
+          const meter = vi.spyOn(binding.workersAi, 'readAccountUsage');
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(
+            wrongTenant ? 'DISCOVERY_NAMESPACE_MISMATCH' : expiresDuringScan
+              ? 'MACHINE_DRAFT_TEST_PREPARE_DENIED' : 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
+          if (wrongTenant) expect(requests).not.toHaveBeenCalled();
+          else if (expiresDuringScan) expect(requests).toHaveBeenCalledOnce();
+          else expect(watchedReads).toBe(3);
+          expect(readCandidate).not.toHaveBeenCalled();
+          expect(meter).not.toHaveBeenCalled();
+          expect(transport).not.toHaveBeenCalled();
+          expect((await readdir(directory)).some(name => /\.(editorialClaim|inferenceReservation)\.json$/.test(name))).toBe(false);
+          await assertNoEffects();
+          return;
+        }
+        if (scenario === 'watch stop' || scenario === 'watch timeout' || scenario === 'watch slow' || scenario === 'watch malformed' || scenario === 'watch provider error') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(scenario === 'watch stop'
+            ? 'STANDING_OWNER_APPROVAL_DENIED' : ['watch timeout', 'watch slow'].includes(scenario) ? 'MACHINE_DRAFT_TEST_WATCH_TIMEOUT'
+              : scenario === 'watch malformed' ? 'DISCOVERY_RAW_INVENTORY_INVALID'
+              : 'GRAPH_READ_PERMISSION_MISSING');
+          if (scenario === 'watch slow') expect(watchedReads).toBe(1);
+          expect(transport).not.toHaveBeenCalled();
+          await assertNoEffects();
+          return;
+        }
+        if (scenario === 'watch incremental') {
+          await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+          expect(watchedReads).toBeGreaterThanOrEqual(4);
+          const writes = wp!.writes();
+          await expect(runProtectedMachineDraft(pin, binding)).resolves.toMatchObject([{ status: 'fulfilled', value: { outcome: 'archived' } }]);
+          expect(transport).toHaveBeenCalledOnce();
+          expect(wp!.writes()).toBe(writes);
+          return;
+        }
+        if (scenario === 'watch uncertain') {
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_outcome_uncertain');
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('model_outcome_uncertain');
+          expect(transport).toHaveBeenCalledOnce();
+          await assertNoEffects();
+          return;
+        }
         if (unsafeSource) {
           for (let i = 0; i < 2; i++)
             await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('unsafe_machine_source_paragraph');
@@ -291,7 +382,7 @@ it.each(['complete', 'complete low', 'uncertain', 'provider-uncertain', 'final w
           await assertNoEffects();
           return;
         }
-        if (scenario === 'provider-uncertain') {
+        if (scenario === 'provider-uncertain' || scenario === 'watch provider-uncertain') {
           await runProtectedMachineDraft(pin, binding);
           const writes = wp!.writes();
           expect(wp!.calls.filter(call => call.url === fixtureWebhook)).toHaveLength(1);

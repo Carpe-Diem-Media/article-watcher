@@ -9,7 +9,8 @@ import {
   type GraphFile,
 } from './pipeline-utils';
 import type { Env, ClientConfig, FormattedArticle, ScanOptions, ScanSummary } from './index';
-import { buildArticleHtml, parseAdvertorial } from './article-content';
+import { buildArticleHtml, editorialParagraphHtml, parseAdvertorial } from './article-content';
+import type { EditorialRoute } from './editorial-folder';
 import { SourcePromotionError, type PromotionSpec } from './promo-cta';
 
 const ROOT_FOLDER_ID = '01LCOY4GWJN6DHJ2ZZWJG32E6AOSE2LG2B';
@@ -225,6 +226,7 @@ export interface PreparedImport {
   article: { name: string; text: string };
   image?: { name: string; bytes: Uint8Array };
   featuredImageWaived?: boolean;
+  editorial?: EditorialRoute;
   wordpressOnly?: boolean;
   readyFolder: string;
   archiveFolder: string;
@@ -239,10 +241,21 @@ export async function importPreparedArticle(env: Env, client: ClientConfig, prep
   deps: PipelineDependencies) {
   if (prepared.key !== preparedArticleKey(client.company_slug, prepared.key.split(':').at(-1) ?? ''))
     throw new Error('Prepared import requires a company-scoped package key');
-  const parsed = parseAdvertorial(prepared.article.text);
-  if (parsed.promotion.kind !== 'structured') throw new Error('An approved structured CTA is required');
+  if (prepared.editorial) {
+    const { pin } = prepared.editorial;
+    if (pin.profile !== 'editorial-folder-v1' || pin.site.environment !== 'offline' ||
+        prepared.key !== preparedArticleKey(pin.company, pin.observed.job) ||
+        pin.site.origin !== client.wp_site_url || pin.site.endpoint !== client.novamira_mcp_url ||
+        pin.child.termId !== client.default_category_id || !prepared.image || prepared.featuredImageWaived ||
+        prepared.wordpressOnly || prepared.requestedDate !== null || !prepared.article.text.trim())
+      throw new Error('Editorial import does not match the selected folder');
+    await prepared.editorial.assertCurrent(pin);
+  } else {
+    const parsed = parseAdvertorial(prepared.article.text);
+    if (parsed.promotion.kind !== 'structured') throw new Error('An approved structured CTA is required');
+    if (parsed.promotion.value.image === 'featured' && !prepared.image) throw new Error('CTA requires featured media');
+  }
   if (prepared.image) validateImage(prepared.image.bytes, prepared.image.name);
-  if (parsed.promotion.value.image === 'featured' && !prepared.image) throw new Error('CTA requires featured media');
   const source = { id: prepared.key, eTag: prepared.digest, name: prepared.article.name, createdDateTime: nowIso() };
   const image = prepared.image && { id: prepared.key + ':featured', eTag: prepared.digest, name: prepared.image.name };
   await insertJob(env, client.company_slug, source, prepared.readyFolder, prepared.archiveFolder, image ?? null);
@@ -281,7 +294,12 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   let sourceText: string | undefined;
   if (!job.wp_post_id) {
     let formatted: FormattedArticle;
-    if (prepared) {
+    if (prepared?.editorial) {
+      // Use a provisional title and excerpt without consuming or rewriting any original paragraph.
+      const [title, excerpt = title] = prepared.article.text.split(/\r\n?|\n/).filter(Boolean);
+      formatted = { title, excerpt, content_html: editorialParagraphHtml(prepared.article.text),
+        focus_keyword: '', suggested_publish_iso: 'No approved publication date', editorial_status: 'editorial_draft' };
+    } else if (prepared) {
       sourceText = prepared.article.text;
       const parsed = parseAdvertorial(sourceText);
       formatted = {
@@ -312,6 +330,7 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
       }
     }
     const found = prepared ? await prepared.findDraft() : null;
+    await prepared?.editorial?.assertCurrent(prepared.editorial.pin);
     const postId = found ?? await deps.createDraft(client, formatted, id, job.source_etag);
     if (!Number.isSafeInteger(postId) || postId <= 0) throw new Error('Invalid WordPress post ID');
     await checkpoint({ wp_post_id: postId, article_title: formatted.title,
@@ -334,6 +353,7 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
           bytes = await graphBytes(token, env.DRIVE_ID, job.image_file_id, MAX_IMAGE_BYTES);
           validateImage(bytes, job.image_name!, image.size);
         }
+        await prepared?.editorial?.assertCurrent(prepared.editorial.pin);
         const attachmentId = await deps.attachImage(client, job.wp_post_id!, job.image_file_id,
           job.image_etag!, job.image_name!, bytes);
         if (!Number.isSafeInteger(attachmentId) || attachmentId <= 0)
@@ -352,7 +372,9 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   }
   // CTA fields are a separate checkpoint after featured media (for CTA beeld: featured).
   // Re-read only on retry; never call Workers AI a second time. No new file is required.
-  if (job.promo_status === 'pending') {
+  if (prepared?.editorial && job.promo_status === 'pending') {
+    await checkpoint({ promo_status: 'not_provided' });
+  } else if (job.promo_status === 'pending') {
     if (!prepared) {
       const source = await graphJson<GraphFile>(graphUrl(env.DRIVE_ID, id,
         '?$select=id,eTag,parentReference'), token);
@@ -388,11 +410,15 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
     return {postId:job.wp_post_id!,status:'needs_attention'};
   }
   if (prepared) {
-    if (job.media_status === 'needs_attention' || job.promo_status !== 'written') {
+    const incomplete = prepared.editorial
+      ? job.media_status !== 'attached' || !job.wp_attachment_id || job.promo_status !== 'not_provided'
+      : job.media_status === 'needs_attention' || job.promo_status !== 'written';
+    if (incomplete) {
       await checkpoint({ status: 'needs_attention' });
       return { postId: job.wp_post_id!, status: 'needs_attention' };
     }
-    if (job.notification_status === 'pending') await prepared.verifyDraft(job);
+    if (job.notification_status === 'pending' || (prepared.editorial && job.notification_status === 'sent'))
+      await prepared.verifyDraft(job);
   }
   // Notification send has no provider idempotency key. Don't automatically resend unknown outcomes.
   if (job.notification_status === 'sending' || job.notification_status === 'unknown') {
@@ -402,6 +428,7 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   }
   if (job.notification_status === 'pending') {
     if (!env.TEAMS_WEBHOOK_URL) throw new Error('Teams webhook is not configured');
+    await prepared?.editorial?.assertCurrent(prepared.editorial.pin);
     await checkpoint({ notification_status: 'sending', status: 'notification_sending' });
     const mediaMessage = job.media_status === 'missing'
       ? (prepared?.featuredImageWaived ? 'Featured image waived by editorial approval'
@@ -436,6 +463,7 @@ async function processClaimedJob(env: Env, client: ClientConfig, token: string,
   }
   await checkpoint({ status: 'archive_pending' });
   if (prepared) {
+    await prepared.editorial?.assertCurrent(prepared.editorial.pin);
     await prepared.archive();
     await checkpoint({ status: 'archived', source_move_status: 'moved',
       image_move_status: prepared.image ? 'moved' : 'not_required', last_error: null, retry_after: null });

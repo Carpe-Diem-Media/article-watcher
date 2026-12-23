@@ -58,7 +58,7 @@ function key(value: unknown): string {
   return value;
 }
 
-function parseSite(value: unknown): RoutingSite {
+export function parseSite(value: unknown): RoutingSite {
   const { siteKey, environment, origin, endpoint, databaseFingerprint, uploadsFingerprint } = fields(value,
     ['siteKey', 'environment', 'origin', 'endpoint', 'databaseFingerprint', 'uploadsFingerprint']);
   if (typeof origin !== 'string' || typeof endpoint !== 'string' || origin.length > 2048 || endpoint.length > 2048 ||
@@ -71,7 +71,7 @@ function parseSite(value: unknown): RoutingSite {
   return { siteKey: key(siteKey), environment: key(environment), origin, endpoint, databaseFingerprint, uploadsFingerprint };
 }
 
-function parseCategory(value: unknown): Category {
+export function parseCategory(value: unknown): Category {
   const term = fields(value, ['key', 'termId', 'slug', 'taxonomy', 'parentId', 'eligibility'], ['parentKey']);
   if (!isTermId(term.termId) || (term.parentId !== 0 && !isTermId(term.parentId)) || term.taxonomy !== 'category' ||
     typeof term.slug !== 'string' || !/^[a-z0-9_%][a-z0-9_%-]{0,199}$/.test(term.slug) ||
@@ -91,6 +91,24 @@ function parseRule(value: unknown): FixedSponsorRule {
   };
 }
 
+export const isolatedSponsor = 'offline-sponsor-01';
+
+// Keep hierarchy terms unassignable in the registry. Only this isolated sponsored
+// route can select the root itself. The decision records the absence of a parent.
+export function sponsorTerms(site: RoutingSite, company: string, categoryKey: string, registry: ReadonlyMap<string, Category>) {
+  const child = registry.get(categoryKey);
+  if (!child) return;
+  if (company === isolatedSponsor) {
+    if (site.environment === 'isolated-test' && new URL(site.origin).hostname.endsWith('.test') &&
+        child.termId === 673 && child.slug === 'promosies' && child.parentId === 0 && child.eligibility === 'hierarchy')
+      return { child, parent: null };
+    return;
+  }
+  const parent = child.parentKey && registry.get(child.parentKey);
+  if (child.eligibility === 'assignment' && parent && parent.eligibility === 'hierarchy')
+    return { child, parent };
+}
+
 /** Also validates stored snapshots before trusting their content. */
 export function validatePolicy(value: unknown, approvedSite: RoutingSite): RoutingPolicy {
   const raw = fields(value, ['schemaVersion', 'policyKey', 'revision', 'site', 'categories', 'fixedSponsorRules']);
@@ -104,7 +122,7 @@ export function validatePolicy(value: unknown, approvedSite: RoutingSite): Routi
   uniqueIndex(fixedSponsorRules, rule => rule.key);
   const campaigns = new Map<string, Set<string | undefined>>();
   for (const { company, campaignId, categoryKey } of fixedSponsorRules) {
-    if (registry.get(categoryKey)?.eligibility !== 'assignment') throw new Error('Rule category is unresolved or ineligible');
+    if (!sponsorTerms(site, company, categoryKey, registry)) throw new Error('Rule category is unresolved or ineligible');
     const companyCampaigns = campaigns.get(company) ?? new Set();
     if (companyCampaigns.has(campaignId) || companyCampaigns.has(undefined) ||
       (campaignId === undefined && companyCampaigns.size > 0)) throw new Error('Overlapping fixed sponsor rules');

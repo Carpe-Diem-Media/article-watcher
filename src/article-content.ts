@@ -148,15 +148,15 @@ const instruction = (line: string): boolean =>
  */
 export class AdvertorialContentError extends Error {}
 
+export function advertorialLine(text: string) {
+  return text.trim().replace(/^#{1,6}\s+/, '').replace(/^\*\*(.+)\*\*$/, '$1');
+}
+
 export function parseAdvertorial(text: string): ParsedAdvertorial {
   type Kind = 'headline' | 'summary' | 'section' | 'cta' | 'keywords' | 'hashtags' | 'targeting';
   interface SourceBlock { number: number; kind: Kind; subNumber?: number; lines: string[] }
 
-  const all = text.replace(/\r/g, '').split('\n').map((s) =>
-    s.trim()
-      .replace(/^#{1,6}\s+/, '')
-      .replace(/^\*\*(.+)\*\*$/, '$1')
-  );
+  const all = text.replace(/\r/g, '').split('\n').map(advertorialLine);
   const blocks: SourceBlock[] = [];
   let current: SourceBlock | undefined;
   for (const line of all) {
@@ -228,6 +228,12 @@ export function parseAdvertorial(text: string): ParsedAdvertorial {
 const escapeHtml = (s: string): string => s.replace(/[&<>"']/g, (c) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c] || c));
+
+/** Editorial text never passes through the numbered promotional template parser. */
+export function editorialParagraphHtml(text: string) {
+  return text.split(/\r\n?|\n/).filter(Boolean)
+    .map(line => `<!-- wp:paragraph --><p>${escapeHtml(line)}</p><!-- /wp:paragraph -->`).join('\n\n');
+}
 
 /** Linkify only CTA text, never trust advertiser-provided HTML or model-generated markup. */
 function linkifyCta(input: string): string {

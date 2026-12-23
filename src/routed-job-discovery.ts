@@ -123,7 +123,9 @@ export function createRoutedNamespaceRead(target: Pick<ReadySetup['destination']
 
 export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string) {
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string,
+  expectedWatchFiles?: readonly string[]) {
+  requireNamespace(source.tenant === target.tenant);
   const companyNames = new Set(configured.map(item => item.company));
   const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
   const graph = new GraphRead(source.request);
@@ -178,6 +180,16 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
         }
         const isInstructions = (name: string) => mode === 'editorial-proposal' && isClientInstructions(name);
         const content = files.filter(file => typeof file.name !== 'string' || !isInstructions(file.name));
+        const partialWatch = expectedWatchFiles && (files.length < expectedWatchFiles.length || files.some(file => file.size === 0)) &&
+          files.length <= expectedWatchFiles.length && files.every(item => validId(item.id) && !configuredIds.has(item.id) &&
+            item.id !== folder.id && item.file && !item.folder && belongs(item, folder.id) && validTag(item.eTag) &&
+            typeof item.name === 'string' && expectedWatchFiles.includes(item.name) &&
+            Number.isSafeInteger(item.size) && item.size! >= 0 && item.size! <= 4 * 1024 * 1024) &&
+          new Set(files.map(item => item.name)).size === files.length;
+        if (partialWatch) {
+          hold('DISCOVERY_RAW_INVENTORY_PARTIAL');
+          continue;
+        }
         if (files.length < 1 || files.length > 16 || files.some(item => !validId(item.id) || configuredIds.has(item.id) ||
             !item.file || item.folder || !belongs(item, folder.id) || !validTag(item.eTag) ||
             typeof item.name !== 'string' || !item.name || /[\\/\x00-\x1f]/.test(item.name) ||
