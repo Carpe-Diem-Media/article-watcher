@@ -57,7 +57,7 @@ const invalidResponses = {
 } as const;
 
 it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival bytes', 'arrival inventory drift',
-  'arrival admission collision', 'arrival restart collision', 'complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+  'arrival admission collision', 'arrival metadata collision', 'arrival restart collision', 'complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
   'watch grant expires', 'watch policy expires',
   'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
@@ -95,6 +95,7 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
         const transportGraph = staging.graphTransport(fixture);
         let watchedReads = 0;
         let rawListings = 0;
+        let competingArrival = false;
         let contentReads = 0;
         const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
           const path = new URL(String(input)).pathname;
@@ -105,6 +106,7 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
             watchedReads++;
             const { value } = await response.json() as { value: Record<string, unknown>[] };
             if (scenario === 'arrival complete' && watchedReads === 1) return Response.json({ value: value.slice(0, 1) });
+            if (scenario === 'arrival metadata collision' && watchedReads === 3) competingArrival = true;
             if (scenario === 'arrival inventory drift' && watchedReads === 3) value[0].eTag = 'changed';
             return Response.json({ value });
           }
@@ -134,8 +136,7 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
             rawListings++;
             if (rawListings === 1) return Response.json({ value: [sibling] });
             const extra = { ...result.value[0], id: 'second-new-folder', name: 'vaw-58-test-second' };
-            if (scenario === 'arrival ambiguous' || scenario === 'arrival admission collision' && rawListings >= 4 ||
-                scenario === 'arrival restart collision' && rawListings >= 5)
+            if (competingArrival || scenario === 'arrival ambiguous' || scenario === 'arrival admission collision' && rawListings >= 4)
               return Response.json({ value: [sibling, ...result.value, extra] });
             if (scenario === 'arrival replaced' && rawListings === 3) return Response.json({ value: [sibling, extra] });
           }
@@ -344,8 +345,10 @@ it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival b
               candidate.mockRejectedValueOnce(Error('interrupted after selection'));
               await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('interrupted after selection');
               candidate.mockClear();
+              competingArrival = true;
             }
-            const reason = { 'arrival admission collision': 'MACHINE_ARRIVAL_AMBIGUOUS',
+            const reason = { 'arrival metadata collision': 'MACHINE_ARRIVAL_AMBIGUOUS',
+              'arrival admission collision': 'MACHINE_ARRIVAL_AMBIGUOUS',
               'arrival restart collision': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival ambiguous': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival replaced': 'MACHINE_ARRIVAL_REPLACED',
               'arrival bytes': 'synthetic_source_mismatch', 'arrival inventory drift': 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED' };
             await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(reason[scenario as keyof typeof reason]);
