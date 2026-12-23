@@ -597,6 +597,28 @@ it('requires folder evidence and verifies the exact source before claiming or co
   await expect(journey.prepareEditorialDrop(f.files(), () => true, now)).resolves.toBe('ready');
 });
 
+it('holds editorial handoff when an archived package returns to READY during recovery', async () => {
+  const f = editorialFixture('normal-archive-drift');
+  const journey = await f.prepareEditorial();
+  f.verifyDraft.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Interrupted after archive'));
+  await expect(journey.ingest()).rejects.toThrow('Interrupted after archive');
+  expect(await db.prepare('SELECT status FROM article_jobs WHERE file_id=?').bind(journey.key).first('status'))
+    .toBe('archived');
+
+  await f.store.move(journey.archive, journey.ready);
+  const resumed = await f.openEditorial();
+  await expect(resumed.ingest()).rejects.toThrow('Prepared package archive not confirmed');
+  expect(await db.prepare('SELECT state FROM local_article_journeys WHERE job_key=?').bind(journey.key).first('state'))
+    .toBe('ready');
+
+  await f.store.move(journey.ready, journey.archive);
+  expect((await resumed.ingest()).status).toBe('archived');
+  expect(await db.prepare('SELECT state FROM local_article_journeys WHERE job_key=?').bind(journey.key).first('state'))
+    .toBe('awaiting_editor');
+  expect(f.notifications).toEqual([21]);
+  expect(f.importer.createDraft).toHaveBeenCalledOnce();
+});
+
 it.each(['sent', 'archived'])('rechecks editorial media after a split %s checkpoint without resending', async point => {
   const f = editorialFixture('normal-recovery-' + point, 'move');
   const journey = await f.prepareEditorial();

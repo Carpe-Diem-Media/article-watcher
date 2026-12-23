@@ -57,6 +57,7 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   await assertRead();
   await binding.verifyStaging('initial', []);
   await assertRead();
+  let watchedRevision: string | undefined;
   if (selected.watch) {
     const watch = selected.watch;
     const expected = new Set(watch.filenames);
@@ -71,7 +72,6 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
       return binding.editorial.discover.graph.request(input, { ...init, signal });
     } };
-    let previous: string | undefined;
     while (true) {
       checkDeadline();
       await assertRead();
@@ -101,8 +101,8 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       await assertRead();
       checkDeadline();
       const complete = candidate && names.length === expected.size && names.every(name => expected.has(name));
-      if (complete && previous === candidate.inventoryRevision) break;
-      previous = complete ? candidate.inventoryRevision : undefined;
+      if (complete && watchedRevision === candidate.inventoryRevision) break;
+      watchedRevision = complete ? candidate.inventoryRevision : undefined;
       await new Promise(resolve => setTimeout(resolve, Math.min(watch.intervalMs, deadline - performance.now())));
     }
     await assertRead();
@@ -176,6 +176,8 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       await assertRead();
       if (candidate.company !== selected.company || candidate.job !== selected.job)
         throw new Error('MACHINE_DRAFT_TEST_JOB_DENIED');
+      if (selected.watch && candidate.inventoryRevision !== watchedRevision)
+        throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
       const read = await binding.readCandidate(candidate, scope, async () => { await check(); await assertRead(); });
       const site = record.policy.site;
       const destination = read.setup.destination;

@@ -529,7 +529,10 @@ export class LocalArticleJourney {
     }, this.importer);
     if (job.status === 'archived') {
       // A previous process may have archived the package before recording the handoff.
-      if (this.editorial) await this.wordpress.verifyDraft(job, manifest);
+      if (this.editorial) {
+        await this.wordpress.verifyDraft(job, manifest);
+        await this.verifyArchivedPackage();
+      }
       await this.routeOptions?.beforeHandoff?.(job, manifest);
       const terminalEvidence = JSON.stringify({ postId: job.wp_post_id,
         routeDecisionDigest: this.routeOptions?.route.decisionDigest,

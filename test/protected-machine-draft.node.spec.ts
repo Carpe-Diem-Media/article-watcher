@@ -56,7 +56,8 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['complete', 'complete low', 'watch incremental', 'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
+it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+  'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
   ...Object.keys(unsafeSources), ...Object.keys(invalidResponses)])(
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
@@ -98,6 +99,9 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch stop', 'watch t
             if (scenario === 'watch provider error') return new Response(null, { status: 403 });
             const result = await response.json() as { value: Record<string, unknown>[] };
             watchedReads++;
+            // The owner-pinned files replace a different stable pair just before admission.
+            if (scenario === 'watch replaced inventory' && watchedReads <= 2)
+              return Response.json({ value: result.value.map((file, i) => ({ ...file, id: 'previous-' + i, eTag: 'previous' })) });
             if (scenario === 'watch stop') await writeFile(join(directory, 'STOP'), '', { mode: 0o600 });
             if (scenario === 'watch timeout') return Response.json({ value: [] });
             if (scenario === 'watch slow') {
@@ -295,6 +299,23 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch stop', 'watch t
           expect(wp).toBeUndefined();
           expect(fixture.effects().archive).toBe(0);
         };
+        if (scenario === 'watch wrong tenant' || scenario === 'watch replaced inventory') {
+          const wrongTenant = scenario === 'watch wrong tenant';
+          if (wrongTenant) graph.tenant = 'another-tenant';
+          const requests = vi.spyOn(graph, 'request');
+          const readCandidate = vi.spyOn(binding, 'readCandidate');
+          const meter = vi.spyOn(binding.workersAi, 'readAccountUsage');
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(
+            wrongTenant ? 'DISCOVERY_NAMESPACE_MISMATCH' : 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
+          if (wrongTenant) expect(requests).not.toHaveBeenCalled();
+          else expect(watchedReads).toBe(3);
+          expect(readCandidate).not.toHaveBeenCalled();
+          expect(meter).not.toHaveBeenCalled();
+          expect(transport).not.toHaveBeenCalled();
+          expect((await readdir(directory)).some(name => /\.(editorialClaim|inferenceReservation)\.json$/.test(name))).toBe(false);
+          await assertNoEffects();
+          return;
+        }
         if (scenario === 'watch stop' || scenario === 'watch timeout' || scenario === 'watch slow' || scenario === 'watch malformed' || scenario === 'watch provider error') {
           await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(scenario === 'watch stop'
             ? 'STANDING_OWNER_APPROVAL_DENIED' : ['watch timeout', 'watch slow'].includes(scenario) ? 'MACHINE_DRAFT_TEST_WATCH_TIMEOUT'

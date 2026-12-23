@@ -125,6 +125,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
   assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string,
   expectedWatchFiles?: readonly string[]) {
+  requireNamespace(source.tenant === target.tenant);
   const companyNames = new Set(configured.map(item => item.company));
   const configuredIds = new Set([rootId, ...configured.flatMap(item => [item.companyId, item.rawParentId])]);
   const graph = new GraphRead(source.request);
