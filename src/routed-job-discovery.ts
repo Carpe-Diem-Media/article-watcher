@@ -123,7 +123,8 @@ export function createRoutedNamespaceRead(target: Pick<ReadySetup['destination']
 
 export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string,
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal',
+  selectedJob?: string | ((folders: readonly { id: string; name: string }[]) => Promise<string | null>),
   expectedWatchFiles?: readonly string[]) {
   requireNamespace(source.tenant === target.tenant);
   const companyNames = new Set(configured.map(item => item.company));
@@ -148,18 +149,28 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
     const start = candidates.length;
     try {
       await verifyCompany(rootChildren, { company, companyId, rawParentId }, reader);
-      const childrenInRaw = await children(rawParentId, reader);
-      const folders = childrenInRaw.filter(item => item.folder || !item.file);
-      requireNamespace(candidates.length + held.size + folders.length <= maxCandidates);
-      const counts = new Map<string, number>();
-      for (const item of childrenInRaw) {
-        const name = typeof item.name === 'string' ? item.name.toLowerCase() : '';
-        counts.set(name, (counts.get(name) ?? 0) + 1);
-      }
+      const listRaw = async () => {
+        const items = await children(rawParentId, reader);
+        const folders = items.filter(item => item.folder || !item.file);
+        requireNamespace(candidates.length + held.size + folders.length <= maxCandidates);
+        const counts = new Map<string, number>();
+        for (const item of items) {
+          const name = typeof item.name === 'string' ? item.name.toLowerCase() : '';
+          counts.set(name, (counts.get(name) ?? 0) + 1);
+        }
+        if (typeof selectedJob !== 'function') return { folders, counts, selection: selectedJob };
+        requireNamespace(configured.length === 1 && folders.every(item => validId(item.id) && !configuredIds.has(item.id) &&
+          typeof item.name === 'string' && exact(item, item.id, item.name, rawParentId)));
+        const selection = await selectedJob(folders.map(({ id, name }) => ({ id, name })));
+        requireNamespace(selection === null || typeof selection === 'string' && validJobSegment(selection));
+        return { folders, counts, selection };
+      };
+      const { folders, counts, selection } = await listRaw();
+      if (selection === null) continue;
       for (const folder of folders) {
         const job = typeof folder.name === 'string' ? folder.name : '';
         const canonical = job.toLowerCase();
-        if (selectedJob !== undefined && canonical !== selectedJob) continue;
+        if (selection !== undefined && canonical !== selection) continue;
         const key = validJobSegment(canonical) ? preparedArticleKey(company, canonical) : null;
         function hold(reason: string) {
           const identity = key ?? JSON.stringify([company, folder.id]);
@@ -208,7 +219,15 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
         }
         const observed = { company, job, key: preparedArticleKey(company, job), folder: entry(folder, rawParentId), originals };
         const mediaSelection = content.length === 1 ? 'waiver_required' : content.length === 2 ? 'selection_required' : 'ambiguous';
-        candidates.push({ ...observed, state: 'discovered', mediaSelection, inventoryRevision: await sha256(canonicalJson(observed)) });
+        const inventoryRevision = await sha256(canonicalJson(observed));
+        // Close arrival admission with a fresh parent listing after the selected inventory reads.
+        if (typeof selectedJob === 'function' && !expectedWatchFiles) {
+          const fresh = await listRaw();
+          if (fresh.selection !== job || fresh.counts.get(canonical) !== 1 ||
+              !fresh.folders.some(item => item.id === folder.id && item.name === job && item.eTag === folder.eTag))
+            throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
+        }
+        candidates.push({ ...observed, state: 'discovered', mediaSelection, inventoryRevision });
       }
     } catch (error) {
       if (!(error instanceof StandingGrantDenied)) throw error;

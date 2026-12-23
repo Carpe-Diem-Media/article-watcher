@@ -26,3 +26,16 @@ An owner-pinned `machineDraftTest` can optionally include a bounded metadata wat
 The interval is 1–30 seconds. The wait must exceed the interval and cannot exceed five minutes. Include the exact client instructions filename if the approved package uses it. Only approved, partial arrivals can wait. Two consecutive complete observations must match. The watch bounds Graph reads with its deadline, honors STOP and returns to the existing single-job admission path. Timeout or an invalid inventory never authorizes inference.
 
 The source digest still binds the expected folder and item identities and byte hashes. A newly uploaded package with unknown item IDs cannot use a guessed digest. This is a supervised TEST invocation for a preidentified package. It does not install a background scanner, admit new advertisers or retry uncertain effects.
+
+## One new sponsored TEST folder
+
+The separate `standing-machine-arrival-test-v1` mode is for a supervised test of a folder that does not exist when the operator starts the session. It uses the same `machineDraftTest` authority, staging fingerprints, machine principal, one registered company, approved policy, budget, clock, STOP, handoff and invocation lock. The existing exact-job mode still requires its job and source digest.
+
+In arrival mode omit `job` and `sourceDigest`. Set the bounded `watch` above with exactly two filenames and provide `originalHashes`, an object mapping each exact filename to its approved lowercase SHA-256. Use one synthetic article and one featured image. The existing private binding must be able to resolve the newly discovered job and its matching authorized READY destination. This mode grants no folder creation or provisioning rights.
+
+1. Start the protected session before uploading. Wait for its private `<approval digest>.arrivalBaseline.json` listing in the pass directory. All existing RAW folder IDs and names are excluded.
+2. Add exactly one new `vaw-58-test-` job folder in the approved RAW lane. Files may arrive separately. Two stable, complete metadata observations are required. Competing eligible arrivals, replacement or withdrawal stop the watch.
+3. The launcher records the selected job, folder ID, inventory revision and expected source digest in `<approval digest>.arrivalSelection.json`. The selection reserves this job only. The scoped reader must verify the actual bytes against the approved hashes before preparation. The existing editorial snapshot independently verifies the digest before inference.
+4. Admission and restart both compare the RAW listing with the original baseline. After reading the selected inventory, discovery lists RAW again before admitting the folder for content access. The same folder must still be the only eligible arrival and its revision must match. This last listing defines the admission snapshot. It cannot lock SharePoint against later uploads. Finish replay before adding another TEST folder. A baseline without a complete selection holds for operator disposition. Preserve both records. Never delete a claim, retry uncertain effects or widen the watch to another folder.
+
+This mode has offline fixture coverage only. Real use requires a reviewed binding and a separate staged release for the exact test. It does not start the legacy scanner, authorize production access or enable ordinary editorial dispatch.

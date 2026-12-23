@@ -1,6 +1,8 @@
 import { currentStandingGrant } from './standing-intake';
 import { createOfflineMachineDraft } from './offline-machine-draft';
-import { readStandingApproval, standingWithdrawn, type StandingApprovalPin } from './standing-approval';
+import { openMachineArrival } from './machine-arrival';
+import { machineSourceDigest } from './folder-editorial';
+import { machineArrivalTestMode, machineDraftTestMode, readStandingApproval, standingWithdrawn, type StandingApprovalPin } from './standing-approval';
 import { ownerDigest } from './supervised-approval';
 import { canonicalJson, sha256 } from './routing/canonical';
 import { sameSite } from './routing/policy';
@@ -71,8 +73,13 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   await assertRead();
   await binding.verifyStaging('initial', []);
   await assertRead();
-  let watchedRevision: string | undefined;
-  if (selected.watch) {
+  const arrival = selected.mode === machineArrivalTestMode
+    ? await openMachineArrival(record.evidence.passDirectory, pin.digest, selected.originalHashes, assertPrepare)
+    : undefined;
+  let source = selected.mode === machineDraftTestMode ? selected : arrival?.saved;
+  const selectJob = selected.mode === machineDraftTestMode ? selected.job : arrival!.select;
+  let watchedRevision = arrival?.saved?.inventoryRevision;
+  if (selected.watch && !arrival?.saved) {
     const watch = selected.watch;
     const expected = new Set(watch.filenames);
     const deadline = performance.now() + watch.maxWaitMs;
@@ -89,14 +96,14 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     while (true) {
       checkDeadline();
       const scan = await discoverRoutedJobs(record.target, record.rootId, [company], graph,
-        assertRead, 'editorial-proposal', selected.job, watch.filenames).catch(error => {
+        assertRead, 'editorial-proposal', selectJob, watch.filenames).catch(error => {
           checkDeadline();
           throw error;
         });
-      const held = scan.held.find(item => item.company === company.company && item.job.toLowerCase() === selected.job);
+      const held = scan.held[0];
       let names: string[] = [];
       const candidate = scan.candidates.find(item => item.company === company.company);
-      if (candidate && candidate.job !== selected.job || held && held.job !== selected.job)
+      if (source && (candidate && candidate.job !== source.job || held && held.job !== source.job))
         throw new Error('DISCOVERY_JOB_FOLDER_INVALID');
       if (held) {
         if (held.reason !== 'DISCOVERY_RAW_INVENTORY_PARTIAL' || held.folderIds.length !== 1)
@@ -108,12 +115,19 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
       await assertRead();
       checkDeadline();
       const complete = candidate && names.length === expected.size && names.every(name => expected.has(name));
-      if (complete && watchedRevision === candidate.inventoryRevision) break;
+      if (complete && watchedRevision === candidate.inventoryRevision) {
+        if (arrival) {
+          source = await arrival.bind(candidate, checkDeadline);
+        }
+        break;
+      }
       watchedRevision = complete ? candidate.inventoryRevision : undefined;
       await new Promise(resolve => setTimeout(resolve, Math.min(watch.intervalMs, deadline - performance.now())));
     }
     await assertRead();
   }
+  if (!source) throw new Error('MACHINE_ARRIVAL_UNSETTLED');
+  const { job, sourceDigest } = source;
   const reserve = createWorkersAiBudget({ directory: selected.budgetDirectory, dailyNeurons: selected.dailyNeurons,
     reserveForOtherUsage: selected.reserveForOtherUsage,
     async readAccountUsage(account) {
@@ -146,10 +160,10 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
   const app = await createOfflineMachineDraft({
     namespace, issuer: record.owner.actor, machineActor: selected.machineActor, now: Date.now,
     expectedRouting: record.policy, setupDirectory: record.evidence.passDirectory, producerDirectory: record.evidence.producerDirectory, policies: binding.policies,
-    editorial: { ...binding.editorial, selectedJob: selected.job, expectedSourceDigest: selected.sourceDigest, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
+    editorial: { ...binding.editorial, selectedJob: selectJob, expectedSourceDigest: sourceDigest, model, deadlineMs: model.deadlineMs, directory: record.evidence.passDirectory,
       discover: { target: record.target, rootId: record.rootId, companies: [company],
         graph: { ...binding.editorial.discover.graph, async request(input, init) {
-          await assertRead();
+          await (arrival ? assertPrepare() : assertRead());
           return binding.editorial.discover.graph.request(input, init);
         } } },
       downloadOrigins: company.downloadOrigins, async download(input, init) {
@@ -169,11 +183,23 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     },
     async readCandidate(candidate, scope, check) {
       await assertRead();
-      if (candidate.company !== selected.company || candidate.job !== selected.job)
+      if (candidate.company !== selected.company || candidate.job !== job)
         throw new Error('MACHINE_DRAFT_TEST_JOB_DENIED');
       if (selected.watch && candidate.inventoryRevision !== watchedRevision)
         throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
-      const read = await binding.readCandidate(candidate, scope, async () => { await check(); await assertRead(); });
+      if (arrival && (await arrival.selection(candidate)).sourceDigest !== sourceDigest)
+        throw new Error('MACHINE_DRAFT_TEST_INVENTORY_CHANGED');
+      const read = await binding.readCandidate(candidate, scope, async () => {
+        await check();
+        await (arrival ? assertPrepare() : assertRead());
+      });
+      if (arrival) {
+        const { article, media, instructions } = read.observed.submission;
+        const files = [article, ...media].map(file => ({ id: file.id, name: file.name, sha256: ownerDigest(file.bytes) }));
+        if (instructions || await machineSourceDigest(candidate.folder.id, files) !== sourceDigest)
+          throw new Error('synthetic_source_mismatch');
+        await assertPrepare();
+      }
       const site = record.policy.site;
       const destination = read.setup.destination;
       if (!sameSite(site, { ...site, origin: destination.wpOrigin, endpoint: destination.wpEndpoint,
@@ -203,10 +229,10 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
     },
     dispatch: { ...binding.dispatch, now: Date.now,
       async producer(key) {
-        if (key !== preparedArticleKey(selected.company, selected.job)) return null;
+        if (key !== preparedArticleKey(selected.company, job)) return null;
         await assertRead();
         return readMachineDraftCheckpoint(record.evidence.producerDirectory, {
-          company: selected.company, job: selected.job, sourceSha: record.sourceSha, databaseId: record.databaseId,
+          company: selected.company, job, sourceSha: record.sourceSha, databaseId: record.databaseId,
         });
       },
       async assertRouteOwner() {
@@ -238,6 +264,6 @@ export async function runProtectedMachineDraft(pin: StandingApprovalPin, binding
         };
       },
     },
-  }, selected.job);
+  }, job);
   return app.run();
 }

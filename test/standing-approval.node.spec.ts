@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { canonicalJson, policyIdentity, sha256 } from '../src/routing/canonical';
-import { machineDraftTestMode, readStandingApproval, standingMode, type StandingApproval } from '../src/standing-approval';
+import { machineArrivalTestMode, machineDraftTestMode, readStandingApproval, standingMode, type StandingApproval } from '../src/standing-approval';
 import { parsePolicy } from '../src/routing/policy';
 import { ownerDigest } from '../src/supervised-approval';
 
@@ -147,7 +147,26 @@ it('runs the protected CLI with its real lock, evidence pins and durable reserva
     expect(await invoke(machineRecord, [1, 1], {})).toMatchObject({
       code: 1, status: 'BLOCKED', failedPhase: 'machine-draft-test',
     });
+    const machine = machineRecord.machineDraftTest!;
+    if (machine.mode !== machineDraftTestMode) throw Error();
+    const { job, sourceDigest, ...common } = machine;
+    const originalHashes = { 'Article.txt': 'd'.repeat(64), 'Image.jpg': 'e'.repeat(64) };
+    const arrival = { ...common, mode: machineArrivalTestMode, originalHashes,
+      watch: { intervalMs: 1000, maxWaitMs: 5000, filenames: Object.keys(originalHashes) } } as const;
+    for (const invalid of [{ job }, { sourceDigest }, { watch: undefined },
+      { originalHashes: { ...originalHashes, 'Image.jpg': '' } },
+      { originalHashes: { 'Article.txt': 'd'.repeat(64), 'Wrong.jpg': 'e'.repeat(64) } }]) {
+      const bytes = JSON.stringify({ ...record, machineDraftTest: { ...arrival, ...invalid } });
+      await writeFile(recordPath, bytes);
+      await expect(readStandingApproval({ path: recordPath, sourceSha, digest: ownerDigest(bytes), databaseId: record.databaseId }))
+        .rejects.toThrow('STANDING_OWNER_APPROVAL_DENIED');
+    }
     await mkdir(join(directory, 'standing.lock'), { mode: 0o700 });
+    const imports = await readFile(trace, 'utf8');
+    await expect(invoke({ ...record, machineDraftTest: arrival })).resolves.toMatchObject({
+      code: 1, status: 'BLOCKED', failedPhase: 'invocation-lock',
+    });
+    expect(await readFile(trace, 'utf8')).toBe(imports);
     expect(await invoke()).toMatchObject({ code: 1, status: 'BLOCKED' });
     await rm(join(directory, 'standing.lock'), { recursive: true });
     expect(await invoke(record, [3, 1])).toMatchObject({ code: 1, failedPhase: 'discovery', reason: 'STANDING_TRIAL_JOB_LIMIT_EXCEEDED' });

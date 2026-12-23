@@ -18,6 +18,22 @@ export type StandingCompanyConfig = StandingCompany & {
   handoff?: { reference: string; validFrom: number; validUntil: number };
 };
 
+export const machineArrivalTestMode = 'standing-machine-arrival-test-v1';
+export const machineTestJob = /^vaw-58-test-[a-z0-9-]{1,60}$/;
+
+type MachineWatch = { intervalMs: number; maxWaitMs: number; filenames: string[] };
+
+type TestSource = {
+  mode: typeof machineDraftTestMode;
+  job: string;
+  sourceDigest: string;
+  watch?: MachineWatch;
+} | {
+  mode: typeof machineArrivalTestMode;
+  watch: MachineWatch;
+  originalHashes: Record<string, string>;
+};
+
 export const standingEvidenceDirectories = ['passDirectory', 'producerDirectory', 'dispatchDirectory'] as const;
 
 export interface StandingActivationAuthority {
@@ -48,15 +64,10 @@ export interface StandingApproval extends Omit<SupervisedApproval, 'mode' | 'job
   team: string;
   channel: string;
   activationAuthority?: StandingActivationAuthority;
-  machineDraftTest?: {
-    mode: typeof machineDraftTestMode;
+  machineDraftTest?: TestSource & {
     company: string;
-    job: string;
     machineActor: string;
     policyDigest: string;
-    sourceDigest: string;
-    /** Opt-in bounded metadata watch for this one pinned test job. */
-    watch?: { intervalMs: number; maxWaitMs: number; filenames: string[] };
     account: string;
     model: '@cf/openai/gpt-oss-120b';
     reasoningEffort?: WorkersAiReasoningEffort;
@@ -110,10 +121,17 @@ async function readStandingRecord(pin: StandingApprovalPin, historical: boolean)
       const day = Date.parse(machine.utcDay + 'T00:00:00Z');
       if (!Number.isFinite(day) || new Date(day).toISOString().slice(0, 10) !== machine.utcDay ||
           record.validFrom < day || record.validUntil > day + 86_400_000 ||
-          record.validUntil - record.validFrom > 3_600_000 || !isDigest(machine.sourceDigest)) throw Error();
+          record.validUntil - record.validFrom > 3_600_000) throw Error();
+      if (machine.mode === machineArrivalTestMode) {
+        const hashes = machine.originalHashes;
+        if ('job' in machine || 'sourceDigest' in machine || !Array.isArray(machine.watch?.filenames) ||
+            machine.watch.filenames.length !== 2 || !hashes || Array.isArray(hashes) ||
+            Object.keys(hashes).length !== 2 || machine.watch.filenames.some(name =>
+              !Object.hasOwn(hashes, name) || !isDigest(hashes[name]))) throw Error();
+      } else if (machine.mode !== machineDraftTestMode || 'originalHashes' in machine ||
+          typeof machine.job !== 'string' || !machineTestJob.test(machine.job) || !isDigest(machine.sourceDigest)) throw Error();
       const chosen = companies.find(company => company.company === machine.company);
-      if (historical || continuation || machine.mode !== machineDraftTestMode || !chosen?.enabled || !chosen.handoff ||
-          !/^vaw-58-test-[a-z0-9-]{1,60}$/.test(machine.job) || !present(machine.machineActor) ||
+      if (historical || continuation || !chosen?.enabled || !chosen.handoff || !present(machine.machineActor) ||
           machine.machineActor === owner.actor || !isDigest(machine.policyDigest) ||
           !/^[a-f0-9]{32}$/.test(machine.account) || machine.model !== '@cf/openai/gpt-oss-120b' ||
           (Object.hasOwn(machine, 'reasoningEffort') && machine.reasoningEffort !== 'medium' && machine.reasoningEffort !== 'low') ||
