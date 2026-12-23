@@ -310,6 +310,11 @@ function checkClaims(rewrite: Rewrite, sources: ModelRequest['sources'], literal
     'protected_source_content_changed');
 }
 
+export function machineSourceDigest(folder: string, files: readonly { id: string; name: string; sha256: string }[]) {
+  const originals = files.map(({ id, name, sha256 }) => ({ id, name, sha256 })).sort((a, b) => a.id.localeCompare(b.id));
+  return sha256(canonicalJson({ folder, originals }));
+}
+
 type Candidate = { article: string; seo: Rewrite['seo']; publication: ReturnType<typeof evaluatePublication> };
 type Report = {
   revision: string; response: ProposalEvidence; sources: ModelRequest['sources'];
@@ -441,9 +446,7 @@ export function createFolderEditorialPreparation(deps: FolderEditorialDependenci
       ...file, sha256: await sha256(files.find(item => item.id === file.id)!.bytes),
     })));
     if (deps.expectedSourceDigest)
-      demand(await sha256(canonicalJson({ folder: job.folder.id,
-        originals: originals.map(({ id, name, sha256 }) => ({ id, name, sha256 })).sort((a, b) => a.id.localeCompare(b.id)),
-      })) === deps.expectedSourceDigest, 'synthetic_source_mismatch');
+      demand(await machineSourceDigest(job.folder.id, originals) === deps.expectedSourceDigest, 'synthetic_source_mismatch');
     const revision = await sha256(canonicalJson({ version: protocol, prompt: requestPrompt, schema,
       job: job.key, namespace: { target, rootId, lane }, folder: job.folder, originals, featured: image.id, authority }));
     return { authority, originals, revision, source, instructions, image };

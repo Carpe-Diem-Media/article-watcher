@@ -7,7 +7,7 @@ import { historicalExtractiveValidationRevision, historicalMetadataValidationRev
 import type { Manifest } from '../src/local-article-journey';
 import { runProtectedMachineDraft, type ProtectedMachineDraftBinding } from '../src/protected-machine-draft';
 import { canonicalJson, sha256 } from '../src/routing/canonical';
-import { machineDraftTestMode, standingMode, type StandingApproval } from '../src/standing-approval';
+import { machineArrivalTestMode, machineDraftTestMode, standingMode, type StandingApproval } from '../src/standing-approval';
 import { createWorkersAiEditorial, workersAiEditorialModel } from '../src/workers-ai-editorial';
 import { readMachineDraftCheckpoint } from '../src/trusted-ready-provider';
 import { fixtureWebhook, harness } from './support/dispatch-transport-fixture';
@@ -56,7 +56,7 @@ const invalidResponses = {
   'Afrikaans registration in selected metadata': [{ headline: 0 }, 'unsupported_protected_claim'],
 } as const;
 
-it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
+it.each(['arrival complete', 'arrival ambiguous', 'arrival replaced', 'arrival bytes', 'arrival inventory drift', 'complete', 'complete low', 'watch incremental', 'watch wrong tenant', 'watch replaced inventory',
   'watch grant expires', 'watch policy expires',
   'watch stop', 'watch timeout', 'watch slow', 'watch malformed', 'watch provider error', 'watch uncertain', 'watch provider-uncertain', 'uncertain', 'provider-uncertain', 'final withdrawal', 'historical protocol',
   'historical metadata protocol', 'historical extractive protocol', 'complete Afrikaans',
@@ -64,6 +64,7 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
   'uses the protected machine draft entry with mocked Workers AI (%s)', async scenario => {
     const staging = createRoutedStagingFixture();
     await staging.withPassStore(async directory => {
+      const arrival = scenario.startsWith('arrival ');
       const af = scenario.includes('Afrikaans');
       const low = scenario === 'complete low';
       const compareReadingLesson = scenario === 'complete' || low;
@@ -92,10 +93,20 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
         const graphScope = staging.graphNamespace(setup);
         const transportGraph = staging.graphTransport(fixture);
         let watchedReads = 0;
+        let rawListings = 0;
+        let contentReads = 0;
         const graph = { ...transportGraph, async request(input: string | URL | Request, init?: RequestInit) {
           const path = new URL(String(input)).pathname;
           expect(path).not.toContain('/items/sibling-test-folder/');
+          if (path.endsWith('/content')) contentReads++;
           const response = await transportGraph.request(input, init);
+          if (arrival && path.endsWith('/items/' + setup.raw.id + '/children')) {
+            watchedReads++;
+            const { value } = await response.json() as { value: Record<string, unknown>[] };
+            if (scenario === 'arrival complete' && watchedReads === 1) return Response.json({ value: value.slice(0, 1) });
+            if (scenario === 'arrival inventory drift' && watchedReads === 3) value[0].eTag = 'changed';
+            return Response.json({ value });
+          }
           if (scenario.startsWith('watch ') && path.endsWith('/items/' + setup.raw.id + '/children')) {
             if (scenario === 'watch provider error') return new Response(null, { status: 403 });
             const result = await response.json() as { value: Record<string, unknown>[] };
@@ -117,7 +128,15 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
           }
           if (!path.endsWith('/items/' + setup.raw.parent + '/children')) return response;
           const result = await response.json() as { value: Record<string, unknown>[] };
-          return Response.json({ value: [...result.value, { ...result.value[0], id: 'sibling-test-folder', name: 'another-job' }] });
+          const sibling = { ...result.value[0], id: 'sibling-test-folder', name: 'vaw-58-test-existing' };
+          if (arrival) {
+            rawListings++;
+            if (rawListings === 1) return Response.json({ value: [sibling] });
+            const extra = { ...result.value[0], id: 'second-new-folder', name: 'vaw-58-test-second' };
+            if (scenario === 'arrival ambiguous') return Response.json({ value: [sibling, ...result.value, extra] });
+            if (scenario === 'arrival replaced' && rawListings === 3) return Response.json({ value: [sibling, extra] });
+          }
+          return Response.json({ value: [...result.value, sibling] });
         } };
         const namespace = { tenant: destination.tenant, site: destination.site, drive: destination.drive,
           rootId: graphScope.rootId, companyId: graphScope.companyId, rawParentId: setup.raw.parent,
@@ -172,6 +191,15 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
             ...(scenario.startsWith('watch ') && { watch: { intervalMs: 1000, maxWaitMs: ['watch timeout', 'watch slow'].includes(scenario) ? 1250 : 10_000,
               filenames: setup.originals.map(file => file.name) } }),
             budgetDirectory: directory, utcDay: new Date(now).toISOString().slice(0, 10), dailyNeurons: 1_500, reserveForOtherUsage: 0 } };
+        if (arrival) {
+          const exact = authority.machineDraftTest!;
+          if (exact.mode !== machineDraftTestMode) throw Error();
+          const { job: _job, sourceDigest: _digest, ...common } = exact;
+          authority.machineDraftTest = { ...common, mode: machineArrivalTestMode,
+            originalHashes: Object.fromEntries(setup.originals.map(file => [file.name, file.sha256])),
+            watch: { intervalMs: 1000, maxWaitMs: 15_000, filenames: setup.originals.map(file => file.name) } };
+          if (scenario === 'arrival bytes') original[0] ^= 1;
+        }
         const path = join(directory, 'standing.json');
         const bytes = JSON.stringify(authority);
         await writeFile(path, bytes, { mode: 0o600 });
@@ -303,6 +331,38 @@ it.each(['complete', 'complete low', 'watch incremental', 'watch wrong tenant', 
           expect(wp).toBeUndefined();
           expect(fixture.effects().archive).toBe(0);
         };
+        if (arrival) {
+          expect(authority.machineDraftTest).not.toHaveProperty('job');
+          expect(authority.machineDraftTest).not.toHaveProperty('sourceDigest');
+          const meter = vi.spyOn(binding.workersAi, 'readAccountUsage');
+          const candidate = vi.spyOn(binding, 'readCandidate');
+          if (scenario !== 'arrival complete') {
+            const reason = { 'arrival ambiguous': 'MACHINE_ARRIVAL_AMBIGUOUS', 'arrival replaced': 'MACHINE_ARRIVAL_REPLACED',
+              'arrival bytes': 'synthetic_source_mismatch', 'arrival inventory drift': 'MACHINE_DRAFT_TEST_INVENTORY_CHANGED' };
+            await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow(reason[scenario as keyof typeof reason]);
+            if (scenario !== 'arrival bytes') expect(candidate).not.toHaveBeenCalled();
+            if (scenario === 'arrival ambiguous') {
+              expect(watchedReads).toBe(0);
+              await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('MACHINE_ARRIVAL_UNSETTLED');
+            }
+            expect(contentReads).toBe(0);
+            expect(meter).not.toHaveBeenCalled();
+            expect(transport).not.toHaveBeenCalled();
+            await assertNoEffects();
+            return;
+          }
+          candidate.mockRejectedValueOnce(Error('interrupted after selection'));
+          await expect(runProtectedMachineDraft(pin, binding)).rejects.toThrow('interrupted after selection');
+          expect(watchedReads).toBe(4); // partial, complete twice, admission scan
+          expect(meter).not.toHaveBeenCalled();
+          await assertNoEffects();
+          const baseline = await readFile(join(directory, pin.digest + '.arrivalBaseline.json'), 'utf8');
+          expect(JSON.parse(baseline)).toEqual([{ id: 'sibling-test-folder', name: 'vaw-58-test-existing' }]);
+          const selection = JSON.parse(await readFile(join(directory, pin.digest + '.arrivalSelection.json'), 'utf8'));
+          expect(selection).toMatchObject({ job, folder: setup.raw.id, inventoryRevision: expect.stringMatching(/^[a-f0-9]{64}$/),
+            sourceDigest: await sha256(canonicalJson({ folder: setup.raw.id,
+              originals: setup.originals.map(({ id, name, sha256 }) => ({ id, name, sha256 })).sort((a, b) => a.id.localeCompare(b.id)) })) });
+        }
         const expiresDuringScan = scenario === 'watch grant expires' || scenario === 'watch policy expires';
         if (scenario === 'watch wrong tenant' || scenario === 'watch replaced inventory' || expiresDuringScan) {
           const wrongTenant = scenario === 'watch wrong tenant';

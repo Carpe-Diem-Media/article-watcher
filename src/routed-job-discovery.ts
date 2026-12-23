@@ -123,7 +123,8 @@ export function createRoutedNamespaceRead(target: Pick<ReadySetup['destination']
 
 export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'], 'tenant' | 'site' | 'drive'>,
   rootId: string, configured: readonly DiscoveryCompany[], source: RoutedDiscoverySource,
-  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal', selectedJob?: string,
+  assertCompanyCurrent?: (company: string) => Promise<void>, mode?: 'editorial-proposal',
+  selectedJob?: string | ((folders: readonly { id: string; name: string }[]) => Promise<string | null>),
   expectedWatchFiles?: readonly string[]) {
   requireNamespace(source.tenant === target.tenant);
   const companyNames = new Set(configured.map(item => item.company));
@@ -151,6 +152,15 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
       const childrenInRaw = await children(rawParentId, reader);
       const folders = childrenInRaw.filter(item => item.folder || !item.file);
       requireNamespace(candidates.length + held.size + folders.length <= maxCandidates);
+      let selection = selectedJob;
+      if (typeof selection === 'function') {
+        requireNamespace(configured.length === 1 && folders.every(item => validId(item.id) && !configuredIds.has(item.id) &&
+          typeof item.name === 'string' && exact(item, item.id, item.name, rawParentId)));
+        const name = await selection(folders.map(({ id, name }) => ({ id, name })));
+        if (name === null) continue;
+        requireNamespace(typeof name === 'string' && validJobSegment(name));
+        selection = name;
+      }
       const counts = new Map<string, number>();
       for (const item of childrenInRaw) {
         const name = typeof item.name === 'string' ? item.name.toLowerCase() : '';
@@ -159,7 +169,7 @@ export async function discoverRoutedJobs(target: Pick<ReadySetup['destination'],
       for (const folder of folders) {
         const job = typeof folder.name === 'string' ? folder.name : '';
         const canonical = job.toLowerCase();
-        if (selectedJob !== undefined && canonical !== selectedJob) continue;
+        if (selection !== undefined && canonical !== selection) continue;
         const key = validJobSegment(canonical) ? preparedArticleKey(company, canonical) : null;
         function hold(reason: string) {
           const identity = key ?? JSON.stringify([company, folder.id]);
